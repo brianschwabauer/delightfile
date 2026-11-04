@@ -68,3 +68,8 @@ fn points_nowhere(stream: STD_HANDLE) -> bool {
         handle == 0 || handle == INVALID_HANDLE_VALUE || GetFileType(handle) == FILE_TYPE_UNKNOWN
     }
 }
+
+/// `delightfile op`'s cancel on an interrupt ([`crate::platform::unix`]'s
+/// does it on SIGINT/SIGTERM). Not wired up here yet: Ctrl+C ends the process
+/// as it always has, and a copy stopped that way can leave a partial file.
+pub fn on_interrupt(_cancel: impl Fn() + Send + 'static) {}

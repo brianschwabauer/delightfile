@@ -194,6 +194,7 @@ pub fn usage() -> String {
 /// `--help` after its first line, down to `--reveal`.
 const USAGE_HEAD: &str = "
 usage: delightfile [path] [options]
+       delightfile op <verb> ...   file operations with no window (op --help)
 
   path                   the directory to open (default: the current one);
                          a file opens its directory with the cursor on it
@@ -875,6 +876,7 @@ mod tests {
         const LINUX: &str = r#"delightfile — a keyboard-first file manager for Wayland
 
 usage: delightfile [path] [options]
+       delightfile op <verb> ...   file operations with no window (op --help)
 
   path                   the directory to open (default: the current one);
                          a file opens its directory with the cursor on it
@@ -908,6 +910,7 @@ usage: delightfile [path] [options]
         const ELSEWHERE: &str = r#"delightfile — a keyboard-first file manager
 
 usage: delightfile [path] [options]
+       delightfile op <verb> ...   file operations with no window (op --help)
 
   path                   the directory to open (default: the current one);
                          a file opens its directory with the cursor on it

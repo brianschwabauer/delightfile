@@ -524,6 +524,34 @@ df() {
 }
 ```
 
+## File operations without a window
+
+`delightfile op` runs the same operations the window does, with no window at all (it opens no
+display connection, so it works over ssh), and records them in the same undo history:
+
+```sh
+delightfile op rename <path> <new-name>
+delightfile op move <dest-dir> <path...>
+delightfile op copy <dest-dir> <path...>
+delightfile op duplicate <path>          # beside itself, as name_1
+delightfile op trash <path...>           # never a permanent delete
+delightfile op mkdir <parent> <name>
+delightfile op undo | redo
+delightfile op log [n]                   # the history, newest first
+delightfile op dirs [n] [query...]       # zoxide's folders, best first
+```
+
+`--json` prints one JSON object per line: progress for a copy or move, then
+`{"ok": true, "message", "made"}` or `{"ok": false, "kind", "error"}`. Exit codes: 0 done, 1
+failed, 2 conflict (nothing was written), 3 refused by a safety rail, 130 cancelled (SIGINT or
+SIGTERM stops a copy the way the cancel button does). There is no `--force`: a conflict is for
+the window's dialog to settle.
+
+The undo history is shared. It lives in `$XDG_STATE_HOME/delightfile/journal`, and every window
+and every `op` reads it again, under a lock, before it records, undoes or redoes anything — so
+`u` takes back the newest operation wherever it was done, and the usual checks still refuse an
+undo whose files have changed since.
+
 ## Architecture
 
 Five crates:

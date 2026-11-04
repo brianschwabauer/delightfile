@@ -51,6 +51,7 @@ mod menu;
 mod motion;
 mod mounts;
 mod mouse;
+mod op;
 mod open;
 mod overlay;
 mod panel;
@@ -107,6 +108,13 @@ fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .format_timestamp_millis()
         .init();
+
+    // `delightfile op …`: the file operations without a window, before
+    // anything that would open a display connection (see `op`).
+    let mut raw = std::env::args_os().skip(1).peekable();
+    if raw.peek().is_some_and(|first| first == "op") {
+        std::process::exit(op::run(raw.skip(1).collect()));
+    }
 
     let args = match cli::parse(std::env::args_os().skip(1)) {
         cli::Outcome::Run(args) => args,

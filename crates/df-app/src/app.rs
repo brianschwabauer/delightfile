@@ -2325,6 +2325,12 @@ impl App {
         let state = StateStore::load();
 
         let mut app = App::assemble(waker, args, config, theme, keymap, state);
+        // The undo history shared with every other delightfile window and with
+        // `delightfile op` (the desktop launcher's file actions), so `u` takes
+        // back the newest operation wherever it was done. Read here, not in
+        // `assemble`, for the reason the state store is: the tests build
+        // through `assemble` and must never touch the user's journal.
+        app.journal = Journal::shared_default();
         // The home trash's clock, read from the environment here with the rest
         // of what `assemble` does not read (PLAN §7.4). A file dialog's never
         // runs: it is somebody else's window for a few seconds, and no time to
@@ -6031,6 +6037,8 @@ impl App {
 
     /// The undo history card, which the same command closes again.
     fn toggle_history(&mut self) {
+        // What another window or the launcher did since this one last looked.
+        self.journal.refresh();
         self.undo_history = match self.undo_history.take() {
             Some(_) => None,
             None => Some(HistoryCard::new(&history::rows(&self.journal))),
@@ -21509,6 +21517,13 @@ impl ApplicationHandler<crate::Wake> for App {
             // is acted on rather than waited on.
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
+                // Coming back from another window is when the shared journal
+                // has most likely moved (the launcher trashed something): the
+                // copy the history and the `u` hint read is brought up to date.
+                // `u` itself always reads the file afresh.
+                if focused {
+                    self.journal.refresh();
+                }
                 wants_frame = true;
             }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
