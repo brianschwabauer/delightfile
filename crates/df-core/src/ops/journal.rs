@@ -44,6 +44,13 @@
 //! remainder is still on the undo stack and whose half that went has no
 //! forward form of its own to be redone from.
 //!
+//! ## Shared between processes
+//!
+//! [`Journal::shared`] keeps the stacks in a file too, so every delightfile
+//! window and `delightfile op` (what the desktop launcher's file actions run)
+//! have one history: see [`store`]. A journal made with [`Journal::new`] or
+//! `default` is this process's alone, as every test's is.
+//!
 //! One thing is deliberately absent: **permanent delete is not journalled.**
 //! There is nothing to record — the bytes are gone. It is the one
 //! irreversible operation, which is why it is the one with a confirm dialog
@@ -61,6 +68,9 @@ use crate::{DfError, Result};
 use super::paste::{PasteItem, PasteMode, PastePlan};
 use super::trash::{Trash, TrashedItem};
 use super::{exists, normalize};
+
+pub mod store;
+pub use store::{default_path, FORMAT};
 
 /// How many operations `u` can walk back.
 ///
@@ -827,6 +837,9 @@ pub struct Journal {
     /// stack until it is over.
     copying: Option<Copying>,
     depth: usize,
+    /// The file the stacks are shared through, for a [`Journal::shared`]
+    /// journal ([`store`]).
+    store: Option<store::Store>,
 }
 
 /// A redo stack entry whose copy is running, held aside until the caller says
@@ -912,6 +925,7 @@ impl Journal {
             // A depth of 0 would silently make `u` do nothing; one step of undo
             // is the minimum that is not a lie.
             depth: depth.max(1),
+            store: None,
         }
     }
 
@@ -925,11 +939,13 @@ impl Journal {
     /// [`Journal::record`], stamped `at` rather than now — for a caller that
     /// has to say how long ago.
     pub fn record_at(&mut self, record: OpRecord, at: Instant) {
-        self.undone.clear();
-        if let Some(copying) = &mut self.copying {
-            copying.line = false;
-        }
-        self.push(record, at);
+        self.locked(|journal| {
+            journal.undone.clear();
+            if let Some(copying) = &mut journal.copying {
+                copying.line = false;
+            }
+            journal.push(record, at);
+        });
     }
 
     /// Onto the undo stack, leaving the redo stack alone: what a redo did
@@ -1007,9 +1023,11 @@ impl Journal {
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
-        self.undone.clear();
-        self.copying = None;
+        self.locked(|journal| {
+            journal.entries.clear();
+            journal.undone.clear();
+            journal.copying = None;
+        });
     }
 
     /// Undo the most recent operation.
@@ -1026,6 +1044,10 @@ impl Journal {
     /// half that went has no forward form of its own, and nothing undone
     /// before it can be redone past it.
     pub fn undo(&mut self, ctx: &TaskCtx) -> Result<UndoReport> {
+        self.locked(|journal| journal.undo_here(ctx))
+    }
+
+    fn undo_here(&mut self, ctx: &TaskCtx) -> Result<UndoReport> {
         if self.busy() {
             return Err(DfError::Op(COPYING.to_string()));
         }
@@ -1064,6 +1086,10 @@ impl Journal {
     /// made: the entry comes off this stack and is held aside until the caller
     /// has run it and said what landed ([`Journal::finish_redo`]).
     pub fn redo(&mut self, ctx: &TaskCtx) -> Result<Redo> {
+        self.locked(|journal| journal.redo_here(ctx))
+    }
+
+    fn redo_here(&mut self, ctx: &TaskCtx) -> Result<Redo> {
         if self.busy() {
             return Err(DfError::Op(COPYING.to_string()));
         }
@@ -1106,6 +1132,10 @@ impl Journal {
     /// something new was recorded while the copy ran, which has cleared the
     /// line it would have waited in.
     pub fn finish_redo(&mut self, landed: Option<OpRecord>) {
+        self.locked(|journal| journal.finish_redo_here(landed));
+    }
+
+    fn finish_redo_here(&mut self, landed: Option<OpRecord>) {
         let copying = self.copying.take();
         let at = copying
             .as_ref()
