@@ -431,6 +431,39 @@ struct PrintRun {
     rest: std::collections::VecDeque<PathBuf>,
 }
 
+/// One move between two folders of one server: its `RENAME`, to a name
+/// claimed just before (`overwrite` false), or over the file the user chose
+/// to replace. A folder in the way is not replaced — emptying one on a server
+/// is a recursive delete with no undo, which no paste should start.
+fn move_within(
+    vfs: &df_core::vfs::Vfs,
+    from: &df_core::vfs::VfsPath,
+    to: &df_core::vfs::VfsPath,
+    overwrite: bool,
+    ctx: &TaskCtx,
+) -> std::result::Result<(), df_core::vfs::VfsError> {
+    if !overwrite {
+        let target = vfs.unique_name(to, ctx)?;
+        return vfs.rename(from, &target, ctx);
+    }
+    match vfs.stat(to, false, ctx) {
+        Ok(attrs) if attrs.is_dir() => {
+            return Err(df_core::vfs::VfsError::Status {
+                path: to.to_url(),
+                status: df_core::vfs::Status {
+                    code: df_core::vfs::StatusCode::Failure,
+                    message: "is a folder, and a move does not replace one".to_string(),
+                },
+            })
+        }
+        Ok(_) => vfs.remove(to, ctx)?,
+        Err(df_core::vfs::VfsError::Status { status, .. })
+            if status.code == df_core::vfs::StatusCode::NoSuchFile => {}
+        Err(e) => return Err(e),
+    }
+    vfs.rename(from, to, ctx)
+}
+
 /// What a finished remote operation owes the UI.
 ///
 /// One flat shape rather than a variant per verb, because every remote
@@ -442,6 +475,8 @@ struct RemoteDone {
     message: String,
     /// The remote directory whose cached listing is now wrong.
     invalidate: Option<df_core::vfs::VfsPath>,
+    /// More of them: the folders a move on the server took its rows out of.
+    stale: Vec<df_core::vfs::VfsPath>,
     /// Local directories to re-read — a download's destination.
     dirs: Vec<PathBuf>,
     /// A file downloaded in order to be opened: `(remote url, local path)`.
@@ -462,11 +497,19 @@ struct RemoteDone {
 struct UploadProbe {
     /// The directory the files are going into.
     dest: df_core::vfs::VfsPath,
-    /// The local files, in the order they were yanked.
+    /// The local files, in the order they were yanked — or, for a paste
+    /// between two folders of one server, that server's rows.
     sources: Vec<PathBuf>,
     /// The rows already in `dest` whose names an upload would take — only
     /// those, because a stat per source is the whole cost of asking.
     taken: Vec<df_core::fs::Entry>,
+    /// Copy, or — only between two folders of one server — cut.
+    mode: PasteMode,
+    /// The remote sources as the server described them, for the conflict
+    /// card's left side, which cannot read them off this machine's disk.
+    source_facts: Vec<df_core::fs::Entry>,
+    /// How many yanked folders a server-side copy left out (only files copy).
+    skipped_folders: usize,
 }
 
 /// The preview card's state for the remote row under the cursor.
@@ -4115,7 +4158,7 @@ impl App {
     }
 
     fn apply_remote_done(&mut self, done: RemoteDone, now: Instant) {
-        if let Some(at) = &done.invalidate {
+        for at in done.invalidate.iter().chain(&done.stale) {
             if let Some(session) = &mut self.tabs.active_mut().remote {
                 session.invalidate(at);
             }
@@ -4594,6 +4637,9 @@ impl App {
                         dest: here,
                         sources: files,
                         taken,
+                        mode: PasteMode::Copy,
+                        source_facts: Vec::new(),
+                        skipped_folders: 0,
                     }),
                     ..RemoteDone::default()
                 })
@@ -4609,7 +4655,25 @@ impl App {
     /// apply-to-all, `Esc` cancels the whole thing — rather than to a second
     /// resolver that would have to be kept in step with the first.
     fn plan_upload(&mut self, probe: UploadProbe, now: Instant) {
-        let plan = crate::remote::plan_upload(&probe.sources, &probe.dest, &probe.taken);
+        if probe.skipped_folders > 0 {
+            self.toasts.notice(
+                format!(
+                    "Skipping {}: only files copy on a server",
+                    plural(probe.skipped_folders, "folder", "folders")
+                ),
+                now,
+            );
+        }
+        if probe.sources.is_empty() {
+            return;
+        }
+        let plan =
+            crate::remote::plan_upload(&probe.sources, &probe.dest, &probe.taken, probe.mode);
+        if plan.ready.is_empty() && plan.conflicts.is_empty() {
+            // A cut pasted back into its own folder.
+            self.toasts.notice("Already here", now);
+            return;
+        }
         if plan.is_settled() {
             self.spawn_paste(plan, now);
             return;
@@ -4620,6 +4684,7 @@ impl App {
         let facts: HashMap<PathBuf, dialog::Facts> = probe
             .taken
             .iter()
+            .chain(&probe.source_facts)
             .map(|entry| (entry.path.clone(), dialog::Facts::of(entry.clone())))
             .collect();
         self.dialog = Some(Dialog::Conflict(Box::new(ConflictDialog::with_facts(
@@ -4646,6 +4711,14 @@ impl App {
         let Some(dest) = crate::remote::at_of(&plan.dest_dir) else {
             return;
         };
+        if plan
+            .ready
+            .iter()
+            .any(|item| crate::remote::is_remote(&item.src))
+        {
+            self.spawn_within(plan, dest, now);
+            return;
+        }
         let items: Vec<(PathBuf, df_core::vfs::VfsPath, bool)> = plan
             .ready
             .iter()
@@ -4695,6 +4768,192 @@ impl App {
                     None => Ok(RemoteDone {
                         message: format!("Uploaded {}", plural(done, "file", "files")),
                         invalidate: Some(here),
+                        ..RemoteDone::default()
+                    }),
+                }
+            },
+        );
+    }
+
+    /// `p` in a remote folder with rows of the **same** server in the
+    /// clipboard ([`crate::remote::Transfer::Within`]): a copy the server makes
+    /// on its own disks, or a move that is its rename. Nothing comes through
+    /// this machine.
+    ///
+    /// Asked about first, as an upload is, and through the same probe: the
+    /// names it would take in `dest`, and the sources themselves — what kind
+    /// each is (only files copy; a cut moves folders too) and the facts the
+    /// conflict card shows on its left, which no local `stat` can read.
+    ///
+    // VERIFY-LIVE: on a server running OpenSSH 9.0 or later, `y` a large file,
+    // `p` in another folder of it. The `w` panel should run at the server's
+    // disk speed, not the link's, and the copy must keep the file's date. On
+    // an older server the paste must say it cannot copy on its own and move
+    // no byte. `x`, then `p` in another folder: the rows move at once, and the
+    // folder they left refreshes.
+    fn remote_within(
+        &mut self,
+        mode: PasteMode,
+        sources: Vec<PathBuf>,
+        dest: df_core::vfs::VfsPath,
+        now: Instant,
+    ) {
+        let places: Vec<(PathBuf, df_core::vfs::VfsPath)> = sources
+            .iter()
+            .filter_map(|p| Some((p.clone(), crate::remote::at_of(p)?)))
+            .collect();
+        if places.is_empty() {
+            self.toasts.notice("Nothing to paste", now);
+            return;
+        }
+        let here = dest.clone();
+        self.spawn_remote(
+            format!("Check {}", dest.to_url()),
+            Lane::Micro,
+            move |vfs, ctx| {
+                let mut kept = Vec::new();
+                let mut source_facts = Vec::new();
+                let mut skipped_folders = 0;
+                let mut names = Vec::new();
+                for (path, place) in &places {
+                    let attrs = vfs.stat(place, false, ctx).map_err(|e| e.to_string())?;
+                    // A copy is of a file's bytes; a link or a folder has none
+                    // to copy. A move renames whatever it is.
+                    if mode == PasteMode::Copy && !attrs.is_file() {
+                        skipped_folders += 1;
+                        continue;
+                    }
+                    source_facts.push(df_core::vfs::stat_entry(place, attrs));
+                    kept.push(path.clone());
+                    names.push(place.name().to_string());
+                }
+                let mut taken = Vec::new();
+                for name in &names {
+                    let at = here.join(name);
+                    match vfs.stat(&at, false, ctx) {
+                        Ok(attrs) => taken.push(df_core::vfs::stat_entry(&at, attrs)),
+                        Err(df_core::vfs::VfsError::Status { status, .. })
+                            if status.code == df_core::vfs::StatusCode::NoSuchFile => {}
+                        // As for an upload: anything but "nothing there" is not
+                        // an answer to build on, and nothing moves.
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+                Ok(RemoteDone {
+                    upload: Some(UploadProbe {
+                        dest: here,
+                        sources: kept,
+                        taken,
+                        mode,
+                        source_facts,
+                        skipped_folders,
+                    }),
+                    ..RemoteDone::default()
+                })
+            },
+        );
+    }
+
+    /// Carry out a settled plan between two folders of one server.
+    ///
+    /// A copy is [`Vfs::copy`](df_core::vfs::Vfs::copy) where the answer was
+    /// to overwrite and [`Vfs::copy_new`](df_core::vfs::Vfs::copy_new)
+    /// everywhere else, which claims its `name_1` on the server just before
+    /// the copy, as an upload does. A move is the server's `RENAME` — to a
+    /// name claimed the same way, or, for an overwrite, over a file that is
+    /// removed first (SFTP v3 renames onto nothing), and never over a folder.
+    /// A server that cannot copy on its own stops the run at once with that
+    /// sentence: every file after would be told the same.
+    fn spawn_within(
+        &mut self,
+        plan: df_core::ops::paste::PastePlan,
+        dest: df_core::vfs::VfsPath,
+        now: Instant,
+    ) {
+        let items: Vec<(df_core::vfs::VfsPath, df_core::vfs::VfsPath, bool)> = plan
+            .ready
+            .iter()
+            .filter_map(|item| {
+                Some((
+                    crate::remote::at_of(&item.src)?,
+                    crate::remote::at_of(&item.dst)?,
+                    item.overwrite,
+                ))
+            })
+            .collect();
+        if items.is_empty() {
+            self.toasts.notice("Nothing left to paste", now);
+            return;
+        }
+        let cut = plan.mode == PasteMode::Cut;
+        let mut stale: Vec<df_core::vfs::VfsPath> = Vec::new();
+        for (from, _, _) in &items {
+            if cut {
+                // What was downloaded under the old name is not that row any
+                // more.
+                self.temps.forget(&from.to_url());
+            }
+            if let Some(parent) = from.parent() {
+                if cut && parent != dest && !stale.contains(&parent) {
+                    stale.push(parent);
+                }
+            }
+        }
+        if cut {
+            // Spent by its paste, as a local cut is.
+            self.clipboard.clear();
+        }
+        let count = items.len();
+        let (verb, done_verb) = if cut {
+            ("Move", "Moved")
+        } else {
+            ("Copy", "Copied")
+        };
+        let noun = move |n: usize| {
+            if cut {
+                plural(n, "item", "items")
+            } else {
+                plural(n, "file", "files")
+            }
+        };
+        let here = dest.clone();
+        self.spawn_remote(
+            format!("{verb} {} → {}", noun(count), dest.to_url()),
+            Lane::Macro,
+            move |vfs, ctx| {
+                let mut done = 0;
+                let mut failure: Option<String> = None;
+                for (from, to, overwrite) in &items {
+                    let result = if cut {
+                        move_within(vfs, from, to, *overwrite, ctx)
+                    } else if *overwrite {
+                        vfs.copy(from, to, ctx).map(|_| ())
+                    } else {
+                        vfs.copy_new(from, to, ctx).map(|_| ())
+                    };
+                    match result {
+                        Ok(()) => done += 1,
+                        Err(df_core::vfs::VfsError::Cancelled) => {
+                            return Err(df_core::DfError::Cancelled.to_string())
+                        }
+                        Err(e @ df_core::vfs::VfsError::NoServerCopy { .. }) => {
+                            failure.get_or_insert_with(|| e.to_string());
+                            break;
+                        }
+                        Err(e) => {
+                            failure.get_or_insert_with(|| e.to_string());
+                        }
+                    }
+                }
+                match failure {
+                    Some(message) if done > 0 => {
+                        Err(format!("{done_verb} {} — {message}", noun(done)))
+                    }
+                    Some(message) => Err(message),
+                    None => Ok(RemoteDone {
+                        message: format!("{done_verb} {} on the server", noun(done)),
+                        invalidate: Some(here),
+                        stale,
                         ..RemoteDone::default()
                     }),
                 }
@@ -4995,8 +5254,24 @@ impl App {
         // ends rather than off a mode (see [`crate::remote::Transfer`]).
         match crate::remote::Transfer::of(&clipboard.paths, &dest) {
             crate::remote::Transfer::Local => {}
+            crate::remote::Transfer::Download if clipboard.mode == PasteMode::Cut => {
+                // A move off a server is a download and a remote delete with
+                // no undo behind it. The copy is one `y` away.
+                self.toasts.notice(
+                    "Files move only between folders of one server — y to download a copy",
+                    now,
+                );
+                return;
+            }
             crate::remote::Transfer::Download => {
                 self.remote_download(clipboard.paths.clone(), dest, now);
+                return;
+            }
+            crate::remote::Transfer::Within => {
+                let Some(at) = crate::remote::at_of(&dest) else {
+                    return;
+                };
+                self.remote_within(clipboard.mode, clipboard.paths.clone(), at, now);
                 return;
             }
             crate::remote::Transfer::Upload => {
@@ -5012,7 +5287,7 @@ impl App {
                 // what they are asking for rather than working it out from a
                 // progress bar that runs twice.
                 self.toasts.notice(
-                    "Remote to remote would come through this machine — download it first",
+                    "Between two servers it would come through this machine — download it first",
                     now,
                 );
                 return;
@@ -22788,7 +23063,7 @@ mod tests {
 
         // The rows that would act locally on a remote row are refused by the
         // one list, without a branch of their own.
-        for action in [A::OpenWith(0), A::OpenWithMenu, A::Cut] {
+        for action in [A::OpenWith(0), A::OpenWithMenu] {
             let command = menu_command(action).expect("a verb");
             assert!(
                 crate::remote::inert_remotely(command),
@@ -22796,7 +23071,9 @@ mod tests {
             );
         }
         // …and the ones that genuinely work remotely still do.
-        for action in [A::Open, A::Yank, A::Paste, A::Rename, A::Trash] {
+        // Cut among them: a cut pasted into another folder of the same server is
+        // the server's rename.
+        for action in [A::Open, A::Yank, A::Cut, A::Paste, A::Rename, A::Trash] {
             let command = menu_command(action).expect("a verb");
             assert!(
                 !crate::remote::inert_remotely(command),

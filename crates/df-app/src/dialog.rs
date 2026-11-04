@@ -2561,6 +2561,7 @@ mod tests {
             std::slice::from_ref(&src),
             &dest,
             std::slice::from_ref(&there),
+            df_core::ops::paste::PasteMode::Copy,
         );
         let facts: HashMap<PathBuf, Facts> = [(there.path.clone(), Facts::of(there))]
             .into_iter()

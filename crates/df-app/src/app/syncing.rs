@@ -49,7 +49,16 @@ impl App {
             T::Local => None,
             T::Download => Some(Direction::Download),
             T::Upload => Some(Direction::Upload),
-            // The paste's two refusals, in the sync's words.
+            // The paste's two refusals, in the sync's words. Two folders of
+            // one server would be an `rsync` run *on* that server, which this
+            // does not start.
+            T::Within => {
+                self.toasts.notice(
+                    "A sync between two folders of one server is not supported — paste copies there instead",
+                    now,
+                );
+                return;
+            }
             T::Across => {
                 self.toasts.notice(
                     "Remote to remote would come through this machine — download it first",

@@ -371,8 +371,8 @@ fn permissions_on_a_server_are_one_level_and_journal_nothing() {
     );
 }
 
-/// Remote to remote is refused in words that fit a cloud at either end —
-/// including the case of one of each.
+/// Two different services are refused in words that fit a cloud at either
+/// end — including the case of one of each.
 #[test]
 fn a_paste_between_a_server_and_a_cloud_is_refused_in_neutral_words() {
     let mut app = Fixture::new("cloud-across", &["a.txt"]);
@@ -386,6 +386,59 @@ fn a_paste_between_a_server_and_a_cloud_is_refused_in_neutral_words() {
     app.run(Command::Paste, 10, now);
     assert_eq!(
         toast(&app).as_deref(),
-        Some("Remote to remote would come through this machine — download it first")
+        Some("Between two servers it would come through this machine — download it first")
     );
+}
+
+/// Two folders of one server: the paste goes to the server — a probe of the
+/// destination, then the server's own copy or move — instead of the refusal
+/// two different services get, for a copy and for a cut alike.
+#[test]
+fn a_paste_between_two_folders_of_one_server_asks_that_server() {
+    for mode in [PasteMode::Copy, PasteMode::Cut] {
+        let mut app = Fixture::new("cloud-within", &["a.txt"]);
+        with_services(&mut app, vec![server("box")]);
+        let now = Instant::now();
+        app.navigate(PathBuf::from("sftp://box/srv/out"), now);
+        app.clipboard = Clipboard {
+            mode,
+            paths: vec![PathBuf::from("sftp://box/srv/in/a.txt")],
+        };
+        app.run(Command::Paste, 10, now);
+        assert!(
+            !toast(&app).is_some_and(|t| t.contains("through this machine")),
+            "{mode:?}: {:?}",
+            toast(&app)
+        );
+        assert!(
+            app.engine
+                .snapshot()
+                .iter()
+                .any(|task| task.name == "Check sftp://box/srv/out"),
+            "{mode:?}: {:?}",
+            app.engine.snapshot().iter().map(|t| t.name.clone()).collect::<Vec<_>>()
+        );
+    }
+}
+
+/// `x` works on a server's rows now, and a cut of them pasted into a folder
+/// on this machine is refused by name: its far half would be a delete on the
+/// server with no undo behind it.
+#[test]
+fn a_cut_off_a_server_into_a_local_folder_is_refused() {
+    let mut app = Fixture::new("cloud-cut-down", &["a.txt"]);
+    with_services(&mut app, vec![server("box")]);
+    let now = Instant::now();
+    let local = app.cwd();
+    app.clipboard = Clipboard {
+        mode: PasteMode::Cut,
+        paths: vec![PathBuf::from("sftp://box/srv/a.txt")],
+    };
+    let clipboard = app.clipboard.clone();
+    app.paste_into(&clipboard, local, false, now);
+    assert_eq!(
+        toast(&app).as_deref(),
+        Some("Files move only between folders of one server — y to download a copy")
+    );
+    assert!(app.engine.snapshot().is_empty(), "nothing was started");
 }

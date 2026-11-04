@@ -32,9 +32,11 @@
 //!
 //! Works: browsing, preview of small text files, `o`/`Enter` (download to a
 //! temp file, then the local opener), `r` rename, `a` mkdir, `d` delete,
-//! `y`-then-`p` download, and `p` of locally-yanked files as an upload.
+//! `y`-then-`p` download, `p` of locally-yanked files as an upload, and `y` or
+//! `x` then `p` between two folders of one server — a copy or a move the
+//! server makes itself.
 //!
-//! Does not, and says so: `x` cut, `D`, symlink and hardlink, `;`/`:` shell,
+//! Does not, and says so: `D`, symlink and hardlink, `;`/`:` shell,
 //! `s`/`S` (they are `fd`/`rg` against a directory that is not on this
 //! machine), `O` (the opener picker launches a child process on the row's
 //! path, and a URL is not a file any viewer can open — `o` downloads first and
@@ -49,11 +51,18 @@
 //! the clipboard is a list of paths and these *are* the paths of those rows.
 //! `p` then reads the ladder in one place — [`crate::remote::Transfer::of`]: remote paths into
 //! a local directory are a download, local paths into a remote directory are an
-//! upload, remote-to-remote is refused in v1 (it would be a download and an
-//! upload through this machine, and the user should be told that is what they
-//! are asking for rather than discovering it from the progress bar), and
-//! local-to-local is the paste engine that already exists. One clipboard, one
-//! `p`, and the decision made from the two ends rather than from a mode.
+//! upload, and local-to-local is the paste engine that already exists. Remote
+//! paths into another folder of the *same* service are that service's own
+//! copy or move, and no byte of them comes through this machine: on SFTP a
+//! copy is OpenSSH's `copy-data` extension and a move is `RENAME`; on rclone
+//! they are `copyfile` and `movefile` with the remote at both ends, which the
+//! provider carries out where it can. A server without `copy-data` (OpenSSH
+//! before 9.0) says so and copies nothing. Between two *different* services it
+//! is refused (it would be a download and an upload through this machine, and
+//! the user should be told that is what they are asking for rather than
+//! discovering it from the progress bar), and so is a cut pasted into a local
+//! folder, whose remote half would be a delete with no undo. One clipboard,
+//! one `p`, and the decision made from the two ends rather than from a mode.
 //!
 //! ### And an upload asks before it destroys
 //!
@@ -263,12 +272,13 @@ pub fn inert_remotely(command: df_core::keymap::Command) -> bool {
     use df_core::keymap::Command as C;
     matches!(
         command,
-        // A cut is a move, and a move whose two ends are on different machines
-        // is a copy and a delete that has to be undoable. Not in v1.
-        C::YankCut
-            // `D` is "no trash, no undo" — which is what remote `d` already is.
-            // Two keys for one irreversible thing is one key too many.
-            | C::DeletePermanently
+        // `x` is live: a cut pasted into another folder of the same server is
+        // the server's own rename (see [`Transfer::Within`]); one pasted
+        // anywhere else is refused by name at the `p`.
+        //
+        // `D` is "no trash, no undo" — which is what remote `d` already is.
+        // Two keys for one irreversible thing is one key too many.
+        C::DeletePermanently
             | C::SymlinkAbsolute
             | C::SymlinkRelative
             | C::Hardlink
@@ -316,7 +326,13 @@ pub enum Transfer {
     Download,
     /// Local paths into a remote directory.
     Upload,
-    /// Both ends remote. Refused in v1 — see the module note.
+    /// Remote paths into another folder of the **same** service: a copy the
+    /// server makes on its own disks (SFTP's `copy-data`, a provider's
+    /// server-side copy through rclone) or a move that is its rename. No byte
+    /// comes through this machine.
+    Within,
+    /// Both ends remote, on two different services. Refused — see the module
+    /// note.
     Across,
     /// A mixed clipboard. Refused, because half a paste is worse than none.
     Mixed,
@@ -331,7 +347,17 @@ impl Transfer {
         let mixed = remote_sources > 0 && remote_sources < sources.len();
         match (mixed, remote_sources > 0, remote_dest) {
             (true, _, _) => Transfer::Mixed,
-            (_, true, true) => Transfer::Across,
+            (_, true, true) => {
+                let service = at_of(dest).map(|at| at.service);
+                let alike = sources
+                    .iter()
+                    .all(|p| at_of(p).map(|at| at.service) == service);
+                if alike {
+                    Transfer::Within
+                } else {
+                    Transfer::Across
+                }
+            }
             (_, true, false) => Transfer::Download,
             (_, false, true) => Transfer::Upload,
             (_, false, false) => Transfer::Local,
@@ -355,11 +381,21 @@ impl Transfer {
 ///
 /// Pure: `taken` is the listing the probe brought back, so what the plan says
 /// is a table test rather than something that needs a server.
-pub fn plan_upload(sources: &[PathBuf], dest: &VfsPath, taken: &[Entry]) -> PastePlan {
+///
+/// The same plan answers a paste between two folders of one server
+/// ([`Transfer::Within`]): `sources` are then `sftp://…` rows of that server
+/// and `mode` may be a cut, which an upload's never is — a cut whose two ends
+/// are on different machines would be a copy and a delete. A source pasted
+/// into the folder it is already in is what it is locally: a copy gets the
+/// next free name without asking, a cut is nothing to do.
+pub fn plan_upload(
+    sources: &[PathBuf],
+    dest: &VfsPath,
+    taken: &[Entry],
+    mode: df_core::ops::paste::PasteMode,
+) -> PastePlan {
     let mut plan = PastePlan {
-        // Never `Cut`: a cut whose two ends are on different machines is a copy
-        // and a delete, which is exactly what `inert_remotely` refuses.
-        mode: df_core::ops::paste::PasteMode::Copy,
+        mode,
         dest_dir: display(dest),
         ready: Vec::new(),
         conflicts: Vec::new(),
@@ -373,6 +409,20 @@ pub fn plan_upload(sources: &[PathBuf], dest: &VfsPath, taken: &[Entry]) -> Past
         let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             continue;
         };
+        let beside_itself = at_of(src).and_then(|at| at.parent()).as_ref() == Some(dest);
+        if beside_itself {
+            if mode == df_core::ops::paste::PasteMode::Cut {
+                plan.no_ops.push(src.clone());
+            } else if let Some(free) = free_name(&name, taken, &claimed) {
+                claimed.push(free.clone());
+                plan.ready.push(PasteItem {
+                    src: src.clone(),
+                    dst: display(&dest.join(&free)),
+                    overwrite: false,
+                });
+            }
+            continue;
+        }
         let on_server = taken.iter().any(|entry| entry.name == name);
         if !on_server && !claimed.contains(&name) {
             claimed.push(name.clone());
@@ -765,6 +815,7 @@ pub fn card(
 mod tests {
     use super::*;
     use df_core::fs::Kind;
+    use df_core::ops::paste::PasteMode;
 
     fn entry(name: &str, dir: &str, len: u64, mime: &'static str, is_dir: bool) -> Entry {
         Entry {
@@ -867,13 +918,81 @@ mod tests {
         );
         assert_eq!(
             Transfer::of(std::slice::from_ref(&remote), there),
-            Transfer::Across
+            Transfer::Within,
+            "two folders of one server: the server's own copy"
+        );
+        assert_eq!(
+            Transfer::of(
+                std::slice::from_ref(&remote),
+                Path::new("sftp://showandtour2/srv")
+            ),
+            Transfer::Across,
+            "two servers"
+        );
+        assert_eq!(
+            Transfer::of(
+                &[remote.clone(), PathBuf::from("sftp://showandtour2/b.txt")],
+                there
+            ),
+            Transfer::Across,
+            "a clipboard from two servers is not one server's copy"
         );
         // Half a paste is worse than none.
         assert_eq!(Transfer::of(&[local, remote], here), Transfer::Mixed);
         // An empty clipboard reads as local, which is what the existing "there
         // is nothing yanked" notice is already about.
         assert_eq!(Transfer::of(&[], there), Transfer::Upload);
+    }
+
+    /// A paste between two folders of one server plans as a local paste
+    /// would: into another folder a free name is ready and a taken one is a
+    /// conflict, whether it is a copy or a cut; back into the folder it came
+    /// from, a copy takes the next free name without asking and a cut is
+    /// nothing to do.
+    #[test]
+    fn a_paste_within_one_server_plans_like_a_local_one() {
+        let src_dir = "sftp://showandtour1/srv/in";
+        let a = PathBuf::from(format!("{src_dir}/a.txt"));
+        let b = PathBuf::from(format!("{src_dir}/b.txt"));
+        let elsewhere = VfsPath::new("showandtour1", "/srv/out");
+        let taken = [entry(
+            "b.txt",
+            "sftp://showandtour1/srv/out",
+            1,
+            "text/plain",
+            false,
+        )];
+
+        for mode in [PasteMode::Copy, PasteMode::Cut] {
+            let plan = plan_upload(&[a.clone(), b.clone()], &elsewhere, &taken, mode);
+            assert_eq!(plan.mode, mode);
+            assert_eq!(plan.ready.len(), 1, "{mode:?}");
+            assert_eq!(plan.ready[0].src, a);
+            assert_eq!(
+                plan.ready[0].dst,
+                PathBuf::from("sftp://showandtour1/srv/out/a.txt")
+            );
+            assert_eq!(plan.conflicts.len(), 1, "{mode:?}");
+            assert_eq!(plan.conflicts[0].src, b);
+            assert_eq!(
+                plan.conflicts[0].suggested,
+                PathBuf::from("sftp://showandtour1/srv/out/b_1.txt")
+            );
+        }
+
+        // Back into its own folder: the probe found the source itself there.
+        let home = VfsPath::new("showandtour1", "/srv/in");
+        let itself = [entry("a.txt", src_dir, 1, "text/plain", false)];
+        let copy = plan_upload(std::slice::from_ref(&a), &home, &itself, PasteMode::Copy);
+        assert!(copy.is_settled(), "a duplicate is not a question");
+        assert_eq!(
+            copy.ready[0].dst,
+            PathBuf::from("sftp://showandtour1/srv/in/a_1.txt")
+        );
+        assert!(!copy.ready[0].overwrite);
+        let cut = plan_upload(std::slice::from_ref(&a), &home, &itself, PasteMode::Cut);
+        assert!(cut.ready.is_empty() && cut.conflicts.is_empty());
+        assert_eq!(cut.no_ops, [a]);
     }
 
     /// **The bug this pins**: an upload was a bare `TRUNC` open, so `p` of a
@@ -906,7 +1025,7 @@ mod tests {
             PathBuf::from("/home/brian/site/index.html"),
             PathBuf::from("/home/brian/site/new.css"),
         ];
-        let mut plan = plan_upload(&sources, &dest, &taken);
+        let mut plan = plan_upload(&sources, &dest, &taken, PasteMode::Copy);
 
         // The free name goes straight through, addressed as a URL.
         assert_eq!(plan.ready.len(), 1);
@@ -949,7 +1068,7 @@ mod tests {
 
         // Overwrite is the *deliberate* answer, and only it sets the flag the
         // upload reads to allow a replacement.
-        let mut plan = plan_upload(&sources, &dest, &taken);
+        let mut plan = plan_upload(&sources, &dest, &taken, PasteMode::Copy);
         let src = plan.conflicts[0].src.clone();
         plan.resolve(&src, &Resolution::Overwrite)
             .expect("answered");
@@ -965,7 +1084,7 @@ mod tests {
         );
 
         // Skip leaves the server's file alone and uploads nothing for it.
-        let mut plan = plan_upload(&sources, &dest, &taken);
+        let mut plan = plan_upload(&sources, &dest, &taken, PasteMode::Copy);
         let src = plan.conflicts[0].src.clone();
         plan.resolve(&src, &Resolution::Skip).expect("answered");
         assert!(plan.is_settled());
@@ -982,7 +1101,7 @@ mod tests {
             PathBuf::from("/home/brian/a/notes.txt"),
             PathBuf::from("/home/brian/b/notes.txt"),
         ];
-        let plan = plan_upload(&sources, &dest, &[]);
+        let plan = plan_upload(&sources, &dest, &[], PasteMode::Copy);
         assert!(plan.is_settled(), "nothing is on the server to ask about");
         let dsts: Vec<PathBuf> = plan.ready.iter().map(|i| i.dst.clone()).collect();
         assert_eq!(
@@ -1154,6 +1273,14 @@ mod tests {
         );
         assert_eq!(
             Transfer::of(
+                std::slice::from_ref(&cloud),
+                Path::new("rclone://r2/bucket")
+            ),
+            Transfer::Within,
+            "one cloud remote: its own server-side copy"
+        );
+        assert_eq!(
+            Transfer::of(
                 std::slice::from_ref(&server),
                 Path::new("rclone://r2/bucket")
             ),
@@ -1222,7 +1349,6 @@ mod tests {
     fn the_commands_that_cannot_work_remotely_are_named() {
         use df_core::keymap::Command as C;
         for c in [
-            C::YankCut,
             C::DeletePermanently,
             C::Hardlink,
             C::Shell,
@@ -1241,6 +1367,7 @@ mod tests {
         for c in [
             C::Paste,
             C::Yank,
+            C::YankCut,
             C::Trash,
             C::Rename,
             C::Create,

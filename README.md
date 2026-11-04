@@ -122,6 +122,18 @@ open.
   purging at once. It runs as a task you can cancel from `w`, waits while the trash is
   open in a tab (opening the trash stops one that is running), never runs from a file
   dialog, and never touches an item whose deletion date it cannot read.
+- **Copies that stay on the server.** A copy between two folders of an NFS share is the
+  server's own (`copy_file_range`, which NFS 4.2 sends as a `COPY`), so no file data
+  crosses the network; on a local disk it is the kernel's copy, after a reflink where the
+  filesystem has one. Between two folders of one SFTP server, `y` or `x` then `p` is the
+  server's copy (OpenSSH 9.0 or later, through its `copy-data` extension; an older server
+  says it cannot and copies nothing) or its rename, and between two folders of one rclone
+  remote it is the provider's server-side copy or move.
+- **Checked pastes.** Every copied item is compared with its original by names, kinds and
+  sizes once it lands (the toast says `· checked`); one that does not match is an error,
+  and a copy the paste made is removed. A move to another drive flushes the copy, reads
+  both sides back from the drive and compares their SHA-256 before the original is
+  deleted (`· verified`); a mismatch or a cancel keeps the original and removes the copy.
 - **SFTP.** Hosts from yazi's `vfs.toml` browse as directories, with download-on-open and
   upload-on-drop.
 - **Cloud storage.** Every remote in `rclone.conf` (Google Drive, Dropbox, S3, R2, anything
