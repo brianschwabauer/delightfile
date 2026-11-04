@@ -184,6 +184,13 @@ fn every_request_survives_the_wire() {
             target: b"target".to_vec(),
             link: b"the-link".to_vec(),
         },
+        Request::CopyData {
+            read_handle: b"r1".to_vec(),
+            read_offset: 1 << 33,
+            read_len: 8 << 20,
+            write_handle: b"w22".to_vec(),
+            write_offset: (1 << 33) + 5,
+        },
     ];
     for request in requests {
         request_roundtrip(request);
@@ -490,6 +497,20 @@ fn unknown_packet_types_are_unexpected_not_fatal_panics() {
         decode_reply(&packet),
         Err(ProtocolError::UnexpectedType { kind: 200, .. })
     ));
+    // 200 is `EXTENDED` as a request, which is decoded for the one extension
+    // this client sends; any other kind, and any other extension, is refused.
+    let unknown = Packet {
+        kind: 199,
+        body: vec![0, 0, 0, 1],
+    };
+    assert!(matches!(
+        decode_request(&unknown),
+        Err(ProtocolError::UnexpectedType { kind: 199, .. })
+    ));
+    let mut e = wire::Encoder::request(wire::FXP_EXTENDED, 1);
+    e.put_str("posix-rename@openssh.com");
+    let bytes = e.finish().unwrap();
+    let packet = Packet::parse(&bytes).unwrap();
     assert!(matches!(
         decode_request(&packet),
         Err(ProtocolError::UnexpectedType { kind: 200, .. })
@@ -1331,6 +1352,139 @@ pub(super) fn collect_listing(vfs: &Vfs, token: super::VfsToken) -> Vec<VfsUpdat
         assert!(Instant::now() < deadline, "the listing never finished");
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// A copy between two folders of one server, done by the server: OpenSSH's
+/// `copy-data` against its own `sftp-server`. The bytes arrive whole, the bar
+/// counts every one, the source's mode and date come along, a name that is
+/// taken is never replaced by `copy_new`, a deliberate `copy` replaces, a
+/// folder is refused, and nothing is left behind under a scratch name.
+#[cfg(unix)]
+#[test]
+fn sftp_server_copies_between_its_own_folders() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(server) = find_sftp_server() else {
+        eprintln!("skipping sftp_server_copies_between_its_own_folders: no sftp-server binary");
+        return;
+    };
+    let remote = TempDir::new("vfs-copy");
+    // More than one `copy-data` request (8 MiB each), and not a multiple of one.
+    let big: Vec<u8> = (0..(17u32 << 20) + 3).map(|i| (i % 249) as u8).collect();
+    let src = remote.file("big.bin", &big);
+    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let mtime = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&src)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    std::fs::create_dir(remote.path.join("into")).unwrap();
+    std::fs::write(remote.path.join("into/taken.txt"), b"keep me").unwrap();
+    std::fs::write(remote.path.join("small.txt"), b"small").unwrap();
+
+    let mut service = Service::direct("test", &server, vec!["-e".into()]);
+    service.root = Some(remote.path.display().to_string());
+    let mut config = VfsConfig::default();
+    config.insert(service);
+    let vfs = Vfs::with_config(config, Vec::new(), no_notifier());
+    let root = VfsPath::new("test", "");
+
+    let sink = Arc::new(CountingSink::default());
+    let ctx = TaskCtx::with_sink(
+        Arc::new(TaskFlags::new()),
+        Arc::clone(&sink) as Arc<dyn ProgressSink>,
+    );
+    let (n, landed) = vfs
+        .copy_new(
+            &root.join("big.bin"),
+            &root.join("into").join("big.bin"),
+            &ctx,
+        )
+        .unwrap();
+    assert_eq!(n, big.len() as u64);
+    assert_eq!(landed, root.join("into").join("big.bin"));
+    assert_eq!(
+        std::fs::read(remote.path.join("into/big.bin")).unwrap(),
+        big
+    );
+    assert_eq!(sink.total.load(Ordering::SeqCst), big.len() as u64);
+    assert_eq!(sink.advanced.load(Ordering::SeqCst), big.len() as u64);
+    let meta = std::fs::metadata(remote.path.join("into/big.bin")).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o640 & !0o022 & 0o777);
+    assert_eq!(meta.modified().unwrap(), mtime, "the date comes along");
+
+    // `copy_new` onto a taken name climbs the ladder; the old file stays.
+    let ctx = TaskCtx::detached();
+    let (_, landed) = vfs
+        .copy_new(
+            &root.join("small.txt"),
+            &root.join("into").join("taken.txt"),
+            &ctx,
+        )
+        .unwrap();
+    assert_eq!(landed, root.join("into").join("taken_1.txt"));
+    assert_eq!(
+        std::fs::read(remote.path.join("into/taken.txt")).unwrap(),
+        b"keep me"
+    );
+    assert_eq!(
+        std::fs::read(remote.path.join("into/taken_1.txt")).unwrap(),
+        b"small"
+    );
+
+    // `copy` is the deliberate overwrite.
+    vfs.copy(
+        &root.join("small.txt"),
+        &root.join("into").join("taken.txt"),
+        &ctx,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(remote.path.join("into/taken.txt")).unwrap(),
+        b"small"
+    );
+
+    // An empty file is a copy with no `copy-data` at all.
+    std::fs::write(remote.path.join("empty"), b"").unwrap();
+    vfs.copy(&root.join("empty"), &root.join("into").join("empty"), &ctx)
+        .unwrap();
+    assert_eq!(std::fs::read(remote.path.join("into/empty")).unwrap(), b"");
+
+    // A folder is refused, and says so.
+    let err = vfs
+        .copy(&root.join("into"), &root.join("into-again"), &ctx)
+        .unwrap_err();
+    assert!(err.to_string().contains("only files"), "{err}");
+    assert!(!remote.path.join("into-again").exists());
+
+    // A cancelled copy leaves nothing, under any name.
+    let flags = Arc::new(TaskFlags::new());
+    flags.cancel();
+    let cancelled = TaskCtx::with_sink(flags, Arc::new(crate::tasks::NullSink));
+    let err = vfs
+        .copy(
+            &root.join("big.bin"),
+            &root.join("into").join("again.bin"),
+            &cancelled,
+        )
+        .unwrap_err();
+    assert!(matches!(err, VfsError::Cancelled), "{err}");
+
+    // Across services is not a copy this can do.
+    let err = vfs
+        .copy(&root.join("big.bin"), &VfsPath::new("other", "x"), &ctx)
+        .unwrap_err();
+    assert!(matches!(err, VfsError::UnknownService { .. }), "{err}");
+
+    let leftovers: Vec<_> = std::fs::read_dir(remote.path.join("into"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".df-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    assert!(!remote.path.join("into/again.bin").exists());
 }
 
 /// The whole protocol against OpenSSH's own `sftp-server`, spawned directly on

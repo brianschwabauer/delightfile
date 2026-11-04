@@ -453,6 +453,7 @@ impl Daemon {
                 self.download(&remote, &local, ctx).map(Outcome::Bytes)
             }
             Op::Upload { local, remote } => self.upload(&local, &remote, ctx).map(Outcome::Bytes),
+            Op::Copy { from, to } => self.copy(&from, &to, ctx).map(Outcome::Bytes),
             Op::RealPath { .. } => Err(self.unsupported("realpath")),
             Op::ReadLink { .. } => Err(self.unsupported("reading a link")),
             Op::Symlink { .. } => Err(self.unsupported("a symlink")),
@@ -695,6 +696,34 @@ impl Daemon {
             ("dstRemote", Json::from(remote_of(remote))),
         ]);
         self.run_job("operations/copyfile", params, ctx, Some(meta.len()), remote)
+    }
+
+    /// Copy the file `from` to `to` on this remote, as a job.
+    ///
+    /// `operations/copyfile` with the remote at both ends: rclone has the
+    /// provider copy it — a server-side copy on Drive, Dropbox, S3, R2 and
+    /// most of the rest — and streams it through the daemon only for a
+    /// provider with no copy of its own. **Replaces whatever is at `to`**, as
+    /// [`super::Vfs::copy`] says; the object is committed only once whole.
+    fn copy(&mut self, from: &VfsPath, to: &VfsPath, ctx: &TaskCtx) -> Result<u64, VfsError> {
+        let attrs = self.stat(from)?;
+        if attrs.is_dir() {
+            return Err(VfsError::Status {
+                path: from.to_url(),
+                status: Status {
+                    code: StatusCode::Failure,
+                    message: "is a folder, and only files copy".to_string(),
+                },
+            });
+        }
+        let params = Json::object([
+            ("srcFs", Json::from(self.fs.as_str())),
+            ("srcRemote", Json::from(remote_of(from))),
+            ("dstFs", Json::from(self.fs.as_str())),
+            ("dstRemote", Json::from(remote_of(to))),
+        ]);
+        let total = attrs.size.unwrap_or(0);
+        self.run_job("operations/copyfile", params, ctx, Some(total), from)
     }
 
     // ── Jobs ────────────────────────────────────────────────────────────────

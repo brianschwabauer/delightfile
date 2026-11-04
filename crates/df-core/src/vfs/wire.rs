@@ -80,6 +80,9 @@ pub const FXP_STAT: u8 = 17;
 pub const FXP_RENAME: u8 = 18;
 pub const FXP_READLINK: u8 = 19;
 pub const FXP_SYMLINK: u8 = 20;
+/// A vendor extension's request: `string name` then the extension's own
+/// fields. Only [`Request::CopyData`] is sent.
+pub const FXP_EXTENDED: u8 = 200;
 
 pub const FXP_STATUS: u8 = 101;
 pub const FXP_HANDLE: u8 = 102;
@@ -90,6 +93,10 @@ pub const FXP_ATTRS: u8 = 105;
 /// The only version this client speaks. See the module header for why 3 is not
 /// a conservative choice but the *correct* one.
 pub const SFTP_VERSION: u32 = 3;
+
+/// OpenSSH's server-side copy (`sftp-server` since 9.0), offered in the
+/// `VERSION` reply's extension list. See [`Request::CopyData`].
+pub const EXT_COPY_DATA: &str = "copy-data";
 
 /// The largest packet this client will send or accept, in bytes.
 ///
@@ -755,6 +762,19 @@ pub enum Request {
         target: Vec<u8>,
         link: Vec<u8>,
     },
+    /// OpenSSH's `copy-data` extension: the server copies `read_len` bytes of
+    /// the file open on `read_handle`, from `read_offset`, into the file open
+    /// on `write_handle` at `write_offset`, on its own disks — no byte of it
+    /// comes over the connection. A `read_len` of 0 means "to the end of the
+    /// file". Answered with a `STATUS`. Sent only to a server whose `VERSION`
+    /// named [`EXT_COPY_DATA`].
+    CopyData {
+        read_handle: Vec<u8>,
+        read_offset: u64,
+        read_len: u64,
+        write_handle: Vec<u8>,
+        write_offset: u64,
+    },
 }
 
 impl Request {
@@ -778,6 +798,7 @@ impl Request {
             Request::Rename { .. } => FXP_RENAME,
             Request::ReadLink { .. } => FXP_READLINK,
             Request::Symlink { .. } => FXP_SYMLINK,
+            Request::CopyData { .. } => FXP_EXTENDED,
         }
     }
 
@@ -841,6 +862,20 @@ impl Request {
             Request::Symlink { target, link } => {
                 e.put_bytes(target);
                 e.put_bytes(link);
+            }
+            Request::CopyData {
+                read_handle,
+                read_offset,
+                read_len,
+                write_handle,
+                write_offset,
+            } => {
+                e.put_str(EXT_COPY_DATA);
+                e.put_bytes(read_handle);
+                e.put_u64(*read_offset);
+                e.put_u64(*read_len);
+                e.put_bytes(write_handle);
+                e.put_u64(*write_offset);
             }
         }
         e.finish()
@@ -939,6 +974,27 @@ pub fn decode_request(packet: &Packet) -> Result<(u32, Request), ProtocolError> 
             let target = d.get_bytes()?.to_vec();
             let link = d.get_bytes()?.to_vec();
             Request::Symlink { target, link }
+        }
+        FXP_EXTENDED => {
+            let name = d.get_string_lossy()?;
+            if name != EXT_COPY_DATA {
+                return Err(ProtocolError::UnexpectedType {
+                    kind: FXP_EXTENDED,
+                    expected: "the copy-data extension",
+                });
+            }
+            let read_handle = d.get_bytes()?.to_vec();
+            let read_offset = d.get_u64()?;
+            let read_len = d.get_u64()?;
+            let write_handle = d.get_bytes()?.to_vec();
+            let write_offset = d.get_u64()?;
+            Request::CopyData {
+                read_handle,
+                read_offset,
+                read_len,
+                write_handle,
+                write_offset,
+            }
         }
         kind => {
             return Err(ProtocolError::UnexpectedType {

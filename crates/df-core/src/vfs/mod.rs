@@ -322,6 +322,13 @@ pub enum VfsError {
     #[error("{service}: {op} is not something rclone can do")]
     Unsupported { service: String, op: &'static str },
 
+    /// A copy between two places on one SFTP server, asked of a server whose
+    /// `sftp-server` does not offer `copy-data` (OpenSSH before 9.0, or not
+    /// OpenSSH). The copy is refused rather than sent through this machine,
+    /// which would be a download and an upload the user did not ask for.
+    #[error("{service} cannot copy files on its own: its SFTP server has no copy-data (OpenSSH 9.0 and later do)")]
+    NoServerCopy { service: String },
+
     /// `ssh` could not log in — keys, agent, host key. The detail is ssh's own
     /// stderr, which names the actual reason ("Permission denied (publickey)").
     #[error("{service}: cannot log in: {detail}")]
@@ -399,6 +406,7 @@ impl VfsError {
                 | VfsError::Cancelled
                 | VfsError::UnknownService { .. }
                 | VfsError::Unsupported { .. }
+                | VfsError::NoServerCopy { .. }
         )
     }
 }
@@ -508,6 +516,7 @@ enum Op {
     Chmod { path: VfsPath, mode: u32 },
     Download { remote: VfsPath, local: PathBuf },
     Upload { local: PathBuf, remote: VfsPath },
+    Copy { from: VfsPath, to: VfsPath },
 }
 
 enum Outcome {
@@ -854,6 +863,56 @@ impl Vfs {
         }
     }
 
+    /// Copy the file `from` to `to` on the same service **without its bytes
+    /// coming through this machine**, with progress on `ctx`. Returns the byte
+    /// count.
+    ///
+    /// On SFTP it is OpenSSH's `copy-data`: the server reads and writes on its
+    /// own disks, a few MiB per request, and a server without the extension is
+    /// [`VfsError::NoServerCopy`] rather than a silent round trip. On rclone it
+    /// is `operations/copyfile` with both ends on the remote, which the
+    /// provider carries out itself wherever it has a server-side copy (Drive,
+    /// Dropbox, S3 and R2 among them).
+    ///
+    /// **This replaces whatever is at `to`**, as [`Vfs::upload`] does, and the
+    /// same way: on SFTP the bytes go to a sibling scratch file whose size is
+    /// checked against the source's before it is renamed into place, so a
+    /// failed, short or cancelled copy leaves `to` as it was.
+    /// [`Vfs::copy_new`] is the one that never replaces.
+    pub fn copy(&self, from: &VfsPath, to: &VfsPath, ctx: &TaskCtx) -> Result<u64, VfsError> {
+        if from.service != to.service {
+            return Err(VfsError::UnknownService {
+                service: to.service.clone(),
+            });
+        }
+        match self.op(
+            &from.service,
+            Op::Copy {
+                from: from.clone(),
+                to: to.clone(),
+            },
+            ctx,
+        )? {
+            Outcome::Bytes(n) => Ok(n),
+            _ => Err(VfsError::Closed),
+        }
+    }
+
+    /// [`Vfs::copy`] beside `to` **without ever replacing anything**: the
+    /// first free `name`, `name_1`… is claimed on the server immediately
+    /// before the copy, as [`Vfs::upload_new`] claims one for an upload. Says
+    /// what the copy was called.
+    pub fn copy_new(
+        &self,
+        from: &VfsPath,
+        to: &VfsPath,
+        ctx: &TaskCtx,
+    ) -> Result<(u64, VfsPath), VfsError> {
+        let target = self.unique_name(to, ctx)?;
+        let bytes = self.copy(from, &target, ctx)?;
+        Ok((bytes, target))
+    }
+
     // ── Plumbing ────────────────────────────────────────────────────────────
 
     fn unit(&self, service: &str, op: Op, ctx: &TaskCtx) -> Result<(), VfsError> {
@@ -1070,6 +1129,7 @@ fn run_op(conn: &mut Connection, op: Op, ctx: &TaskCtx) -> Result<Outcome, VfsEr
         Op::Chmod { path, mode } => conn.chmod(&path, mode).map(|()| Outcome::Unit),
         Op::Download { remote, local } => conn.download(&remote, &local, ctx).map(Outcome::Bytes),
         Op::Upload { local, remote } => conn.upload(&local, &remote, ctx).map(Outcome::Bytes),
+        Op::Copy { from, to } => conn.copy(&from, &to, ctx).map(Outcome::Bytes),
     }
 }
 

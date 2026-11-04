@@ -117,6 +117,15 @@ pub const MAX_STDERR: usize = 8 * 1024;
 /// connection.
 const SCRATCH: usize = 64 * 1024;
 
+/// How much one `copy-data` request asks the server to copy.
+///
+/// The request is answered once the server has copied it, inside
+/// [`OP_TIMEOUT`], so the size is set by the slowest disk worth serving: 8 MiB
+/// is a tenth of a second on a spinning disk and eight seconds at a USB
+/// stick's 1 MB/s, well inside the 30 s. Small enough too that a cancel
+/// between requests lands promptly.
+const COPY_DATA_CHUNK: u64 = 8 << 20;
+
 /// How long to wait for `ssh`'s parting words after its stdout dies.
 ///
 /// When stdout hits EOF (or stdin breaks), the useful diagnosis is on stderr —
@@ -329,6 +338,10 @@ pub(super) struct Connection {
     /// first use and kept, because it cannot change under a live session and a
     /// `REALPATH` per listing is a round trip spent on a constant.
     home: Option<String>,
+    /// The extension names the server's `VERSION` offered — what decides
+    /// whether a copy between two of its folders can be the server's own
+    /// ([`wire::EXT_COPY_DATA`]).
+    extensions: Vec<String>,
 }
 
 impl Connection {
@@ -357,7 +370,11 @@ impl Connection {
             Err(e) => return Err(e),
         };
         let (_, reply) = wire::decode_reply(&packet).map_err(|e| transport.protocol(e))?;
-        let Reply::Version { version, .. } = reply else {
+        let Reply::Version {
+            version,
+            extensions,
+        } = reply
+        else {
             return Err(transport.protocol(wire::ProtocolError::UnexpectedType {
                 kind: packet.kind,
                 expected: "VERSION",
@@ -374,7 +391,13 @@ impl Connection {
             // on it.
             next_id: 1,
             home: None,
+            extensions: extensions.into_iter().map(|(name, _)| name).collect(),
         };
+        log::debug!(
+            "vfs {}: server extensions {:?}",
+            connection.service.name,
+            connection.extensions
+        );
         // Resolve the login (or configured `root`) directory now, not lazily:
         // every relative path in every later request resolves against it, so a
         // connection without it would quietly address the server's *cwd* —
@@ -873,11 +896,11 @@ impl Connection {
     /// step cannot half-succeed. Dotted, so it is hidden from a listing that
     /// catches it mid-flight, and stamped with a pid and a counter so two
     /// uploads of the same name from the same session do not collide.
-    fn upload_temp(remote: &VfsPath) -> VfsPath {
+    fn scratch_beside(remote: &VfsPath, verb: &str) -> VfsPath {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let name = format!(".{}.df-upload-{}-{n}", remote.name(), std::process::id());
+        let name = format!(".{}.df-{verb}-{}-{n}", remote.name(), std::process::id());
         match remote.parent() {
             Some(parent) => parent.join(&name),
             None => VfsPath::new(&remote.service, name),
@@ -911,7 +934,7 @@ impl Connection {
         // temporary instead, and the destination is only touched once there is a
         // whole file to put there. `FXF_EXCL` on the temp so two uploads
         // running at once cannot pick the same scratch name and interleave.
-        let scratch = Self::upload_temp(remote);
+        let scratch = Self::scratch_beside(remote, "upload");
         let wire_path = self.wire_path(&scratch).into_bytes();
         let reply = self.round_trip(
             Request::Open {
@@ -1031,6 +1054,193 @@ impl Connection {
                 other => return Err(self.unexpected(&other, "STATUS")),
             }
         }
+    }
+
+    /// Copy the file `from` to `to` on this server with `copy-data`: the
+    /// server moves the bytes on its own disks and this side only asks, one
+    /// [`COPY_DATA_CHUNK`] at a time, with a checkpoint between asks. Returns
+    /// the byte count.
+    ///
+    /// The landing is [`Connection::upload`]'s: a sibling scratch file opened
+    /// `EXCL`, renamed over `to` only once it is whole, removed on any failure
+    /// or cancel. *Whole* is checked, not assumed — before the rename the
+    /// scratch file's size must be the source's, read again after the copy, so
+    /// a source that shrank or grew mid-copy, or a server that copied less than
+    /// it said, is an error and never a file with the right name and the wrong
+    /// contents. The copy takes the source's permission bits and its dates, as
+    /// a local paste does.
+    pub(super) fn copy(
+        &mut self,
+        from: &VfsPath,
+        to: &VfsPath,
+        ctx: &TaskCtx,
+    ) -> Result<u64, VfsError> {
+        if !self.extensions.iter().any(|e| e == wire::EXT_COPY_DATA) {
+            return Err(VfsError::NoServerCopy {
+                service: self.service.name.clone(),
+            });
+        }
+        let attrs = self.stat(from, true)?;
+        if !attrs.is_file() {
+            return Err(self.status_error(
+                from,
+                Status {
+                    code: StatusCode::Failure,
+                    message: "only files copy on the server, and this is not one".to_string(),
+                },
+            ));
+        }
+        let size = attrs.size.unwrap_or(0);
+        ctx.set_total(size, 1);
+
+        let wire_path = self.wire_path(from).into_bytes();
+        let reply = self.round_trip(
+            Request::Open {
+                path: wire_path,
+                pflags: wire::FXF_READ,
+                attrs: Attrs::empty(),
+            },
+            "open",
+        )?;
+        let reader = self.expect_handle(from, reply)?;
+
+        let scratch = Self::scratch_beside(to, "copy");
+        let wire_path = self.wire_path(&scratch).into_bytes();
+        let opened = self.round_trip(
+            Request::Open {
+                path: wire_path,
+                pflags: wire::FXF_WRITE | wire::FXF_CREAT | wire::FXF_EXCL,
+                // The server's umask still applies, as `cp` without `-p` has it.
+                attrs: attrs
+                    .permissions
+                    .map_or_else(Attrs::empty, |mode| Attrs::permissions(mode & 0o7777)),
+            },
+            "open",
+        );
+        let writer = match opened.and_then(|reply| self.expect_handle(&scratch, reply)) {
+            Ok(handle) => handle,
+            Err(e) => {
+                self.close_quietly(&reader);
+                return Err(e);
+            }
+        };
+
+        let outcome = self.copy_body(&reader, &writer, from, size, ctx);
+        self.close_quietly(&reader);
+        self.close_quietly(&writer);
+        let landed = outcome.and_then(|copied| self.check_landed(from, &scratch, copied));
+        let copied = match landed {
+            Ok(copied) => copied,
+            Err(e) => {
+                if let Err(cleanup) = self.remove(&scratch) {
+                    log::warn!(
+                        "vfs: partial copy {} left behind: {cleanup}",
+                        scratch.to_url()
+                    );
+                }
+                return Err(e);
+            }
+        };
+
+        if let (Some(atime), Some(mtime)) = (attrs.atime, attrs.mtime) {
+            let wire_path = self.wire_path(&scratch).into_bytes();
+            let dated = self.round_trip(
+                Request::SetStat {
+                    path: wire_path,
+                    attrs: Attrs {
+                        atime: Some(atime),
+                        mtime: Some(mtime),
+                        ..Attrs::empty()
+                    },
+                },
+                "setstat",
+            );
+            // A copy with today's date is still the copy that was asked for.
+            if let Err(e) = dated.and_then(|reply| self.expect_ok(&scratch, reply)) {
+                log::debug!("vfs: {} keeps the copy's own date: {e}", to.to_url());
+            }
+        }
+
+        // As an upload's last step, and for the same reason: v3 `RENAME`
+        // refuses an existing name, so replacing one is an unlink first.
+        let _ignored = self.remove(to);
+        if let Err(e) = self.rename(&scratch, to) {
+            let _ignored = self.remove(&scratch);
+            return Err(e);
+        }
+        Ok(copied)
+    }
+
+    /// The `copy-data` requests themselves, lock-step: each one is the server
+    /// copying up to [`COPY_DATA_CHUNK`] on its disks, so there is no wire
+    /// latency worth hiding, and one at a time is what lets a cancel land
+    /// between them.
+    fn copy_body(
+        &mut self,
+        reader: &[u8],
+        writer: &[u8],
+        from: &VfsPath,
+        size: u64,
+        ctx: &TaskCtx,
+    ) -> Result<u64, VfsError> {
+        let mut offset = 0u64;
+        while offset < size {
+            if let Err(crate::DfError::Cancelled) = ctx.checkpoint() {
+                return Err(VfsError::Cancelled);
+            }
+            let len = (size - offset).min(COPY_DATA_CHUNK);
+            let reply = self.round_trip(
+                Request::CopyData {
+                    read_handle: reader.to_vec(),
+                    read_offset: offset,
+                    read_len: len,
+                    write_handle: writer.to_vec(),
+                    write_offset: offset,
+                },
+                "copy",
+            )?;
+            match reply {
+                Reply::Status(status) if status.code == StatusCode::Ok => {
+                    offset += len;
+                    ctx.advance(len, 0);
+                }
+                // The source ended before its `STAT` said it would; the size
+                // check after says what that means.
+                Reply::Status(status) if status.code.is_eof() => break,
+                Reply::Status(status) => return Err(self.status_error(from, status)),
+                other => return Err(self.unexpected(&other, "STATUS")),
+            }
+        }
+        Ok(offset)
+    }
+
+    /// The copy is whole: the scratch file holds `copied` bytes, and the
+    /// source, asked again now, holds as many.
+    fn check_landed(
+        &mut self,
+        from: &VfsPath,
+        scratch: &VfsPath,
+        copied: u64,
+    ) -> Result<u64, VfsError> {
+        let landed = self.stat(scratch, false)?.size;
+        let source = self.stat(from, true)?.size;
+        if landed == Some(copied) && source == Some(copied) {
+            return Ok(copied);
+        }
+        let say = |n: Option<u64>| {
+            n.map_or_else(|| "an unknown number of".to_string(), |n| n.to_string())
+        };
+        Err(self.status_error(
+            from,
+            Status {
+                code: StatusCode::Failure,
+                message: format!(
+                    "the copy could not be verified: {} bytes landed and the source has {}",
+                    say(landed),
+                    say(source)
+                ),
+            },
+        ))
     }
 
     /// Consume `count` replies and throw them away.
