@@ -1,6 +1,7 @@
-//! Linux's file primitives: the shared Unix ones, plus the three that only
-//! Linux has — a reflink by `FICLONE`, dropping a file's cached pages with
-//! `posix_fadvise`, and a filesystem's `f_type` magic from `statfs`.
+//! Linux's file primitives: the shared Unix ones, plus the four that only
+//! Linux has — a reflink by `FICLONE`, a copy the filesystem does itself by
+//! `copy_file_range`, dropping a file's cached pages with `posix_fadvise`, and
+//! a filesystem's `f_type` magic from `statfs`.
 
 use std::fs::File;
 use std::path::Path;
@@ -34,6 +35,53 @@ pub fn reflink(reader: &File, writer: &File) -> bool {
         );
     }
     rc == 0
+}
+
+/// Copy up to `len` bytes from `reader`'s position to `writer`'s with
+/// `copy_file_range(2)`, both positions moving on by what was copied.
+///
+/// Where the filesystem knows how, the bytes never come up to this process:
+/// an NFS 4.2 mount sends the server one `COPY` and the server copies on its
+/// own disks — between two exports of the same server too — so a copy between
+/// two folders of a network share costs a request, not a download and an
+/// upload. A local filesystem copies in the kernel, without the trip through a
+/// buffer here (and btrfs and XFS share the extents when they can).
+///
+/// `Ok(0)` is the end of the file, or a filesystem that will not say where it
+/// is; the caller reads on to find out which. An `Err` whose kind
+/// [`copy_range_unsupported`] names — `EXDEV`, `EINVAL`, `EOPNOTSUPP`,
+/// `ENOSYS`, `EBADF` — means only that this pair of files cannot be copied this
+/// way, with nothing written, so the long way picks up where this left off.
+pub fn copy_range(reader: &File, writer: &File, len: usize) -> std::io::Result<usize> {
+    use std::os::unix::io::AsRawFd;
+    // One syscall on two fds we own. The offsets are null, so the kernel moves
+    // the files' own positions and no pointer crosses the boundary.
+    #[allow(unsafe_code)]
+    let rc = unsafe {
+        libc::copy_file_range(
+            reader.as_raw_fd(),
+            std::ptr::null_mut(),
+            writer.as_raw_fd(),
+            std::ptr::null_mut(),
+            len,
+            0,
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // `rc` is non-negative here and no larger than `len`.
+    Ok(rc.unsigned_abs())
+}
+
+/// Whether a [`copy_range`] failure means "not this way" rather than "not at
+/// all": a cross-filesystem pair the kernel will not do, a file it calls
+/// unsuitable, a kernel or filesystem without the call.
+pub fn copy_range_unsupported(e: &std::io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EXDEV | libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS | libc::EBADF)
+    ) || e.kind() == std::io::ErrorKind::Unsupported
 }
 
 /// Never: Linux clones into an open file ([`reflink`]), not before one is

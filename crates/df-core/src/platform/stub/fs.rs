@@ -4,6 +4,7 @@
 //!
 //! - [`reflink`] and [`clone_before_open`]: `false`, so every copy takes the
 //!   chunked path.
+//! - [`copy_range`]: `Unsupported`, for the same reason.
 //! - [`forget_cached`]: nothing. A verify then reads through the cache, which
 //!   still catches everything but a lying medium.
 //! - [`is_remote`] / [`magic_of`]: `false` / `None`, so automatic folder sizes
@@ -15,6 +16,17 @@ use std::path::Path;
 /// Never: no reflink on this platform (yet).
 pub fn reflink(_reader: &File, _writer: &File) -> bool {
     false
+}
+
+/// Never: no in-kernel copy on this platform (yet), so every copy reads and
+/// writes.
+pub fn copy_range(_reader: &File, _writer: &File, _len: usize) -> std::io::Result<usize> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Every [`copy_range`] failure here is the one that means "the long way".
+pub fn copy_range_unsupported(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::Unsupported
 }
 
 /// Never: no clone copy on this platform (yet).

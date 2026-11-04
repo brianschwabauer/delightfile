@@ -3,9 +3,12 @@
 //! Copy is reflink-first: on btrfs and XFS the `FICLONE` ioctl makes the
 //! destination share the source's extents, so duplicating a 40 GB video is
 //! instant and free (PLAN §5), and on macOS's APFS `fclonefileat` does the
-//! same before the destination is opened. Everywhere else — ext4, tmpfs, a
-//! different filesystem, a kernel that says no — it silently degrades to a
-//! chunked read/write loop that reports progress and stops when cancelled.
+//! same before the destination is opened. Next is `copy_file_range(2)`, the
+//! filesystem's own copy: on an NFS 4.2 share the *server* copies, so a copy
+//! between two folders of the share moves no file data over the network (see
+//! `copy_in_kernel`). Everywhere neither works — a different filesystem, a
+//! kernel that says no — it silently degrades to a chunked read/write loop.
+//! All three report progress and stop when cancelled.
 //!
 //! A copy can also be *durable* ([`CopyOptions::durable`]): every file is
 //! flushed to the medium before it is renamed into place, and its directory
@@ -25,8 +28,10 @@
 //! Move is `rename(2)` first, because within one filesystem that is atomic and
 //! costs nothing. Across filesystems `rename` returns `EXDEV` and there is no
 //! choice but copy-then-delete — and the delete happens only after the copy has
-//! been verified, because a move that loses the source is the one bug a file
-//! manager may never have.
+//! been flushed, read back and hashed on both sides ([`move_cross_device`]),
+//! because a move that loses the source is the one bug a file manager may
+//! never have. A plain copy is checked too, by sizes and names
+//! ([`verify_copy`]), which is cheap enough to run on every paste.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -56,6 +61,16 @@ fn copies_into_itself(src: &Path, dst: &Path) -> bool {
 /// spinning disk: at a pessimistic 30 MB/s one chunk is ~33 ms, well under the
 /// ~100 ms at which a cancel stops feeling instant.
 pub const COPY_CHUNK: usize = 1 << 20;
+
+/// How much one `copy_file_range(2)` call is asked to copy before the next
+/// cancellation checkpoint.
+///
+/// Larger than [`COPY_CHUNK`] because nothing passes through a buffer here,
+/// and small enough that a cancel still lands quickly: 16 MiB is ~16 ms on an
+/// SSD and ~110 ms on a 150 MB/s disk. An NFS server copies at most a few MiB
+/// per `COPY` anyway (4 MiB from a Linux `nfsd`) and says how far it got, so
+/// on a share each call is one of those.
+pub const COPY_RANGE_CHUNK: usize = 16 << 20;
 
 /// How many `.df-tmp-…` names to try before giving up.
 ///
@@ -97,6 +112,10 @@ pub struct CopyStats {
     /// card, a network mount without attributes. The copy itself succeeded;
     /// this is what the paste toast's "tags not kept on this drive" says.
     pub tags_dropped: bool,
+    /// A cross-device move proved every file's contents arrived — flushed,
+    /// read back from the medium and hashed on both sides — before it deleted
+    /// the original. Never set by a copy or by a rename.
+    pub verified: bool,
 }
 
 impl CopyStats {
@@ -105,6 +124,7 @@ impl CopyStats {
         self.bytes += other.bytes;
         self.skipped.extend(other.skipped);
         self.tags_dropped |= other.tags_dropped;
+        self.verified |= other.verified;
     }
 }
 
@@ -219,6 +239,7 @@ fn copy_entry(src: &Path, dst: &Path, ctx: &TaskCtx, options: CopyOptions) -> Re
             bytes,
             skipped: Vec::new(),
             tags_dropped,
+            verified: false,
         });
     }
 
@@ -590,8 +611,19 @@ fn write_contents(
         return Ok(len);
     }
 
+    // Then the filesystem's own copy, which on a network share is the server
+    // copying on its own disks; what it leaves — all of it, on a pair it will
+    // not do — the chunked loop reads on from where it stopped.
+    let mut total = if reflink_enabled() {
+        copy_in_kernel(reader, writer, dst, ctx, len)?
+    } else {
+        0
+    };
+    if total > 0 && total >= len {
+        log::debug!("copied {} → {} in the kernel", src.display(), dst.display());
+    }
+
     let mut buf = vec![0u8; COPY_CHUNK];
-    let mut total = 0u64;
     loop {
         ctx.checkpoint()?;
         let n = match reader.read(&mut buf) {
@@ -611,6 +643,54 @@ fn write_contents(
     Ok(total)
 }
 
+/// Copy as much of the file as `copy_file_range(2)` will
+/// ([`platform::fs::copy_range`]), [`COPY_RANGE_CHUNK`] at a time with a
+/// checkpoint between, and say how much that was.
+///
+/// **Why this matters most on a network share.** On an NFS 4.2 mount the
+/// kernel turns each call into a `COPY` the server carries out on its own
+/// disks, so pasting a folder from one directory of the share into another
+/// moves no file data over the network at all — where the read/write loop
+/// below would download every byte and upload it again. Between two exports of
+/// the same server it is the same `COPY`. On a local disk it is the kernel's
+/// copy, which skips the trip through this process's buffer.
+///
+/// Stops early, leaving the files' positions just past what it copied, when
+/// the kernel says the pair cannot be copied this way (another filesystem, a
+/// kernel without the call: [`platform::fs::copy_range_unsupported`]) or
+/// reports the end before `len` (a file that shrank, or a filesystem that does
+/// not say where its files end). The caller reads on from there, so the end is
+/// found by `read` whichever way the bytes came. Any other failure is the
+/// copy's.
+fn copy_in_kernel(
+    reader: &File,
+    writer: &File,
+    dst: &Path,
+    ctx: &TaskCtx,
+    len: u64,
+) -> Result<u64> {
+    let mut total = 0u64;
+    while total < len {
+        ctx.checkpoint()?;
+        let want = usize::try_from(len - total)
+            .map_or(COPY_RANGE_CHUNK, |left| left.min(COPY_RANGE_CHUNK));
+        match platform::fs::copy_range(reader, writer, want) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n as u64;
+                ctx.advance(n as u64, 0);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if platform::fs::copy_range_unsupported(&e) => {
+                log::trace!("copy_file_range unavailable ({e}), reading the rest of the way");
+                break;
+            }
+            Err(e) => return Err(DfError::io(dst, e)),
+        }
+    }
+    Ok(total)
+}
+
 /// Make `write_path` a clone of `reader`'s file, before anything is opened
 /// there: macOS's `fclonefileat` on APFS
 /// ([`platform::fs::clone_before_open`]), where a clone is a file made rather
@@ -624,7 +704,7 @@ fn clone_first(reader: &File, write_path: &Path) -> Result<bool> {
     platform::fs::clone_before_open(reader, write_path).map_err(|e| DfError::io(write_path, e))
 }
 
-/// Whether to try `FICLONE` (or macOS's clone) at all.
+/// Whether to try `FICLONE` (or macOS's clone) and `copy_file_range` at all.
 ///
 /// Always yes outside tests. Under `cfg(test)` it is a thread-local switch, so
 /// the chunked fallback can be exercised deterministically on a machine whose
@@ -645,7 +725,8 @@ fn reflink_enabled() -> bool {
     REFLINK_ENABLED.with(|c| c.get())
 }
 
-/// Run `f` with `FICLONE` and macOS's clone disabled on this thread.
+/// Run `f` with `FICLONE`, macOS's clone and `copy_file_range` disabled on
+/// this thread, so the copy is the chunked read/write loop.
 #[cfg(test)]
 pub(crate) fn without_reflink<T>(f: impl FnOnce() -> T) -> T {
     REFLINK_ENABLED.with(|c| c.set(false));
@@ -760,12 +841,50 @@ fn in_the_way(e: &std::io::Error) -> bool {
 /// The cross-filesystem move: copy everything, prove it arrived, then delete
 /// the source.
 ///
+/// **Proved, not assumed, because the next step deletes the only other
+/// copy.** The copy is durable — every file flushed to the medium before it
+/// gets its name — and then [`verify_copy`] checks kinds, sizes and names, and
+/// [`verify_contents`] reads every file back on both sides with the page cache
+/// dropped and compares their SHA-256. A copy that fails either check, or a
+/// cancel during it, keeps the original and removes the copy (when the move
+/// made it; one merged into a folder that was already there is left, as the
+/// copy's own cleanup leaves it), so the user is left with exactly what they
+/// had. The price is reading every byte twice more, which is the right price
+/// for a move between drives and is why a plain copy pays only the size check.
+///
 /// Split out and public so the `EXDEV` path is reachable from a test without
 /// two filesystems to hand — the branch that deletes the user's data is not one
 /// to leave untested because the fixture is inconvenient.
 pub fn move_cross_device(src: &Path, dst: &Path, ctx: &TaskCtx) -> Result<CopyStats> {
-    let stats = copy_tree(src, dst, ctx, true)?;
-    verify_copy(src, dst)?;
+    let fresh = !exists(dst);
+    let mut stats = copy_tree_with(
+        src,
+        dst,
+        ctx,
+        CopyOptions {
+            overwrite: true,
+            durable: true,
+        },
+    )?;
+    #[cfg(test)]
+    run_before_content_check();
+    let mut buf = vec![0u8; COPY_CHUNK];
+    let checked = verify_copy(src, dst).and_then(|()| verify_contents(src, dst, ctx, &mut buf));
+    if let Err(e) = checked {
+        if fresh {
+            if let Err(cleanup) = super::delete::remove_tree_unchecked(dst) {
+                log::warn!(
+                    "could not remove unverified copy {}: {cleanup}",
+                    dst.display()
+                );
+            }
+        }
+        return Err(match e {
+            DfError::Cancelled => DfError::Cancelled,
+            other => DfError::Op(format!("{other}; the original was kept")),
+        });
+    }
+    stats.verified = true;
     if !stats.skipped.is_empty() {
         // A fifo or device node could not be recreated, so the source is not
         // fully reproduced at the destination. Keeping the source is the only
@@ -783,12 +902,23 @@ pub fn move_cross_device(src: &Path, dst: &Path, ctx: &TaskCtx) -> Result<CopySt
 /// Prove that `dst` reproduces `src`: same kinds, same sizes, same link
 /// targets, same names all the way down.
 ///
-/// Not a checksum — reading every byte a second time would double the cost of
-/// every cross-device move. Kind, size and structure catch the failures that
-/// actually happen (a short write, a full disk, a skipped entry) before
-/// anything is deleted.
+/// Not a checksum: it reads metadata only, so it costs a `stat` per entry and
+/// is nearly free even on a network share, where a checksum would bring every
+/// byte back over the wire. That is why every paste runs it
+/// ([`crate::ops::paste::execute`]). Kind, size and structure catch the
+/// failures that actually happen — a short write, a skipped entry, a source
+/// that changed while it was being copied. What it cannot see, bytes that
+/// differ under the right size, is [`verify_contents`]'s, which a move between
+/// drives also runs.
+///
+/// Sockets, fifos and device nodes in the source are passed over: a copy
+/// names them in [`CopyStats::skipped`] rather than making them, and a move
+/// refuses to delete a source that held one.
 pub fn verify_copy(src: &Path, dst: &Path) -> Result<()> {
     let s = std::fs::symlink_metadata(src).map_err(|e| DfError::io(src, e))?;
+    if !(s.is_file() || s.is_dir() || s.is_symlink()) {
+        return Ok(());
+    }
     let d = std::fs::symlink_metadata(dst).map_err(|e| DfError::io(dst, e))?;
 
     if s.is_symlink() != d.is_symlink() || s.is_dir() != d.is_dir() || s.is_file() != d.is_file() {
@@ -819,6 +949,59 @@ pub fn verify_copy(src: &Path, dst: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Prove that every file under `dst` holds the same bytes as its twin under
+/// `src`: both read back from the medium with the page cache dropped
+/// ([`crate::sync::read_back`]) and their SHA-256 compared. Progress is the
+/// bytes read; a cancel stops it between chunks.
+///
+/// Run after [`verify_copy`], so the shapes are already known to match.
+/// Only meaningful after a durable copy: the cache can only be dropped once
+/// its pages are clean, so without the flush the destination would read back
+/// from RAM.
+pub fn verify_contents(src: &Path, dst: &Path, ctx: &TaskCtx, buf: &mut [u8]) -> Result<()> {
+    let s = std::fs::symlink_metadata(src).map_err(|e| DfError::io(src, e))?;
+    if s.is_file() {
+        let theirs = crate::sync::read_back(src, ctx, buf)?;
+        let ours = crate::sync::read_back(dst, ctx, buf)?;
+        if theirs != ours {
+            return Err(mismatch(src, dst, "contents differ"));
+        }
+    } else if s.is_dir() {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(src).map_err(|e| DfError::io(src, e))? {
+            let entry = entry.map_err(|e| DfError::io(src, e))?;
+            names.push(entry.file_name());
+        }
+        for name in names {
+            verify_contents(&src.join(&name), &dst.join(&name), ctx, buf)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Something to do between a cross-device move's copy and its checks:
+    /// how a test damages the copy, the only way to prove the check reads the
+    /// disk rather than trusting the copy.
+    static BEFORE_CONTENT_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `hook` once, after the next cross-device move on this thread has
+/// copied and before it checks.
+#[cfg(test)]
+pub(crate) fn before_content_check(hook: impl FnOnce() + 'static) {
+    BEFORE_CONTENT_CHECK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn run_before_content_check() {
+    if let Some(hook) = BEFORE_CONTENT_CHECK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
 }
 
 fn mismatch(src: &Path, dst: &Path, why: &str) -> DfError {
@@ -979,6 +1162,98 @@ mod tests {
             std::fs::metadata(&src).unwrap().len(),
             6 * COPY_CHUNK as u64,
             "the source is untouched"
+        );
+    }
+
+    /// Bytes that differ from one position to the next, so a copy that lost
+    /// its place in the file shows up as different bytes, not just a length.
+    #[cfg(target_os = "linux")]
+    fn patterned(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_kernel_copies_a_file_in_chunks_and_counts_every_byte() {
+        let t = TempTree::new("copy-range");
+        let body = patterned(2 * COPY_RANGE_CHUNK + 7);
+        let src = t.file("a.bin", &body);
+        let dst = t.join("b.bin");
+        let reader = File::open(&src).unwrap();
+        let writer = File::create(&dst).unwrap();
+
+        let flags = Arc::new(TaskFlags::new());
+        let sink = Arc::new(CancelAfter {
+            flags: Arc::clone(&flags),
+            after: u64::MAX,
+            seen: AtomicU64::new(0),
+        });
+        let ctx = TaskCtx::with_sink(flags, Arc::clone(&sink) as Arc<dyn ProgressSink>);
+        let copied = copy_in_kernel(&reader, &writer, &dst, &ctx, body.len() as u64).unwrap();
+
+        assert_eq!(copied, body.len() as u64);
+        assert_eq!(sink.seen.load(Ordering::SeqCst), body.len() as u64);
+        drop(writer);
+        assert_eq!(std::fs::read(&dst).unwrap(), body);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_kernel_copy_is_cancelled_between_chunks() {
+        let t = TempTree::new("copy-range-cancel");
+        let src = t.file("a.bin", &patterned(3 * COPY_RANGE_CHUNK));
+        let dst = t.join("b.bin");
+        let reader = File::open(&src).unwrap();
+        let writer = File::create(&dst).unwrap();
+
+        let flags = Arc::new(TaskFlags::new());
+        let sink = Arc::new(CancelAfter {
+            flags: Arc::clone(&flags),
+            after: 1,
+            seen: AtomicU64::new(0),
+        });
+        let ctx = TaskCtx::with_sink(flags, Arc::clone(&sink) as Arc<dyn ProgressSink>);
+        let err =
+            copy_in_kernel(&reader, &writer, &dst, &ctx, 3 * COPY_RANGE_CHUNK as u64).unwrap_err();
+
+        assert!(matches!(err, DfError::Cancelled), "{err}");
+        assert_eq!(
+            sink.seen.load(Ordering::SeqCst),
+            COPY_RANGE_CHUNK as u64,
+            "one chunk, then the checkpoint"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_read_loop_picks_up_where_the_kernel_copy_stopped() {
+        // A stat that is behind the file — it grew after it was measured —
+        // stops the kernel copy at the old length; the loop must carry on from
+        // that position rather than from the start or not at all.
+        let t = TempTree::new("copy-range-handoff");
+        let body = patterned(COPY_RANGE_CHUNK + COPY_CHUNK + 5);
+        let src = t.file("a.bin", &body);
+        let dst = t.join("b.bin");
+        let mut reader = File::open(&src).unwrap();
+        let mut writer = File::create(&dst).unwrap();
+
+        let written = write_contents(
+            &mut reader,
+            &mut writer,
+            &src,
+            &dst,
+            &ctx(),
+            COPY_RANGE_CHUNK as u64,
+        )
+        .unwrap();
+
+        drop(writer);
+        assert_eq!(std::fs::read(&dst).unwrap(), body);
+        // A reflink (btrfs, XFS) takes the whole file in one go and says the
+        // length it was given; either way the bytes are all there.
+        assert!(
+            written == body.len() as u64 || written == COPY_RANGE_CHUNK as u64,
+            "{written}"
         );
     }
 
@@ -1348,14 +1623,95 @@ mod tests {
         std::os::unix::fs::symlink("../a", src.join("d/link")).unwrap();
 
         let dst = t.join("dst");
-        move_cross_device(&src, &dst, &ctx()).unwrap();
+        let stats = move_cross_device(&src, &dst, &ctx()).unwrap();
 
+        assert!(stats.verified, "the contents were proved before the delete");
         assert!(!exists(&src), "the source is gone only after the copy");
         assert_eq!(std::fs::read(dst.join("d/b")).unwrap(), b"bbb");
         assert_eq!(
             std::fs::read_link(dst.join("d/link")).unwrap(),
             Path::new("../a")
         );
+    }
+
+    /// **The case the hash is for**: a copy whose bytes differ under the
+    /// right size. The size check passes it; the read-back must not, and the
+    /// move must keep the original and take its bad copy away.
+    #[cfg(unix)]
+    #[test]
+    fn a_cross_device_move_whose_copy_is_damaged_keeps_the_original() {
+        let t = TempTree::new("move-xdev-damaged");
+        let src = t.dir("src");
+        std::fs::write(src.join("a"), b"aaaa").unwrap();
+        std::fs::create_dir(src.join("d")).unwrap();
+        std::fs::write(src.join("d/b"), b"bbbb").unwrap();
+        let dst = t.join("dst");
+
+        let damaged = dst.join("d/b");
+        before_content_check(move || std::fs::write(&damaged, b"bxbb").unwrap());
+        let err = move_cross_device(&src, &dst, &ctx()).unwrap_err();
+
+        let said = err.to_string();
+        assert!(said.contains("contents differ"), "{said}");
+        assert!(said.contains("the original was kept"), "{said}");
+        assert_eq!(std::fs::read(src.join("d/b")).unwrap(), b"bbbb");
+        assert_eq!(std::fs::read(src.join("a")).unwrap(), b"aaaa");
+        assert!(!exists(&dst), "the unproved copy is taken away");
+    }
+
+    /// A cancel while the move is still checking is a move that never
+    /// happened: the original stays, the copy goes.
+    #[cfg(unix)]
+    #[test]
+    fn a_cross_device_move_cancelled_while_checking_keeps_the_original() {
+        let t = TempTree::new("move-xdev-cancel");
+        let src = t.dir("src");
+        std::fs::write(src.join("a"), vec![1u8; 3 * COPY_CHUNK]).unwrap();
+        let dst = t.join("dst");
+
+        let flags = Arc::new(TaskFlags::new());
+        let ctx = TaskCtx::with_sink(Arc::clone(&flags), Arc::new(crate::tasks::NullSink));
+        before_content_check(move || flags.cancel());
+        let err = move_cross_device(&src, &dst, &ctx).unwrap_err();
+
+        assert!(matches!(err, DfError::Cancelled), "{err}");
+        assert_eq!(
+            std::fs::metadata(src.join("a")).unwrap().len(),
+            3 * COPY_CHUNK as u64
+        );
+        assert!(!exists(&dst));
+    }
+
+    #[test]
+    fn verify_contents_catches_bytes_that_differ_under_the_same_size() {
+        let t = TempTree::new("verify-contents");
+        let a = t.file("a", b"same size");
+        let b = t.file("b", b"same size");
+        let c = t.file("c", b"sane size");
+        let mut buf = vec![0u8; 64];
+        verify_contents(&a, &b, &ctx(), &mut buf).unwrap();
+        verify_copy(&a, &c).unwrap();
+        let err = verify_contents(&a, &c, &ctx(), &mut buf).unwrap_err();
+        assert!(err.to_string().contains("contents differ"), "{err}");
+    }
+
+    /// A fifo is named in a copy's `skipped`, never made, so the check passes
+    /// over it rather than calling the copy incomplete.
+    #[cfg(unix)]
+    #[test]
+    fn verify_copy_passes_over_what_a_copy_cannot_make() {
+        let t = TempTree::new("verify-fifo");
+        let src = t.dir("src");
+        std::fs::write(src.join("a"), b"a").unwrap();
+        let fifo =
+            std::ffi::CString::new(src.join("pipe").into_os_string().into_encoded_bytes()).unwrap();
+        #[allow(unsafe_code)]
+        let rc = unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
+        let dst = t.join("dst");
+        let stats = copy_tree(&src, &dst, &ctx(), false).unwrap();
+        assert_eq!(stats.skipped.len(), 1);
+        verify_copy(&src, &dst).unwrap();
     }
 
     // ── Tags and the other `user.*` attributes ─────────────────────────────

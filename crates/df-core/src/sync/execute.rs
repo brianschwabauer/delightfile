@@ -450,7 +450,7 @@ fn same_target(src: &Path, dst: &Path) -> Result<Option<String>> {
 /// lies about flushing, would read back perfect. `POSIX_FADV_DONTNEED` only
 /// drops clean pages, which is why the copy flushed first; after it, a read
 /// has to go to the device.
-pub(super) fn read_back(path: &Path, ctx: &TaskCtx, buf: &mut [u8]) -> Result<[u8; 32]> {
+pub(crate) fn read_back(path: &Path, ctx: &TaskCtx, buf: &mut [u8]) -> Result<[u8; 32]> {
     let mut file = File::open(path).map_err(|e| DfError::io(path, e))?;
     crate::platform::fs::forget_cached(&file, path);
     let mut hasher = crate::sha256::Sha256::new();

@@ -490,6 +490,54 @@ pub struct PasteReport {
     /// [`super::CopyStats::tags_dropped`]): everything landed, the tags did
     /// not, and the toast says so.
     pub tags_dropped: bool,
+    /// How many copied items passed [`super::copy::verify_copy`] — every one
+    /// that landed, since one that fails it is an error instead.
+    pub checked: usize,
+    /// How many moved items crossed to another drive and had their contents
+    /// proved before the original went (see
+    /// [`super::copy::move_cross_device`]).
+    pub verified: usize,
+}
+
+/// The size-and-structure check every copied item gets
+/// ([`super::copy::verify_copy`]): metadata only, so it costs a `stat` per
+/// entry and no file data, on a local disk or a network share alike. A copy
+/// that fails it — almost always a source that was still being written — is
+/// an error, and is removed when this paste made it, so no file is left with
+/// the right name and the wrong contents. One merged into a folder that was
+/// already there stays, as the copy's own cleanup leaves it.
+fn checked(src: &Path, dst: &Path, fresh: bool) -> Result<()> {
+    let Err(e) = super::copy::verify_copy(src, dst) else {
+        return Ok(());
+    };
+    if !fresh {
+        return Err(e);
+    }
+    match super::delete::remove_tree_unchecked(dst) {
+        Ok(()) => Err(DfError::Op(format!("{e}; the copy was removed"))),
+        Err(cleanup) => {
+            log::warn!(
+                "could not remove unverified copy {}: {cleanup}",
+                dst.display()
+            );
+            Err(e)
+        }
+    }
+}
+
+/// Whether moving `src` into `dest_dir` will be a copy and a delete rather
+/// than a rename: they are on two devices. Unknown — a platform with no device
+/// number in its metadata, a path that cannot be read — counts as one device,
+/// which only makes the bar's total low.
+fn crosses_device(src: &Path, dest_dir: &Path) -> bool {
+    let (Ok(a), Ok(b)) = (std::fs::symlink_metadata(src), std::fs::metadata(dest_dir)) else {
+        return false;
+    };
+    let (a, b) = (
+        crate::platform::meta::dev(&a),
+        crate::platform::meta::dev(&b),
+    );
+    a != 0 && b != 0 && a != b
 }
 
 /// Carry out a settled plan.
@@ -514,7 +562,15 @@ pub fn execute(plan: &PastePlan, ctx: &TaskCtx) -> Result<PasteReport> {
     let mut files_total = 0;
     for item in &plan.ready {
         if let Ok((b, f)) = super::copy::measure(&item.src) {
-            bytes_total += b;
+            // A move to another drive reads every byte back on both sides
+            // after copying it, and the bar counts those reads.
+            let passes = if plan.mode == PasteMode::Cut && crosses_device(&item.src, &plan.dest_dir)
+            {
+                3
+            } else {
+                1
+            };
+            bytes_total += b * passes;
             files_total += f;
         }
     }
@@ -536,11 +592,17 @@ pub fn execute(plan: &PastePlan, ctx: &TaskCtx) -> Result<PasteReport> {
         // finishing the job rather than reversing it.
         let fresh = !exists(&item.dst);
         let outcome = match plan.mode {
-            PasteMode::Copy => super::copy::copy_tree(&item.src, &item.dst, ctx, item.overwrite),
+            PasteMode::Copy => super::copy::copy_tree(&item.src, &item.dst, ctx, item.overwrite)
+                .and_then(|stats| checked(&item.src, &item.dst, fresh).map(|()| stats)),
             PasteMode::Cut => super::copy::move_path(&item.src, &item.dst, ctx, item.overwrite),
         };
         if let Ok(stats) = &outcome {
             report.tags_dropped |= stats.tags_dropped;
+            match plan.mode {
+                PasteMode::Copy => report.checked += 1,
+                PasteMode::Cut if stats.verified => report.verified += 1,
+                PasteMode::Cut => {}
+            }
         }
         match outcome {
             Ok(_) => match plan.mode {
@@ -625,6 +687,33 @@ mod tests {
         // not read as spanning directories.
         let pile = Clipboard::yank([remote, PathBuf::from("sftp://host/b")]);
         assert!(!pile.spans_directories());
+    }
+
+    /// Every copy is checked by sizes and names. One that does not match its
+    /// source — a source still being written — is an error, and a copy this
+    /// paste made is taken away rather than left looking like the real thing.
+    #[test]
+    fn a_copy_that_does_not_match_its_source_is_an_error_and_is_removed() {
+        let t = TempTree::new("paste-checked");
+        let src = t.file("src/a.txt", b"the whole file");
+        let short = t.file("made/a.txt", b"the whole");
+        let err = checked(&src, &short, true).unwrap_err().to_string();
+        assert!(err.contains("sizes differ"), "{err}");
+        assert!(err.contains("the copy was removed"), "{err}");
+        assert!(!exists(&short));
+
+        // A destination that was already there is not this paste's to remove.
+        let kept = t.file("kept/a.txt", b"the whole");
+        assert!(checked(&src, &kept, false).is_err());
+        assert!(exists(&kept));
+
+        // And a good copy passes, and says so in the report.
+        let dest = t.dir("dest");
+        let plan = plan_paste(&Clipboard::yank([src]), &dest, false).unwrap();
+        let report = execute(&plan, &ctx()).unwrap();
+        assert_eq!(report.copied.len(), 1);
+        assert_eq!(report.checked, 1);
+        assert!(report.errors.is_empty());
     }
 
     #[test]

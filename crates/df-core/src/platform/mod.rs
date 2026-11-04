@@ -43,6 +43,7 @@
 //! | `fs` | `is_emptying(dir) -> bool`: every name still listed is another deleter's, marked and not yet let go, so "not empty" will pass (W4.37) | `false` (unix) | unix | each name left refuses to open as delete-pending (or is gone) |
 //! | `fs` | `remove_link(path) -> io::Result<()>` (the link, never its target, P3.26) | `remove_file` (unix) | unix | `remove_dir` for a link to a directory or a junction, else `remove_file` |
 //! | `fs` | `reflink(reader, writer) -> bool` (clone into an open file) | `FICLONE` | `false` | `false` |
+//! | `fs` | `copy_range(reader, writer, len) -> io::Result<usize>` (the filesystem copies, positions advance; NFS 4.2 sends `COPY`), `copy_range_unsupported(&io::Error) -> bool` (fall back) | `copy_file_range` | `Unsupported` | `Unsupported` |
 //! | `fs` | `clone_before_open(reader, dst) -> io::Result<bool>` (clone into a new file; `false`: copy the long way) | `Ok(false)` | `fclonefileat` (APFS) | `Ok(false)` |
 //! | `fs` | `forget_cached(file, path)` | `posix_fadvise(DONTNEED)` | nothing (`F_NOCACHE` is no hint) | nothing |
 //! | `fs` | `is_remote(path) -> bool`, `magic_of(path) -> Option<i64>` | `statfs` `f_type` against `du::REMOTE_FS_MAGIC` | `statfs` `f_fstypename` (`smbfs`, `nfs`, `macfuse`…) / `f_type` | `false` / `None` |

@@ -41,6 +41,17 @@ pub fn reflink(_reader: &File, _writer: &File) -> bool {
     false
 }
 
+/// Never: no in-kernel copy on this platform (yet), so every copy reads and
+/// writes.
+pub fn copy_range(_reader: &File, _writer: &File, _len: usize) -> std::io::Result<usize> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Every [`copy_range`] failure here is the one that means "the long way".
+pub fn copy_range_unsupported(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::Unsupported
+}
+
 /// Make `dst` a clone of the file `reader` is open on: a new file sharing its
 /// blocks, carrying its mode, times and attributes. `dst` must not exist.
 ///

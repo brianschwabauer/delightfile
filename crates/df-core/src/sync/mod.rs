@@ -37,6 +37,10 @@ mod execute;
 mod plan;
 pub mod rsync;
 
+/// The flushed-and-uncached read a cross-device move hashes both sides with
+/// before it deletes anything ([`crate::ops::copy::move_cross_device`]).
+pub(crate) use execute::read_back;
+
 #[cfg(test)]
 mod tests;
 

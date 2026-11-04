@@ -119,11 +119,20 @@ impl Job for PasteJob {
         } else {
             ""
         };
+        // What was proved about it: every copy is checked by sizes and names,
+        // and a move between drives had its contents read back and hashed
+        // before the originals went. A move within one drive is a rename, and
+        // there is nothing to prove.
+        let proof = match self.plan.mode {
+            PasteMode::Copy if done > 0 && report.checked == done => " · checked",
+            PasteMode::Cut if done > 0 && report.verified == done => " · verified",
+            _ => "",
+        };
         store(
             &self.outcome,
             OpOutcome {
                 record: report.record,
-                message: format!("{verb} {}{dropped}", plural(done, "item", "items")),
+                message: format!("{verb} {}{proof}{dropped}", plural(done, "item", "items")),
                 errors: report.errors,
                 cancelled: report.cancelled,
                 made: Vec::new(),
@@ -495,7 +504,7 @@ mod tests {
         assert_eq!(engine.join(id, T), Some(TaskState::Done));
 
         let outcome = taken(&slot);
-        assert_eq!(outcome.message, "Copied 1 item");
+        assert_eq!(outcome.message, "Copied 1 item · checked");
         assert!(outcome.errors.is_empty());
         assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"body");
 
@@ -537,13 +546,13 @@ mod tests {
         let plan = plan_paste(&Clipboard::yank([red.clone()]), &card, false).unwrap();
         assert_eq!(
             run(plan, true),
-            "Copied 1 item · tags not kept on this drive"
+            "Copied 1 item · checked · tags not kept on this drive"
         );
         assert!(tags::read(&card.join("red.txt")).is_empty());
 
         let disk = t.dir("disk");
         let plan = plan_paste(&Clipboard::yank([red.clone()]), &disk, false).unwrap();
-        assert_eq!(run(plan, false), "Copied 1 item");
+        assert_eq!(run(plan, false), "Copied 1 item · checked");
         assert_eq!(tags::read(&disk.join("red.txt")), ["red"]);
 
         // A cut within one drive is a rename, which keeps the tags whatever
