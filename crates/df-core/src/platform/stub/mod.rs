@@ -21,6 +21,7 @@
 pub mod fs;
 #[cfg(windows)]
 pub mod nofollow;
+pub mod snapshots;
 #[cfg(windows)]
 pub mod thread;
 #[cfg(windows)]

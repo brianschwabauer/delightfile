@@ -18,4 +18,4 @@ pub mod trash;
 pub mod user;
 pub mod watch;
 
-pub use super::stub::{nofollow, thread, xattr};
+pub use super::stub::{nofollow, snapshots, thread, xattr};

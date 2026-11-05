@@ -28,6 +28,7 @@ pub mod platform;
 pub mod preview;
 pub mod rename;
 pub mod sha256;
+pub mod snapshots;
 pub mod state;
 pub mod sync;
 pub mod tasks;

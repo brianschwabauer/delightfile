@@ -7,6 +7,7 @@ mod inotify;
 pub mod keys;
 pub mod nofollow;
 pub mod process;
+pub mod snapshots;
 pub mod thread;
 pub mod trash;
 pub mod user;
