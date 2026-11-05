@@ -73,6 +73,11 @@ pub enum Source {
     /// `g space` — the Places list: the pins, then `[goto]`, then home
     /// (`crate::app::places`). Short, chosen by hand, and servers included.
     Places,
+    /// `g S` — the snapshots that hold this folder, newest first, each with
+    /// what differs from now (`plans/snapshots/`).
+    Snapshots,
+    /// `g V` — the earlier versions of the file under the cursor.
+    Versions,
 }
 
 impl Source {
@@ -83,6 +88,8 @@ impl Source {
             Source::Jump => "Jump to",
             Source::Zoxide => "Frecent directories",
             Source::Places => "Places",
+            Source::Snapshots => "Earlier versions of this folder",
+            Source::Versions => "Earlier versions of this file",
         }
     }
 
@@ -93,6 +100,7 @@ impl Source {
             Source::Jump => "Type part of a path…",
             Source::Zoxide => "Type part of a path…",
             Source::Places => "Type part of a path…",
+            Source::Snapshots | Source::Versions => "Type part of a day or a time…",
         }
     }
 
@@ -104,6 +112,8 @@ impl Source {
             Source::Jump => "No directory matches. Backspace to widen the search.",
             Source::Zoxide => "zoxide has not been anywhere matching that yet.",
             Source::Places => "No place matches. Backspace to widen the search.",
+            Source::Snapshots => "No snapshot matches. Backspace to widen the search.",
+            Source::Versions => "No version matches. Backspace to widen the search.",
         }
     }
 }
@@ -117,6 +127,9 @@ pub enum Choice {
     Run(Command),
     /// Go there.
     Cd(PathBuf),
+    /// Go to the folder this file is in, the cursor on it — an earlier
+    /// version, shown where its snapshot keeps it.
+    Reveal(PathBuf),
     /// Switch to tab *n*, 0-based.
     Tab(usize),
     /// Flip this tab between the list and the grid.
@@ -448,7 +461,11 @@ impl Finder {
     fn ranking_query(&self) -> &str {
         match self.source {
             Source::Zoxide => "",
-            Source::Commands | Source::Jump | Source::Places => self.buffer.text(),
+            Source::Commands
+            | Source::Jump
+            | Source::Places
+            | Source::Snapshots
+            | Source::Versions => self.buffer.text(),
         }
     }
 

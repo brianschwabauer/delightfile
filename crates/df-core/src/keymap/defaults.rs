@@ -298,6 +298,11 @@ pub(super) fn build() -> Registry {
         // free and the trash — which PLAN §7.4 wants a virtual location for —
         // takes it. `t` for trash, one key from a list, next to the other places.
         (Files, "g t",     C::OpenTrash,       "Browse the trash",             Always),
+        // Earlier versions, from the snapshots the machine keeps. Capitals,
+        // because the lowercase letters under `g` are the bookmarks' — `s`
+        // and `v` among them on Linux and Windows.
+        (Files, "g S",     C::Snapshots,       "Earlier versions of this folder", Always),
+        (Files, "g V",     C::Versions,        "Earlier versions of this file",   Always),
 
         // ── Files: tabs (§2). `[`/`]` belong to transport, so Alt carries the
         // switch and the swaps keep the shifted brackets.

@@ -230,9 +230,75 @@ fn civil_local(time: SystemTime) -> Option<(i32, u32, u32, u32, u32)> {
     Some((civil.year, civil.month, civil.day, civil.hour, civil.minute))
 }
 
+/// When a snapshot was taken, the way a person says it: `Today 13:00`,
+/// `Yesterday 13:00`, `Tue 13:00` within the week, `Tue 4 Nov 13:00` before
+/// that, and the year only when it is not this one (`plans/snapshots/`).
+///
+/// A snapshot card is a list of moments to choose between, and the
+/// question is always "before or after I broke it" — which "this morning"
+/// answers at a glance and `26-11-05 09:00` makes you work out.
+pub fn when(time: SystemTime, now: SystemTime) -> String {
+    let (Some(at), Some(today)) = (civil_local(time), civil_local(now)) else {
+        return UNKNOWN_SIZE.to_string();
+    };
+    let (year, month, day, hour, minute) = at;
+    let clock = format!("{hour:02}:{minute:02}");
+    let days = day_number(year, month, day);
+    let ago = day_number(today.0, today.1, today.2) - days;
+    const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    // Day 0 (1 Jan 1970) was a Thursday.
+    let weekday = WEEKDAYS[days.rem_euclid(7) as usize];
+    match ago {
+        0 => format!("Today {clock}"),
+        1 => format!("Yesterday {clock}"),
+        2..=6 => format!("{weekday} {clock}"),
+        _ => {
+            let month = MONTHS[(month.clamp(1, 12) - 1) as usize];
+            if year == today.0 {
+                format!("{weekday} {day} {month} {clock}")
+            } else {
+                format!("{weekday} {day} {month} {year} {clock}")
+            }
+        }
+    }
+}
+
+/// Days since 1 January 1970 (Howard Hinnant's `days_from_civil`).
+fn day_number(year: i32, month: u32, day: u32) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snapshot_time_says_how_long_ago_in_words() {
+        use std::time::Duration;
+        let now = SystemTime::now();
+        assert!(when(now, now).starts_with("Today "), "{}", when(now, now));
+        let day = Duration::from_secs(86_400);
+        assert!(when(now - day, now).starts_with("Yesterday "));
+        let three = when(now - day * 3, now);
+        assert!(["Mon ", "Tue ", "Wed ", "Thu ", "Fri ", "Sat ", "Sun "].iter().any(|d| three.starts_with(d)), "{three}");
+        assert_eq!(three.split(' ').count(), 2, "{three}");
+        // Weeks back: the date is spelled out.
+        let old = when(now - day * 30, now);
+        assert!(old.split(' ').count() >= 4, "{old}");
+        assert_eq!(day_number(1970, 1, 1), 0);
+        // 5 Nov 2026 was a Thursday, the weekday table's day 0.
+        assert_eq!(day_number(2026, 11, 5), 20_762);
+        assert_eq!(day_number(2026, 11, 5).rem_euclid(7), 0);
+    }
 
     #[test]
     fn small_sizes_are_exact_bytes() {

@@ -208,6 +208,13 @@ commands! {
     // needs no second keymap to learn.
     OpenTrash => "open-trash",
     EmptyTrash => "empty-trash",
+    // The snapshots the machine already keeps (ZFS, snapper, Timeshift), read
+    // as earlier versions (`plans/snapshots/`). `g S` lists the snapshots that
+    // hold this folder and goes into one; `g V` lists the earlier versions of
+    // the file under the cursor. Restoring is not a command of its own: in a
+    // snapshot `r` restores, the trash view's rule again.
+    Snapshots => "snapshots",
+    Versions => "versions",
     // Carrying files from several directories (PLAN §7.1): `b` adds the
     // targets to the clipboard or takes them back out, and `B` shows the tray
     // that lists what it holds. The clipboard is the one carried set — there

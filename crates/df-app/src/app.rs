@@ -92,6 +92,9 @@ mod tags;
 /// The trash's weight (its chip, the Empty trash card) and its clock
 /// (`[mgr] trash_keep_days`).
 mod trash;
+/// Earlier versions, from the snapshots the machine keeps (`g S`, `g V`, `r`
+/// in a snapshot): `plans/snapshots/`.
+mod snapshots;
 
 /// Opening size, in logical pixels. Wide enough for the `[1, 4, 3]` miller
 /// columns (PLAN §2) to each be usable at once — the middle column is the one
@@ -1857,6 +1860,12 @@ pub struct App {
     /// directory, by name. Rebuilt with the listing, so it cannot describe rows
     /// that are no longer there.
     trash_notes: HashMap<String, String>,
+    /// The snapshot the folder on screen is inside, read from its path on
+    /// every arrival ([`snapshots`]); `None` in a live folder.
+    snapshot_here: Option<df_core::snapshots::Snapshot>,
+    /// In a snapshot, what the linemode column says: `deleted since` or
+    /// `changed since` against the live folder, by name.
+    snapshot_notes: HashMap<String, String>,
     /// What the trash weighs, for its chip and the Empty trash card
     /// ([`trash`]).
     trash_weight: crate::trashview::Weight,
@@ -2325,6 +2334,9 @@ impl App {
         let state = StateStore::load();
 
         let mut app = App::assemble(waker, args, config, theme, keymap, state);
+        // Opened straight into a snapshot (`delightfile /home/.snapshots/…`):
+        // the chip and the rules from the first frame, not from the first move.
+        app.notice_snapshot();
         // The undo history shared with every other delightfile window and with
         // `delightfile op` (the desktop launcher's file actions), so `u` takes
         // back the newest operation wherever it was done. Read here, not in
@@ -2563,6 +2575,8 @@ impl App {
             remote_hover: None,
             remote_connected: HashSet::new(),
             trash_notes: HashMap::new(),
+            snapshot_here: None,
+            snapshot_notes: HashMap::new(),
             trash_weight: crate::trashview::Weight::default(),
             du_backlog: Vec::new(),
             // Wound by `App::new`, which knows whether this window is a file
@@ -3136,6 +3150,7 @@ impl App {
     /// including a tab switch, which is the whole reason this is a function.
     fn rewatch(&mut self) {
         self.watcher.watch(self.tabs.active().watched());
+        self.notice_snapshot();
     }
 
     // ── Operations (PLAN §5) ────────────────────────────────────────────────
@@ -8098,6 +8113,7 @@ impl App {
                 self.run(command, page, now);
             }
             Choice::Cd(path) => self.jump_to(path, now),
+            Choice::Reveal(path) => self.go_to_file(&path, now),
             Choice::Tab(n) => {
                 if self.tabs.switch_to(n) {
                     self.tab_changed(now);
@@ -11051,6 +11067,9 @@ impl App {
         if let Some(notice) = places::refusal(command, self.tab().virtual_kind()) {
             return Some(notice);
         }
+        if let Some(notice) = self.snapshot_refusal(command) {
+            return Some(notice);
+        }
         // A terminal starts in a directory on this disk. An archive's folder,
         // a server's, the trash and a search's hits are none of those, and
         // the lists below would each refuse it with a sentence about
@@ -11220,6 +11239,11 @@ impl App {
                     self.leave_hits(now);
                     return;
                 }
+                // At a snapshot's root, `←` comes back to the live folder it
+                // is a copy of, not up into the folder that keeps snapshots.
+                if self.snapshot_leave(now) {
+                    return;
+                }
                 // `←` on a remote service walks up the remote tree, and at the
                 // service root walks *out* — back to the local directory the
                 // session started in (`crate::remote::leave`).
@@ -11342,6 +11366,8 @@ impl App {
             C::GotoInteractive => self.open_places(),
             C::PinToggle => self.pin_toggle(now),
             C::OpenTrash => self.open_trash(now),
+            C::Snapshots => self.open_snapshots(now),
+            C::Versions => self.open_versions(now),
             C::EmptyTrash => self.open_confirm(ConfirmKind::EmptyTrash, now),
 
             // ── The preview, from the list (PLAN §4.1's yazi parity) ────────
@@ -11686,6 +11712,7 @@ impl App {
             // move back to the name it had, which is the closest thing to a
             // rename the view has.
             C::Rename if self.tab().trash.is_some() => self.trash_restore(now),
+            C::Rename if self.snapshot_here.is_some() => self.snapshot_restore(now),
             C::Rename => self.open_rename(false, now),
             C::RenameEmptyStem => self.open_rename(true, now),
             C::Tag => self.open_tag_prompt(now),
@@ -13044,7 +13071,7 @@ impl App {
             rows: dir.len(),
             pick: self.pick_button(),
             types: self.type_chip(),
-            trash: self.trash_chip(),
+            trash: self.trash_chip().or_else(|| self.snapshot_chip()),
         }
     }
 
@@ -19303,6 +19330,7 @@ impl App {
             notes: match (&self.tab().trash, &self.tab().hits) {
                 (Some(_), _) => Some(&self.trash_notes),
                 (None, Some(view)) if view.mode() == search::Mode::Content => Some(&view.notes),
+                _ if self.snapshot_here.is_some() => Some(&self.snapshot_notes),
                 _ => None,
             },
             paths: self.tab().hits.is_some(),
