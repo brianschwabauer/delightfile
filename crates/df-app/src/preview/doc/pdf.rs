@@ -32,13 +32,16 @@
 //!
 //! pdfium's bindings are a process-global singleton, and pdfium itself is not
 //! thread-safe: `pdfium-render`'s `thread_safe` feature adds `Send`/`Sync` to
-//! the handle types and serializes one internal cache, and nothing else. In
-//! delightfile there is exactly **one** thread that ever enters the library —
-//! `Worker`'s — so the serialization is structural rather than a
-//! mutex. A [`Doc`] is not `Send` and never leaves that thread.
+//! the handle types and serializes one internal cache, and nothing else. Two
+//! threads enter the library — the preview's `Worker`, and a print job
+//! drawing a document's pages for the printer (`crate::print`) — and two
+//! threads inside it at once crash the process (delightviewer measured it), so
+//! every entry takes [`lock`] for the whole of what it is doing: opening a
+//! document, rendering a page, closing one. A [`Doc`] is still not `Send` and
+//! never leaves the thread that opened it.
 
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use pdfium_render::prelude::{PdfDocument, PdfRenderConfig, Pdfium};
 
@@ -81,6 +84,16 @@ pub fn pdfium() -> Option<&'static Pdfium> {
     })
 }
 
+/// Exclusive use of the library, for the whole of one operation (see the
+/// module header). A poisoned lock is taken anyway: it guards a C library
+/// with no state of ours to leave half done, and refusing every PDF for the
+/// rest of the session because one render panicked would be the worse
+/// failure.
+pub fn lock() -> MutexGuard<'static, ()> {
+    static LIBRARY: Mutex<()> = Mutex::new(());
+    LIBRARY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Whether PDF pages can be rendered at all on this machine.
 ///
 /// The pane asks before it draws: with no library the answer is the cached
@@ -103,6 +116,7 @@ pub struct Doc {
 impl Doc {
     pub fn open(path: &Path) -> Result<Doc, String> {
         let pdfium = pdfium().ok_or_else(|| MISSING.to_string())?;
+        let _guard = lock();
         let document = pdfium
             .load_pdf_from_file(path, None)
             .map_err(|e| format!("pdf: {e}"))?;
@@ -135,6 +149,7 @@ impl Doc {
             .document
             .as_ref()
             .ok_or_else(|| "pdf: document is closed".to_string())?;
+        let _guard = lock();
         let page = document
             .pages()
             .get(index)
@@ -160,6 +175,15 @@ impl Doc {
             height: h,
             pixels,
         })
+    }
+}
+
+impl Drop for Doc {
+    /// Closed under the lock: a document closing on one thread while another
+    /// is rendering is the same race every other call here is guarded from.
+    fn drop(&mut self) {
+        let _guard = lock();
+        self.document.take();
     }
 }
 
