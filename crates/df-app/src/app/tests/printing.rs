@@ -2,11 +2,11 @@
 //! the folders a selection leaves out, the palette's and the app menu's rows,
 //! and how a run goes on or stops.
 //!
-//! **Nothing here puts a print dialog up.** Every test stops at a gate, or
-//! stands a run in place first ([`stand_in_run`]) so the files go into its
-//! queue rather than into a job: a job would call
-//! `platform::print::prepare`, which on a desktop with a print portal opens
-//! the dialog on the screen of whoever runs the tests.
+//! **Nothing here prints.** Every test stops at a gate, or stands a run in
+//! place first ([`stand_in_run`]) so the files go into its queue rather than
+//! into a job — and a job's `lp` is a dry run in a test build anyway
+//! ([`crate::cups::send`]). The card the tests answer is
+//! [`crate::printcard::PrintCard::answered`], never this machine's printers.
 
 use std::collections::VecDeque;
 
@@ -124,15 +124,15 @@ fn folders_alone_are_not_printed() {
 }
 
 /// Folders in a selection with files are left out, with one notice saying
-/// how many, and the files join a run that is going — one dialog at a time.
+/// how many, and the card goes up over the files; answered, its files join a
+/// run that is going, each with the card's choices.
 #[test]
-fn folders_among_files_are_skipped_and_files_queue_behind_a_run() {
+fn folders_among_files_are_skipped_and_the_card_asks_about_the_files() {
     if !crate::platform::print::SUPPORTED {
         return;
     }
     let mut app = Fixture::with_folders("print-mixed", &["a.txt", "b.txt"], &["sub"]);
     let now = Instant::now();
-    let id = stand_in_run(&mut app);
     at(&mut app, "sub", true);
     at(&mut app, "a.txt", true);
     at(&mut app, "b.txt", true);
@@ -142,17 +142,86 @@ fn folders_among_files_are_skipped_and_files_queue_behind_a_run() {
         toast_text(&app),
         Some("Skipped 1 folder — only files print")
     );
+    let files = vec![app.files.join("a.txt"), app.files.join("b.txt")];
+    let Some(Dialog::Print(card)) = &app.dialog else {
+        panic!("the print card is up");
+    };
+    assert_eq!(card.files, files);
+    assert!(
+        app.printing.is_none(),
+        "nothing prints before it is answered"
+    );
+
+    // Answered, behind a run that is going: the files wait their turn.
+    let id = stand_in_run(&mut app);
+    app.dialog = Some(Dialog::Print(Box::new(
+        crate::printcard::PrintCard::answered(files.clone()),
+    )));
+    app.submit_overlay(10, now);
+    assert!(app.dialog.is_none(), "the card goes");
     let run = app.printing.as_ref().expect("the run is still going");
     assert_eq!(run.id, id, "the file printing now is still the one");
-    assert_eq!(
-        run.rest,
-        VecDeque::from(vec![app.files.join("a.txt"), app.files.join("b.txt")])
-    );
+    let waiting: Vec<&PathBuf> = run.rest.iter().map(|(path, _)| path).collect();
+    assert_eq!(waiting, files.iter().collect::<Vec<_>>());
+    let (_, request) = &run.rest[0];
+    assert_eq!(request.printer, "brother");
+    assert!(!request.fit_to_page, "actual size");
+    assert!(request.grey);
     assert!(app.remote_ops.is_empty(), "no second job beside the first");
     app.printing = None;
 }
 
-/// A file's job ending cancelled — its dialog was, or its task — ends the
+/// The card goes with `Esc` and with its `×` (which is `close_overlay`, as
+/// every card's is), and prints nothing; its arrows are its own, and `Enter`
+/// prints, from the keyboard as from the button.
+#[test]
+fn the_cards_keys_walk_it_close_it_and_print() {
+    if !crate::platform::print::SUPPORTED {
+        return;
+    }
+    let mut app = Fixture::new("print-keys", &["a.txt"]);
+    let now = Instant::now();
+    let files = vec![app.files.join("a.txt")];
+    let up = |app: &mut App| {
+        app.dialog = Some(Dialog::Print(Box::new(
+            crate::printcard::PrintCard::answered(files.clone()),
+        )));
+        app.sync_context();
+        app.toasts.clear();
+    };
+    let press = |app: &mut App, key: Key| app.route_chord(Chord::plain(key), 10, now);
+
+    up(&mut app);
+    press(&mut app, Key::Escape);
+    assert!(app.dialog.is_none(), "Esc closes it");
+    up(&mut app);
+    app.close_overlay(now);
+    assert!(app.dialog.is_none(), "and so does its ×");
+    assert!(app.printing.is_none());
+    assert_eq!(toast_text(&app), None, "nothing to say");
+
+    // `↓` walks the card rather than the listing, `→` turns Scale to fit.
+    up(&mut app);
+    let cursor = app.tab().cwd.dir.cursor();
+    for _ in 0..4 {
+        press(&mut app, Key::ArrowDown);
+    }
+    let Some(Dialog::Print(card)) = &app.dialog else {
+        panic!("still up");
+    };
+    assert_eq!(card.focus, crate::printcard::Stop::Scale);
+    assert_eq!(app.tab().cwd.dir.cursor(), cursor, "the listing stayed put");
+    press(&mut app, Key::ArrowLeft);
+    let id = stand_in_run(&mut app);
+    press(&mut app, Key::Enter);
+    assert!(app.dialog.is_none());
+    let run = app.printing.as_ref().expect("queued behind the stand-in");
+    assert_eq!(run.id, id);
+    assert!(run.rest[0].1.fit_to_page, "fit, as chosen");
+    app.printing = None;
+}
+
+/// A file's job ending cancelled — its task was — ends the
 /// run with what was waiting, said once ("Printing stopped", or "Print
 /// cancelled" for a file alone); one ending for another task is none of the
 /// run's business; and the last file's end is the run's.
@@ -162,8 +231,11 @@ fn a_cancelled_turn_stops_the_run() {
     let now = Instant::now();
     let id = stand_in_run(&mut app);
     let waiting = app.files.join("a.txt");
+    let request = crate::printcard::PrintCard::answered(vec![waiting.clone()])
+        .request()
+        .expect("ready");
     if let Some(run) = &mut app.printing {
-        run.rest.push_back(waiting);
+        run.rest.push_back((waiting, request));
     }
     app.toasts.clear();
     app.print_turn_over(id - 1, true, now);
@@ -180,7 +252,7 @@ fn a_cancelled_turn_stops_the_run() {
         "and nothing was started for them"
     );
 
-    // A file alone, its dialog cancelled: that print, and nothing more.
+    // A file alone, cancelled: that print, and nothing more.
     let id = stand_in_run(&mut app);
     app.toasts.clear();
     app.print_turn_over(id, true, now);

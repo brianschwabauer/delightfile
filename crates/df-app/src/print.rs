@@ -1,13 +1,13 @@
-//! Printing a file: the PDF the print dialog is handed, and one file's turn
-//! through that dialog (`builtin:print`, `Command::Print`).
+//! Printing a file: the PDF that goes to the printer, and one file's turn
+//! (`builtin:print`, `Command::Print`), under the print card's choices
+//! ([`crate::printcard`]).
 //!
-//! The desktop's print dialog ([`crate::platform::print`]) prints a PDF and
-//! nothing else, so printing anything starts with a PDF of it. There are
-//! three routes to one, chosen by what the bytes are rather than by what the
-//! name says ([`route`]):
+//! CUPS prints a PDF without being asked how, so printing anything starts
+//! with a PDF of it. There are three routes to one, chosen by what the bytes
+//! are rather than by what the name says ([`route`]):
 //!
 //! - **A PDF** — `%PDF-` at the top, or a file the preview would page through
-//!   as one — is printed as it is, and left alone afterwards ([`Pdf::Itself`]).
+//!   as one — is the PDF, and is left alone afterwards ([`Pdf::Itself`]).
 //! - **A picture this build decodes** (JPEG, PNG, WebP and GIF, the `image`
 //!   codecs the workspace already compiles) becomes a one-page PDF written
 //!   here, with no library: a catalog, a page, the picture, the line that
@@ -35,23 +35,17 @@
 //!
 //! ## One file's turn
 //!
-//! [`print_one`] puts the dialog up at once, on a thread of its own, and
-//! makes the PDF while it is up, so the two seconds LibreOffice takes are
-//! spent while the person is still choosing a printer. Whichever finishes
-//! last, the PDF goes to the printer under the dialog's answer. A cancelled
-//! dialog stops the making; a cancelled task stops it too, closes the dialog
-//! if it is still up, and nothing is sent; and a PDF that could not be made
-//! closes the dialog, so the failure is said at once. Which route a file
-//! takes is settled before the dialog is put up, so a file nothing here can
-//! print says so instead of asking first.
+//! [`print_file`] makes the file's PDF, draws a document's pages into
+//! pictures with pdfium ([`draw_pages`] says why), and hands the result to
+//! `lp` ([`crate::cups::send`]) on a job of the task engine, so the card is
+//! gone before LibreOffice's two seconds start.
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
-use std::io::Write as _;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use df_core::tasks::TaskCtx;
@@ -172,7 +166,7 @@ fn sweep_leftovers_in(dir: &Path, own: &Path, age: Duration) -> usize {
     swept
 }
 
-/// A PDF of `path`, ready for the print dialog: `path` itself when it is one,
+/// A PDF of `path`, ready to print: `path` itself when it is one,
 /// else one made under `scratch` (see the module header for the three
 /// routes). `ctx` cancels the making; LibreOffice is stopped when it does.
 ///
@@ -202,8 +196,8 @@ enum Route {
 
 /// Which route `path` takes, from its first few kilobytes and its name —
 /// and, for LibreOffice's, whether there is a LibreOffice on `search` (a
-/// `PATH`) to take it. Cheap: [`print_one`] asks it before the dialog goes
-/// up, and the making asks it again.
+/// `PATH`) to take it. Cheap: [`print_file`] asks it before anything is made,
+/// and the print card asks it of each file to know which rows to show.
 fn route(path: &Path, search: &OsStr) -> Result<Route, String> {
     let name = display_name(path);
     let head = head(path).map_err(|e| format!("{name}: {e}"))?;
@@ -817,145 +811,456 @@ fn exif_orientation(tiff: &[u8]) -> Option<u8> {
 /// What one file's turn in a print run came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Printed {
-    /// The PDF went to the printer.
+    /// The file went to the printer.
     Sent,
-    /// The dialog was cancelled, or the task was: the run stops here.
+    /// The task was cancelled: the run stops here.
     Stopped,
     /// This file could not be printed, for the reason given; a run goes on
     /// to the next.
     Failed(String),
 }
 
-/// What the dialog's thread came to.
-enum Asked {
-    /// Cancelled: nothing printed.
-    Cancelled,
-    /// The dialog itself failed.
-    Failed(String),
-    /// Answered, and no PDF came to print under the answer.
-    NoPdf,
-    /// Answered, and the PDF was handed over: what the handing said.
-    Printed(Result<(), String>),
-}
-
-/// One file through the print dialog: `dialog(name, close)` put up at once
-/// on a thread of its own, titled with the file's name, its PDF made under
-/// `scratch` meanwhile ([`pdf_for`]), and, when both are in,
-/// `send(session, pdf)` under the dialog's answer, on the dialog's thread. A
-/// made PDF is removed afterwards.
+/// One file to the printer under the print card's `request`: its PDF made
+/// under `scratch` ([`pdf_for`]'s routes), the pages of a document drawn into
+/// pictures ([`draw_pages`]), and the result handed to `send` — which is
+/// [`crate::cups::send`], and a parameter so the order of things can be
+/// tested without a printer. Everything made for it is removed afterwards.
 ///
-/// `close` is set to take a dialog that is still up down again: when the
-/// task is cancelled — quitting cancels every task, and the engine waits for
-/// its workers — and when the PDF could not be made, so the person is told
-/// why at once rather than after choosing a printer for nothing. Either way
-/// the turn waits for both threads, and a cancel is looked for until both
-/// are done.
+/// **A document is drawn, a picture is not.** A PDF or LibreOffice's PDF of
+/// a document goes to the printer as pictures of its pages drawn by pdfium,
+/// the renderer the preview uses, so it prints as it looks whatever CUPS's
+/// own PDF code makes of it ([`draw_pages`] says why that matters). A
+/// picture's page is made here and is already the simplest PDF there is, so
+/// it goes as it is — fitted to the paper chosen, which may not be the
+/// locale's paper it was laid out on. Where there is no pdfium to draw with,
+/// a document goes as it is, as it did before there was any drawing.
 ///
-/// `dialog` and `send` are [`crate::platform::print::prepare`] and
-/// [`crate::platform::print::Session::print`]; they are parameters so the
-/// order of things can be tested without a dialog on anybody's screen. The
-/// session never leaves the thread that asked for it.
-pub fn print_one<S, D, P>(path: &Path, scratch: &Path, ctx: &TaskCtx, dialog: D, send: P) -> Printed
+/// The page list is the document's, and only a PDF's: the card offers one for
+/// a single PDF and nothing else.
+pub fn print_file<P>(
+    path: &Path,
+    request: &crate::cups::LpRequest,
+    scratch: &Path,
+    ctx: &TaskCtx,
+    send: P,
+) -> Printed
 where
-    D: FnOnce(&str, &AtomicBool) -> Result<Option<S>, String> + Send,
-    P: FnOnce(S, &Path) -> Result<(), String> + Send,
+    P: FnOnce(&crate::cups::LpRequest, &Path) -> Result<Option<String>, String>,
 {
-    let title = display_name(path);
-    let title = title.as_str();
-    // Whether this can be printed at all, before anybody is asked how.
+    let name = display_name(path);
     let search = std::env::var_os("PATH").unwrap_or_default();
-    if let Err(e) = route(path, &search) {
-        return Printed::Failed(e);
-    }
+    let route = match route(path, &search) {
+        Ok(route) => route,
+        Err(e) => return Printed::Failed(e),
+    };
+    let stopped_or = |e: String| match ctx.is_cancelled() {
+        true => Printed::Stopped,
+        false => Printed::Failed(e),
+    };
     if ctx.is_cancelled() {
         return Printed::Stopped;
     }
-    // The making's own cancel: the dialog's thread pulls it when the dialog
-    // is cancelled, and this one when the task is.
-    let making = TaskCtx::detached();
-    let stop_making = making.flags();
-    // The dialog's own stop: set when the task is cancelled, and when the PDF
-    // could not be made.
-    let close = AtomicBool::new(false);
-    let (hand, handed) = std::sync::mpsc::channel::<PathBuf>();
-    std::thread::scope(|scope| {
-        let stop_asked = Arc::clone(&stop_making);
-        let close = &close;
-        let asking = scope.spawn(move || match dialog(title, close) {
-            // A task cancelled while the dialog was up sends nothing, whatever
-            // the dialog was answered with.
-            Ok(Some(session)) => match handed.recv() {
-                Ok(pdf) if !ctx.is_cancelled() => Asked::Printed(send(session, &pdf)),
-                _ => Asked::NoPdf,
-            },
-            Ok(None) => {
-                stop_asked.cancel();
-                Asked::Cancelled
-            }
-            Err(e) => {
-                stop_asked.cancel();
-                Asked::Failed(e)
-            }
-        });
-        let making = &making;
-        let mut maker = Some(scope.spawn(move || pdf_for(path, scratch, making)));
-        let mut hand = Some(hand);
-        let mut made = None;
-        // Whether the making failed on its own — not because it was called
-        // off — and the dialog was closed for it.
-        let mut failed_making = false;
-        // Until both are done: a cancel after the PDF is in still has a
-        // dialog to close, or a hand-over to stop.
-        while maker.is_some() || !asking.is_finished() {
-            if ctx.is_cancelled() {
-                stop_making.cancel();
-                close.store(true, Ordering::SeqCst);
-            }
-            if let Some(finished) = maker.take_if(|maker| maker.is_finished()) {
-                let result = finished
-                    .join()
-                    .unwrap_or_else(|_| Err(format!("making a PDF of {title} panicked")));
-                // A dialog answered yes and waiting on a PDF is handed it,
-                // or told — by the hand going — that none is coming.
-                if let Some(hand) = hand.take() {
-                    if let Ok(pdf) = &result {
-                        if !ctx.is_cancelled() {
-                            let _ = hand.send(pdf.path().to_path_buf());
-                        }
-                    }
-                }
-                if result.is_err() && !making.is_cancelled() {
-                    failed_making = true;
-                    close.store(true, Ordering::SeqCst);
-                }
-                made = Some(result);
-                continue;
-            }
-            std::thread::sleep(POLL);
+    let picture = route == Route::Picture;
+    let made = match pdf_for(path, scratch, ctx) {
+        Ok(pdf) => pdf,
+        Err(e) => return stopped_or(e),
+    };
+    let mut request = request.clone();
+    request.title = name.clone();
+    let hand_over = |request: &crate::cups::LpRequest, file: &Path| -> Printed {
+        // The last moment a cancel still means nothing happened: after `lp`,
+        // the job is the scheduler's.
+        if ctx.is_cancelled() {
+            return Printed::Stopped;
         }
-        let asked = asking
-            .join()
-            .unwrap_or_else(|_| Asked::Failed("the print dialog panicked".to_string()));
-        let failure = match made {
-            Some(Ok(pdf)) => {
-                pdf.discard();
-                None
+        match send(request, file) {
+            Ok(_) => Printed::Sent,
+            Err(e) => Printed::Failed(e),
+        }
+    };
+    let printed = if picture || !crate::preview::doc::pdf::available() {
+        if picture {
+            request.fit_to_page = true;
+            request.pages = None;
+        }
+        hand_over(&request, made.path())
+    } else {
+        match fresh_dir(scratch) {
+            Err(e) => Printed::Failed(e),
+            Ok(dir) => {
+                let out = dir.join(pdf_name(&name));
+                // The pages asked for are the only pages drawn, so the list
+                // comes off the request: `lp` reading it again would count
+                // into the wrong ones.
+                let pages = request
+                    .pages
+                    .take()
+                    .map(|list| crate::cups::page_list(&list, usize::MAX));
+                let raster = Raster {
+                    dpi: dpi_for(request.quality.as_deref()),
+                    grey: request.grey,
+                };
+                let drawn = draw_pages(made.path(), &out, pages.as_deref(), raster, &|| {
+                    ctx.is_cancelled()
+                });
+                let printed = match drawn {
+                    Ok(_) => hand_over(&request, &out),
+                    Err(e) => stopped_or(format!("{name}: {e}")),
+                };
+                let _ = std::fs::remove_file(&out);
+                let _ = std::fs::remove_dir(&dir);
+                printed
             }
-            Some(Err(e)) => Some(e),
-            None => None,
+        }
+    };
+    made.discard();
+    printed
+}
+
+// ── Drawing a document's pages ──────────────────────────────────────────────
+//
+// delightviewer's `dlv_doc::printpdf`, kept the same on purpose (the two
+// programs print alike, so a fix to either belongs in both).
+
+/// The most pixels one page's picture may have: a letter page at 600 dots an
+/// inch is 34 million, and this is twice that, so paper sizes up to tabloid
+/// get the full resolution and only a poster gets fewer dots.
+pub const MAX_PIXELS: f64 = 70_000_000.0;
+
+/// How hard the pictures are squeezed: zlib's level 1. A page of text on
+/// white is mostly runs of one byte, which the fastest level already takes
+/// down to a few hundred kilobytes; the higher ones cost several times the
+/// time for a few percent.
+const DEFLATE_LEVEL: u8 = 1;
+
+/// How a document's pages are drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Raster {
+    /// Dots per inch.
+    pub dpi: f32,
+    /// Grey pictures rather than colour: a third of the size, for a printer
+    /// that has no colour or a print asked to be greyscale.
+    pub grey: bool,
+}
+
+/// The dots a page is drawn at: 600, the resolution of the laser printers
+/// this is for, and 300 for a draft, which is what a draft is for.
+pub fn dpi_for(quality: Option<&str>) -> f32 {
+    match quality {
+        Some(q) if q.eq_ignore_ascii_case("draft") => 300.0,
+        _ => 600.0,
+    }
+}
+
+/// The pixels a page of `width` × `height` points is drawn at, at `dpi`, held
+/// under [`MAX_PIXELS`] by drawing a large page at fewer dots.
+pub fn pixels_for(width: f32, height: f32, dpi: f32) -> (u32, u32) {
+    let mut scale = f64::from(dpi.max(1.0)) / 72.0;
+    let (w, h) = (f64::from(width.max(1.0)), f64::from(height.max(1.0)));
+    let area = w * scale * h * scale;
+    if area > MAX_PIXELS {
+        scale *= (MAX_PIXELS / area).sqrt();
+    }
+    (
+        ((w * scale).round() as u32).max(1),
+        ((h * scale).round() as u32).max(1),
+    )
+}
+
+/// Write `out`: the pages of the PDF `src` numbered in `pages` (zero-based,
+/// in the order given; `None` for every page), each a picture drawn by
+/// pdfium at `raster`, on a page the size the source's is. The number of
+/// pages written comes back.
+///
+/// **Why pictures.** A PDF handed to CUPS as it is gets read again by CUPS's
+/// own PDF code (`pdftopdf`, in libcupsfilters) before the printer sees it,
+/// and that code is not the preview's. In November 2026 Arch's libcupsfilters
+/// builds read pages through pdfio, which gives up on any content stream
+/// with two filters (`[/ASCII85Decode /FlateDecode]`, what ReportLab writes by
+/// default), and every such page came out of the printer blank. A page that
+/// is one picture and one line placing it is the simplest thing a PDF can
+/// hold, and every reader there is gets it right.
+///
+/// **What it costs.** A grey letter page at 600 dots is 34 megapixels, which
+/// deflates to a few hundred kilobytes when it is text on white. Pages are
+/// drawn, squeezed and written one at a time, and only the pages asked for.
+///
+/// `cancelled` is asked between pages; a cancelled drawing is an error, and
+/// what it left in `out` is the caller's to remove.
+pub fn draw_pages(
+    src: &Path,
+    out: &Path,
+    pages: Option<&[usize]>,
+    raster: Raster,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<usize, String> {
+    let doc = Source::open(src)?;
+    let wanted: Vec<usize> = match pages {
+        Some(list) => list.to_vec(),
+        None => (0..doc.count).collect(),
+    };
+    if let Some(missing) = wanted.iter().find(|page| **page >= doc.count) {
+        return Err(format!(
+            "there is no page {} in {} pages",
+            missing + 1,
+            doc.count
+        ));
+    }
+    if wanted.is_empty() {
+        return Err("there are no pages to print".to_string());
+    }
+    let file = std::fs::File::create(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let io = |e: std::io::Error| format!("{}: {e}", out.display());
+    let mut pdf = Writer::new(std::io::BufWriter::new(file)).map_err(io)?;
+    for page in &wanted {
+        if cancelled() {
+            return Err(df_core::DfError::Cancelled.to_string());
+        }
+        let drawn = doc.draw(*page, raster)?;
+        pdf.page(&drawn, raster.grey).map_err(io)?;
+    }
+    pdf.finish().map_err(io)?;
+    Ok(wanted.len())
+}
+
+/// The source, open in pdfium, entered and closed under the library lock
+/// like every other document ([`crate::preview::doc::pdf`]).
+struct Source {
+    document: Option<pdfium_render::prelude::PdfDocument<'static>>,
+    count: usize,
+}
+
+impl Source {
+    fn open(path: &Path) -> Result<Source, String> {
+        let pdfium = crate::preview::doc::pdf::pdfium()
+            .ok_or_else(|| "drawing a PDF's pages needs libpdfium — see the README".to_string())?;
+        let _guard = crate::preview::doc::pdf::lock();
+        let document = pdfium
+            .load_pdf_from_file(path, None)
+            .map_err(|e| format!("pdf: {e}"))?;
+        let count = usize::try_from(document.pages().len()).unwrap_or(0);
+        Ok(Source {
+            document: Some(document),
+            count,
+        })
+    }
+
+    /// One page: its size in points, its picture's in pixels, and the
+    /// picture as grey or RGB bytes, row by row from the top.
+    fn draw(&self, page: usize, raster: Raster) -> Result<Drawn, String> {
+        use pdfium_render::prelude::PdfRenderConfig;
+        let index = i32::try_from(page).map_err(|_| format!("pdf: no page {}", page + 1))?;
+        let (width, height, w, h, mut bytes) = {
+            let _guard = crate::preview::doc::pdf::lock();
+            let Some(document) = &self.document else {
+                return Err("pdf: document is closed".to_string());
+            };
+            let page = document
+                .pages()
+                .get(index)
+                .map_err(|e| format!("pdf: page {}: {e}", index + 1))?;
+            let (width, height) = (page.width().value, page.height().value);
+            let (w, h) = pixels_for(width, height, raster.dpi);
+            // As for paper: the form's filled-in fields and the annotations
+            // that are meant to print, and none of the ones that are not.
+            let config = PdfRenderConfig::new()
+                .set_fixed_size(w as i32, h as i32)
+                .render_form_data(true)
+                .render_annotations(true)
+                .use_print_quality(true)
+                .use_grayscale_rendering(raster.grey);
+            let bitmap = page
+                .render_with_config(&config)
+                .map_err(|e| format!("pdf: render: {e}"))?;
+            let (bw, bh) = (bitmap.width() as u32, bitmap.height() as u32);
+            (width, height, bw.max(1), bh.max(1), bitmap.as_rgba_bytes())
         };
-        match (asked, failure) {
-            (Asked::Printed(Ok(())), _) => Printed::Sent,
-            (Asked::Printed(Err(e)), _) => Printed::Failed(e),
-            _ if ctx.is_cancelled() => Printed::Stopped,
-            // Closed because the PDF could not be made: that is what to say.
-            (Asked::Cancelled, Some(e)) if failed_making => Printed::Failed(e),
-            (Asked::Cancelled, _) => Printed::Stopped,
-            (Asked::Failed(e), _) => Printed::Failed(e),
-            (Asked::NoPdf, Some(e)) => Printed::Failed(e),
-            (Asked::NoPdf, None) => Printed::Stopped,
+        bytes.resize(w as usize * h as usize * 4, 255);
+        let pixels = match raster.grey {
+            // Rec. 601 luma, in integers.
+            true => bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| {
+                    ((u32::from(p[0]) * 299 + u32::from(p[1]) * 587 + u32::from(p[2]) * 114) / 1000)
+                        as u8
+                })
+                .collect(),
+            false => bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2]])
+                .collect(),
+        };
+        Ok(Drawn {
+            width,
+            height,
+            w,
+            h,
+            pixels,
+        })
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        let _guard = crate::preview::doc::pdf::lock();
+        self.document.take();
+    }
+}
+
+/// One page drawn: its size in points, and its picture's in pixels.
+struct Drawn {
+    width: f32,
+    height: f32,
+    w: u32,
+    h: u32,
+    pixels: Vec<u8>,
+}
+
+/// A PDF of picture pages, written as they come.
+///
+/// Object 1 is the catalog and 2 the page tree, written last, once every
+/// page is known; each page is three objects after them: the page, its
+/// picture and the line that places it.
+struct Writer<W: Write> {
+    out: W,
+    /// Bytes written so far: where the next object starts.
+    at: usize,
+    /// Each object's offset, by number less one.
+    offsets: Vec<usize>,
+    /// The page objects' numbers.
+    kids: Vec<usize>,
+}
+
+impl<W: Write> Writer<W> {
+    fn new(out: W) -> std::io::Result<Writer<W>> {
+        let mut writer = Writer {
+            out,
+            at: 0,
+            offsets: vec![0, 0],
+            kids: Vec::new(),
+        };
+        writer.put(b"%PDF-1.4\n")?;
+        // Four bytes past ASCII, so a transfer that guesses at text leaves it be.
+        writer.put(b"%\xe2\xe3\xcf\xd3\n")?;
+        Ok(writer)
+    }
+
+    fn put(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.out.write_all(bytes)?;
+        self.at += bytes.len();
+        Ok(())
+    }
+
+    /// Start object `number`: its offset is where the writer is now.
+    fn begin(&mut self, number: usize) -> std::io::Result<()> {
+        if self.offsets.len() < number {
+            self.offsets.resize(number, 0);
         }
-    })
+        self.offsets[number - 1] = self.at;
+        self.put(format!("{number} 0 obj\n").as_bytes())
+    }
+
+    /// One page, covered by its picture.
+    fn page(&mut self, drawn: &Drawn, grey: bool) -> std::io::Result<()> {
+        let page = self.offsets.len() + 1;
+        let (image, content) = (page + 1, page + 2);
+        let (width, height) = (f64::from(drawn.width), f64::from(drawn.height));
+        self.begin(page)?;
+        self.put(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] \
+                 /Resources << /XObject << /Im0 {image} 0 R >> /ProcSet [/PDF /ImageB /ImageC] >> \
+                 /Contents {content} 0 R >>\nendobj\n",
+                num(width),
+                num(height)
+            )
+            .as_bytes(),
+        )?;
+        let squeezed = miniz_oxide::deflate::compress_to_vec_zlib(&drawn.pixels, DEFLATE_LEVEL);
+        self.begin(image)?;
+        self.put(
+            format!(
+                "<< /Type /XObject /Subtype /Image /Width {} /Height {} \
+                 /ColorSpace /{} /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+                drawn.w,
+                drawn.h,
+                if grey { "DeviceGray" } else { "DeviceRGB" },
+                squeezed.len()
+            )
+            .as_bytes(),
+        )?;
+        self.put(&squeezed)?;
+        self.put(b"\nendstream\nendobj\n")?;
+        let line = format!("q\n{} 0 0 {} 0 0 cm\n/Im0 Do\nQ\n", num(width), num(height));
+        self.begin(content)?;
+        self.put(
+            format!(
+                "<< /Length {} >>\nstream\n{line}endstream\nendobj\n",
+                line.len()
+            )
+            .as_bytes(),
+        )?;
+        self.kids.push(page);
+        Ok(())
+    }
+
+    /// The page tree, the catalog, and the table that says where every
+    /// object starts.
+    fn finish(mut self) -> std::io::Result<()> {
+        let kids: Vec<String> = self.kids.iter().map(|n| format!("{n} 0 R")).collect();
+        self.begin(2)?;
+        self.put(
+            format!(
+                "<< /Type /Pages /Kids [{}] /Count {} >>\nendobj\n",
+                kids.join(" "),
+                self.kids.len()
+            )
+            .as_bytes(),
+        )?;
+        self.begin(1)?;
+        self.put(b"<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")?;
+        let xref = self.at;
+        let count = self.offsets.len() + 1;
+        self.put(format!("xref\n0 {count}\n").as_bytes())?;
+        // Twenty bytes a line, the end of line included, as the table requires.
+        self.put(b"0000000000 65535 f \n")?;
+        for offset in self.offsets.clone() {
+            self.put(format!("{offset:010} 00000 n \n").as_bytes())?;
+        }
+        self.put(
+            format!("trailer\n<< /Size {count} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n")
+                .as_bytes(),
+        )?;
+        self.out.flush()
+    }
+}
+
+/// How many pages the PDF at `path` has, where pdfium can open it: what the
+/// print card's page range is checked against. `None` when it cannot say.
+pub fn page_count(path: &Path) -> Option<usize> {
+    crate::preview::doc::pdf::Doc::open(path)
+        .ok()
+        .map(|doc| doc.page_count())
+}
+
+/// Whether `path` prints as a picture — one page made of it, always fitted
+/// to the paper — rather than as a document with pages of its own size: what
+/// decides whether the print card has a Scale row. A file that cannot be
+/// read is a document here; its print says what is wrong with it.
+pub fn is_picture(path: &Path) -> bool {
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    matches!(route(path, &search), Ok(Route::Picture))
+}
+
+/// Whether `path` is a PDF, by its bytes: the one kind the card offers a
+/// page range for.
+pub fn is_pdf(path: &Path) -> bool {
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    matches!(route(path, &search), Ok(Route::Itself))
 }
 
 #[cfg(test)]
@@ -1567,18 +1872,18 @@ mod tests {
             "nothing left"
         );
 
-        // …and through a whole turn, the PDF handed over is LibreOffice's,
-        // named after the file, and gone afterwards.
+        // …and through a whole turn, what is handed to `lp` is named after
+        // the file, and everything made for it is gone afterwards.
         let report = tree.file("report.txt", b"A report.\n");
         let named = Mutex::new(None);
-        let printed = print_one(
+        let printed = print_file(
             &report,
+            &request(),
             &scratch,
             &TaskCtx::detached(),
-            |_, _| Ok(Some(())),
-            |(), pdf| {
+            |_, pdf| {
                 *named.lock().unwrap() = pdf.file_name().map(|n| n.to_os_string());
-                Ok(())
+                Ok(None)
             },
         );
         assert_eq!(printed, Printed::Sent);
@@ -1595,260 +1900,273 @@ mod tests {
 
     // ── One file's turn ─────────────────────────────────────────────────────
 
-    /// A stand-in session: what it was asked to print, and whether it was.
-    #[derive(Default)]
-    struct Spool {
-        printed: Mutex<Vec<(PathBuf, bool)>>,
-        asked: Mutex<Vec<String>>,
+    /// The card's request at its defaults on the brother: actual size, grey.
+    fn request() -> crate::cups::LpRequest {
+        crate::cups::LpRequest {
+            printer: "brother".into(),
+            copies: 1,
+            pages: None,
+            page_size: Some("Letter".into()),
+            orientation: crate::cups::Orientation::Auto,
+            fit_to_page: false,
+            color_model: None,
+            grey: true,
+            duplex: None,
+            quality: Some("Normal".into()),
+            title: "3 files".into(),
+        }
     }
 
-    /// Answered, the PDF goes to the printer while it still exists, and a
-    /// made one is gone afterwards.
-    #[test]
-    fn an_answered_dialog_prints_the_pdf_then_it_is_removed() {
-        let tree = TempTree::new("print-one-sent");
-        let scratch = tree.join("scratch");
-        let path = tree.file(
-            "cat.png",
-            &encode(
-                image::DynamicImage::ImageRgb8(image::RgbImage::new(4, 4)),
-                image::ImageFormat::Png,
+    /// What `send` was handed: the request, and the file as it was then.
+    #[derive(Default)]
+    struct Spool {
+        sent: Mutex<Vec<(crate::cups::LpRequest, PathBuf, Vec<u8>)>>,
+    }
+
+    impl Spool {
+        fn send(
+            &self,
+            request: &crate::cups::LpRequest,
+            file: &Path,
+        ) -> Result<Option<String>, String> {
+            let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
+            self.sent
+                .lock()
+                .unwrap()
+                .push((request.clone(), file.to_path_buf(), bytes));
+            Ok(Some("brother-1".into()))
+        }
+    }
+
+    /// `bytes` in ASCII85, as a PDF's `/ASCII85Decode` reads it.
+    fn ascii85(bytes: &[u8]) -> String {
+        let mut out = String::new();
+        for chunk in bytes.chunks(4) {
+            let mut word = [0u8; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            let mut n = u32::from_be_bytes(word);
+            let mut digits = [0u8; 5];
+            for digit in digits.iter_mut().rev() {
+                *digit = (n % 85) as u8 + b'!';
+                n /= 85;
+            }
+            out.extend(digits[..chunk.len() + 1].iter().map(|d| char::from(*d)));
+        }
+        out.push_str("~>");
+        out
+    }
+
+    /// A PDF of `pages` letter pages, each a black square, whose content
+    /// streams have the two filters ReportLab gives them — the kind of page
+    /// Arch's CUPS printed blank in November 2026.
+    fn reportlab_like(pages: usize) -> Vec<u8> {
+        let content = "q 0 0 0 rg 72 72 200 200 re f Q";
+        let packed = ascii85(&miniz_oxide::deflate::compress_to_vec_zlib(
+            content.as_bytes(),
+            6,
+        ));
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            format!(
+                "<< /Type /Pages /Kids [{}] /Count {pages} >>",
+                (0..pages)
+                    .map(|i| format!("{} 0 R", 3 + i * 2))
+                    .collect::<Vec<_>>()
+                    .join(" ")
             ),
+        ];
+        for i in 0..pages {
+            objects.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {} 0 R >>",
+                4 + i * 2
+            ));
+            objects.push(format!(
+                "<< /Filter [ /ASCII85Decode /FlateDecode ] /Length {} >>\nstream\n{packed}\nendstream",
+                packed.len()
+            ));
+        }
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
         );
+        for offset in offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    /// A PDF goes to the printer as pictures of the pages asked for, drawn
+    /// in grey, with the page list taken off the request — where this
+    /// machine has pdfium; where it has none, as it is.
+    #[test]
+    fn a_pdf_goes_as_pictures_of_the_pages_asked_for() {
+        let tree = TempTree::new("print-turn-pdf");
+        let scratch = tree.join("scratch");
+        let path = tree.file("packet.pdf", &reportlab_like(3));
         let spool = Spool::default();
-        let printed = print_one(
-            &path,
-            &scratch,
-            &TaskCtx::detached(),
-            |title, _| {
-                spool.asked.lock().unwrap().push(title.to_string());
-                Ok(Some(()))
-            },
-            |(), pdf| {
-                let whole = std::fs::read(pdf).is_ok_and(|bytes| bytes.starts_with(b"%PDF-"));
-                spool
-                    .printed
-                    .lock()
-                    .unwrap()
-                    .push((pdf.to_path_buf(), whole));
-                Ok(())
-            },
-        );
+        let asked = crate::cups::LpRequest {
+            pages: Some("1, 3".into()),
+            ..request()
+        };
+        let printed = print_file(&path, &asked, &scratch, &TaskCtx::detached(), |r, f| {
+            spool.send(r, f)
+        });
         assert_eq!(printed, Printed::Sent);
-        assert_eq!(*spool.asked.lock().unwrap(), vec!["cat.png".to_string()]);
-        let printed = spool.printed.lock().unwrap();
-        assert_eq!(printed.len(), 1);
-        assert!(printed[0].1, "the PDF existed when it was handed over");
-        assert!(!printed[0].0.exists(), "and is gone now");
+        let sent = spool.sent.lock().unwrap();
+        let (request, file, bytes) = &sent[0];
+        assert_eq!(
+            request.title, "packet.pdf",
+            "the queue shows the file's name"
+        );
+        assert!(!request.fit_to_page, "actual size, as asked");
+        if crate::preview::doc::pdf::available() {
+            assert_eq!(request.pages, None, "the pages are the drawing's now");
+            assert!(file.starts_with(&scratch));
+            let parsed = Parsed::new(bytes.clone());
+            assert_eq!(parsed.pages(), 2);
+            let text = String::from_utf8_lossy(bytes);
+            assert!(text.contains("/Width 5100 /Height 6600 /ColorSpace /DeviceGray"));
+            assert!(!text.contains("ASCII85Decode"));
+        } else {
+            eprintln!("no pdfium: the PDF went as it is");
+            assert_eq!(file, &path);
+            assert_eq!(request.pages.as_deref(), Some("1, 3"));
+        }
+        assert!(path.exists(), "the PDF is not ours to remove");
+        assert_eq!(std::fs::read_dir(&scratch).map_or(0, |d| d.count()), 0);
+    }
+
+    /// A picture's own page goes as it is, fitted to the paper chosen, and
+    /// is gone afterwards.
+    #[test]
+    fn a_picture_goes_as_its_own_page_fitted_to_the_paper() {
+        let tree = TempTree::new("print-turn-picture");
+        let scratch = tree.join("scratch");
+        let path = tree.file("photo.jpg", &jpeg(30, 20));
+        let spool = Spool::default();
+        let printed = print_file(&path, &request(), &scratch, &TaskCtx::detached(), |r, f| {
+            spool.send(r, f)
+        });
+        assert_eq!(printed, Printed::Sent);
+        let sent = spool.sent.lock().unwrap();
+        let (request, file, bytes) = &sent[0];
+        assert!(request.fit_to_page);
+        assert_eq!(file.file_name().unwrap(), "photo.pdf");
+        assert!(String::from_utf8_lossy(bytes).contains("/DCTDecode"));
         assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
     }
 
-    /// A cancelled dialog stops the run, and nothing is printed; a PDF is
-    /// the file itself and stays.
+    /// A file nothing here can print says why, and nothing is sent.
     #[test]
-    fn a_cancelled_dialog_stops_and_prints_nothing() {
-        let tree = TempTree::new("print-one-cancelled");
-        let path = tree.file("paper.pdf", A_PDF);
-        let sent = Mutex::new(false);
-        let printed = print_one(
-            &path,
-            &tree.join("scratch"),
-            &TaskCtx::detached(),
-            |_, _| Ok(None::<()>),
-            |(), _| {
-                *sent.lock().unwrap() = true;
-                Ok(())
-            },
-        );
-        assert_eq!(printed, Printed::Stopped);
-        assert!(!*sent.lock().unwrap());
-        assert!(path.exists());
-    }
-
-    /// A dialog that fails, or a printer that refuses the PDF, is that file's
-    /// failure, said as it was said.
-    #[test]
-    fn a_failing_dialog_or_printer_is_the_files_failure() {
-        let tree = TempTree::new("print-one-failed");
-        let path = tree.file("paper.pdf", A_PDF);
-        let scratch = tree.join("scratch");
-        let ctx = TaskCtx::detached();
-        let failed = print_one(
-            &path,
-            &scratch,
-            &ctx,
-            |_, _| Err::<Option<()>, String>("no print portal".to_string()),
-            |(), _| Ok(()),
-        );
-        assert_eq!(failed, Printed::Failed("no print portal".to_string()));
-        let refused = print_one(
-            &path,
-            &scratch,
-            &ctx,
-            |_, _| Ok(Some(())),
-            |(), _| Err("the printer is out of paper".to_string()),
-        );
-        assert_eq!(
-            refused,
-            Printed::Failed("the printer is out of paper".to_string())
-        );
-    }
-
-    /// A file nothing here can print says so without a dialog being put up
-    /// for it.
-    #[test]
-    fn a_file_that_cannot_be_printed_asks_nothing() {
-        let tree = TempTree::new("print-one-unprintable");
+    fn a_file_that_cannot_be_printed_sends_nothing() {
+        let tree = TempTree::new("print-turn-empty");
         let path = tree.file("notes.md", b"");
-        let asked = Mutex::new(false);
-        let printed = print_one(
+        let spool = Spool::default();
+        let printed = print_file(
             &path,
+            &request(),
             &tree.join("scratch"),
             &TaskCtx::detached(),
-            |_, _| {
-                *asked.lock().unwrap() = true;
-                Ok(Some(()))
-            },
-            |(), _| Ok(()),
+            |r, f| spool.send(r, f),
         );
         assert_eq!(
             printed,
             Printed::Failed("notes.md is empty: there is nothing to print".to_string())
         );
-        assert!(
-            !*asked.lock().unwrap(),
-            "no dialog for a file that cannot print"
-        );
+        assert!(spool.sent.lock().unwrap().is_empty());
     }
 
-    /// A dialog cancelled while LibreOffice is converting stops it, and what
-    /// it had started leaves nothing behind. Where there is a LibreOffice.
+    /// A cancelled task sends nothing, and says it stopped rather than failed.
     #[test]
-    fn a_cancelled_dialog_stops_libreoffice() {
-        let search = std::env::var_os("PATH").unwrap_or_default();
-        if office(&search).is_none() {
-            eprintln!("skipping: no soffice or libreoffice on PATH");
-            return;
-        }
-        let tree = TempTree::new("print-office-cancelled");
-        let scratch = tree.join("scratch");
-        let path = tree.file("notes.txt", b"words\n");
-        let printed = print_one(
-            &path,
-            &scratch,
-            &TaskCtx::detached(),
-            |_, _| Ok(None::<()>),
-            |(), _| Ok(()),
-        );
-        assert_eq!(printed, Printed::Stopped);
-        let left = std::fs::read_dir(&scratch).map_or(0, |dir| dir.count());
-        assert_eq!(left, 0, "nothing left in the scratch folder");
-    }
-
-    /// A cancelled task prints nothing, whatever the dialog said.
-    #[test]
-    fn a_cancelled_task_prints_nothing() {
-        let tree = TempTree::new("print-one-task-cancelled");
-        let path = tree.file("paper.pdf", A_PDF);
+    fn a_cancelled_task_sends_nothing() {
+        let tree = TempTree::new("print-turn-cancel");
+        let path = tree.file("packet.pdf", &reportlab_like(1));
         let ctx = TaskCtx::detached();
-        let flags = ctx.flags();
-        let sent = Mutex::new(false);
-        let printed = print_one(
-            &path,
-            &tree.join("scratch"),
-            &ctx,
-            |_, _| {
-                // The task is cancelled while the dialog is up, and the
-                // dialog is answered after it.
-                flags.cancel();
-                Ok(Some(()))
-            },
-            |(), _| {
-                *sent.lock().unwrap() = true;
-                Ok(())
-            },
-        );
-        assert_eq!(printed, Printed::Stopped);
-        assert!(!*sent.lock().unwrap());
-    }
-
-    /// A dialog that stays up until it is closed, as the portal's does —
-    /// with a deadline of its own, so a close that never comes fails the
-    /// test rather than hanging it — and whether it was closed.
-    fn stays_up(
-        closed: &Mutex<bool>,
-    ) -> impl FnOnce(&str, &AtomicBool) -> Result<Option<()>, String> + Send + '_ {
-        move |_: &str, close: &AtomicBool| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !close.load(Ordering::SeqCst) {
-                if Instant::now() >= deadline {
-                    return Ok(Some(()));
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            *closed.lock().unwrap() = true;
-            Ok(None)
-        }
-    }
-
-    /// A task cancelled while the dialog is up — after the PDF is in, so
-    /// only the dialog is left to wait on — closes it, and the turn ends
-    /// stopped with nothing sent. Quitting is this: every task cancelled,
-    /// then the workers waited for.
-    #[test]
-    fn a_cancelled_task_closes_a_dialog_that_is_still_up() {
-        let tree = TempTree::new("print-one-closed");
-        let path = tree.file("paper.pdf", A_PDF);
-        let ctx = TaskCtx::detached();
-        let flags = ctx.flags();
-        let closed = Mutex::new(false);
-        let sent = Mutex::new(false);
-        let start = Instant::now();
-        let printed = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(100));
-                flags.cancel();
-            });
-            print_one(
-                &path,
-                &tree.join("scratch"),
-                &ctx,
-                stays_up(&closed),
-                |(), _| {
-                    *sent.lock().unwrap() = true;
-                    Ok(())
-                },
-            )
+        ctx.flags().cancel();
+        let spool = Spool::default();
+        let printed = print_file(&path, &request(), &tree.join("scratch"), &ctx, |r, f| {
+            spool.send(r, f)
         });
         assert_eq!(printed, Printed::Stopped);
-        assert!(*closed.lock().unwrap(), "the dialog was closed");
-        assert!(!*sent.lock().unwrap());
-        assert!(
-            start.elapsed() < Duration::from_secs(4),
-            "not waited out: {:?}",
-            start.elapsed()
-        );
+        assert!(spool.sent.lock().unwrap().is_empty());
     }
 
-    /// A PDF that could not be made closes the dialog, and the turn is that
-    /// failure — said now, not after a printer has been chosen for nothing.
+    /// `lp`'s refusal is the file's failure, said in `lp`'s words.
     #[test]
-    fn a_pdf_that_cannot_be_made_closes_the_dialog_and_says_why() {
-        let tree = TempTree::new("print-one-unmade");
-        // A PNG by its signature, and nothing a decoder can read after it.
-        let path = tree.file("broken.png", b"\x89PNG\r\n\x1a\n not a picture at all");
-        let closed = Mutex::new(false);
-        let printed = print_one(
-            &path,
-            &tree.join("scratch"),
-            &TaskCtx::detached(),
-            stays_up(&closed),
-            |(), _| Ok(()),
+    fn a_refusing_printer_is_the_files_failure() {
+        let tree = TempTree::new("print-turn-refused");
+        let scratch = tree.join("scratch");
+        let path = tree.file(
+            "photo.png",
+            &encode(image::DynamicImage::new_rgb8(4, 4), image::ImageFormat::Png),
         );
-        let Printed::Failed(why) = printed else {
-            panic!("{printed:?}");
+        let printed = print_file(&path, &request(), &scratch, &TaskCtx::detached(), |_, _| {
+            Err("The printer or class does not exist.".to_string())
+        });
+        assert_eq!(
+            printed,
+            Printed::Failed("The printer or class does not exist.".to_string())
+        );
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    }
+
+    // ── Drawing a document's pages ──────────────────────────────────────────
+
+    /// A letter page at 600 dots is drawn at 600 dots, a draft at 300; a
+    /// poster is held under the cap at its own proportions.
+    #[test]
+    fn a_page_gets_the_dots_asked_for_until_it_is_a_poster() {
+        assert_eq!(
+            pixels_for(612.0, 792.0, dpi_for(Some("Normal"))),
+            (5100, 6600)
+        );
+        assert_eq!(
+            pixels_for(612.0, 792.0, dpi_for(Some("Draft"))),
+            (2550, 3300)
+        );
+        assert_eq!(dpi_for(None), 600.0);
+        let (w, h) = pixels_for(2592.0, 3456.0, 600.0); // 36 × 48 in
+        assert!((w as f64) * (h as f64) <= MAX_PIXELS * 1.001, "{w}×{h}");
+        assert!(((w as f64 / h as f64) - 0.75).abs() < 0.001);
+    }
+
+    /// What the writer makes reads back: every object where the table says,
+    /// and the pages in the page tree.
+    #[test]
+    fn the_drawn_pdf_says_where_everything_is() {
+        let mut bytes = Vec::new();
+        let mut pdf = Writer::new(&mut bytes).unwrap();
+        let page = |width, height, w, h, pixels| Drawn {
+            width,
+            height,
+            w,
+            h,
+            pixels,
         };
-        assert!(why.starts_with("broken.png"), "{why}");
-        assert!(*closed.lock().unwrap(), "the dialog was closed");
+        pdf.page(&page(612.0, 792.0, 51, 66, vec![255u8; 51 * 66]), true)
+            .unwrap();
+        pdf.page(&page(792.0, 612.0, 66, 51, vec![0u8; 66 * 51 * 3]), false)
+            .unwrap();
+        pdf.finish().unwrap();
+        let parsed = Parsed::new(bytes.clone());
+        assert_eq!(parsed.pages(), 2);
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("/Kids [3 0 R 6 0 R] /Count 2"));
+        assert!(text.contains("/Width 51 /Height 66 /ColorSpace /DeviceGray"));
+        assert!(text.contains("/Width 66 /Height 51 /ColorSpace /DeviceRGB"));
+        assert!(text.contains("/MediaBox [0 0 792 612]"));
     }
 }

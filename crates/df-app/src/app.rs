@@ -85,6 +85,9 @@ mod compress;
 mod permissions;
 /// Pinned places (`g b`, `g space`): a child, so its half of `App` lives there.
 mod places;
+/// `print`: the print card — opening it, its keys and clicks, and the run of
+/// print jobs it starts.
+mod printing;
 /// `alt+p`: the sync card, the comparison it waits on, and the syncs it starts.
 mod syncing;
 /// `T`: the `Tags:` prompt, its completion, and what `Enter` writes.
@@ -420,18 +423,19 @@ struct PendingRemote {
     slot: Arc<std::sync::Mutex<Option<std::result::Result<RemoteDone, String>>>>,
 }
 
-/// A print run ([`App::print_paths`]): files sent through the desktop's print
-/// dialog one at a time, since the dialog is one file's.
+/// A print run ([`App::print_paths`]): the files the print card was answered
+/// for, sent to the printer one at a time under its choices.
 ///
 /// Each file is a job of its own whose result comes back through a
 /// [`PendingRemote`], as a font's install does, so the toast and the tasks
 /// panel both say what it came to; the run goes on when that job is over,
-/// and stops when it ended cancelled — the dialog was, or the task.
+/// and stops when it ended cancelled.
 struct PrintRun {
     /// The job printing the file now.
     id: TaskId,
-    /// The files after it, in the order they were asked for.
-    rest: std::collections::VecDeque<PathBuf>,
+    /// The files after it, in the order they were asked for, each with the
+    /// card's choices it was asked for under.
+    rest: std::collections::VecDeque<(PathBuf, crate::cups::LpRequest)>,
 }
 
 /// One move between two folders of one server: its `RENAME`, to a name
@@ -542,6 +546,8 @@ enum Dialog {
     /// `C`: the nine bits of the selection, and the octal under them
     /// ([`crate::permissions`]).
     Permissions(Box<crate::permissions::PermCard>),
+    /// `print`: printer, copies, pages, paper ([`crate::printcard`]).
+    Print(Box<crate::printcard::PrintCard>),
 }
 
 /// How long a top-row chip takes to leave after the thing it is about is gone
@@ -608,6 +614,7 @@ enum OverlayGeom {
     Bulk(Box<dialog::BulkGeometry>),
     Sync(Box<crate::sync::Geometry>),
     Permissions(Box<crate::permissions::Geometry>),
+    Print(Box<crate::printcard::Geometry>),
     /// The card, its rows, and its bar's band while it has more choices than
     /// rows.
     Picker(egui::Rect, Vec<egui::Rect>, Option<egui::Rect>),
@@ -634,6 +641,7 @@ impl OverlayGeom {
             OverlayGeom::Bulk(g) => g.card,
             OverlayGeom::Sync(g) => g.card,
             OverlayGeom::Permissions(g) => g.card,
+            OverlayGeom::Print(g) => g.card,
             OverlayGeom::Picker(card, ..) | OverlayGeom::Panel(card, _, _) => *card,
             OverlayGeom::Spot(g) => g.card,
             OverlayGeom::Finder(g) => g.card,
@@ -661,6 +669,7 @@ impl OverlayGeom {
             | OverlayGeom::Bulk(_)
             | OverlayGeom::Sync(_)
             | OverlayGeom::Permissions(_)
+            | OverlayGeom::Print(_)
             | OverlayGeom::Finder(_)
             | OverlayGeom::Mounts(_) => true,
             OverlayGeom::Picker(..)
@@ -680,7 +689,7 @@ impl OverlayGeom {
             OverlayGeom::Bulk(_) => WheelOwner::Bulk,
             OverlayGeom::Sync(_) => WheelOwner::Card(Surface::Sync),
             // No list on it to roll, and the scrim makes the rest scenery.
-            OverlayGeom::Permissions(_) => WheelOwner::Spent,
+            OverlayGeom::Permissions(_) | OverlayGeom::Print(_) => WheelOwner::Spent,
             OverlayGeom::Picker(..) => WheelOwner::Card(Surface::Picker),
             OverlayGeom::Panel(..) => WheelOwner::Card(Surface::Tasks),
             OverlayGeom::Spot(_) => WheelOwner::Card(Surface::Spot),
@@ -713,6 +722,9 @@ impl OverlayGeom {
             OverlayGeom::Sync(g) => Some(g.close),
             // A question with a Cancel of its own, as the confirm is.
             OverlayGeom::Permissions(_) => None,
+            // A card with no Cancel: the `×` is its way out, as delightviewer's
+            // print card's is.
+            OverlayGeom::Print(g) => Some(g.close),
             OverlayGeom::Picker(..) => None,
             OverlayGeom::Panel(card, _, _) => Some(chrome::close_button_rect(*card)),
             OverlayGeom::Spot(g) => g.close,
@@ -741,7 +753,7 @@ impl OverlayGeom {
             OverlayGeom::Spot(g) => g.band.map(|band| (band, Surface::Spot)),
             OverlayGeom::Search(g) => g.band.map(|band| (band, Surface::Search)),
             OverlayGeom::History(g) => g.band.map(|band| (band, Surface::History)),
-            OverlayGeom::Bulk(_) | OverlayGeom::Permissions(_) => None,
+            OverlayGeom::Bulk(_) | OverlayGeom::Permissions(_) | OverlayGeom::Print(_) => None,
         }
     }
 
@@ -770,6 +782,8 @@ impl OverlayGeom {
             OverlayGeom::Sync(g) => g.hit(pos),
             // Nine boxes, a field, a checkbox and two buttons.
             OverlayGeom::Permissions(g) => g.hit(pos),
+            // Its arrows, segments, field and button.
+            OverlayGeom::Print(g) => g.hit(pos),
             OverlayGeom::Conflict(g) => g
                 .action_at(pos)
                 .map(Control::Action)
@@ -830,6 +844,7 @@ impl OverlayGeom {
             (OverlayGeom::Bulk(geometry), control) => geometry.rect_of(control),
             (OverlayGeom::Sync(geometry), control) => geometry.rect_of(control),
             (OverlayGeom::Permissions(geometry), control) => geometry.rect_of(control),
+            (OverlayGeom::Print(geometry), control) => geometry.rect_of(control),
             _ => None,
         }
     }
@@ -1299,7 +1314,7 @@ fn plural_verb(n: usize) -> &'static str {
     }
 }
 
-/// What printing says where the platform has no print dialog to put up
+/// What printing says where the platform does not print yet
 /// ([`crate::platform::print::SUPPORTED`]).
 const PRINT_UNSUPPORTED: &str = "Printing is not available on this platform";
 
@@ -1315,14 +1330,18 @@ enum PrintSource {
     Remote(df_core::vfs::VfsPath, Arc<df_core::vfs::Vfs>),
 }
 
-/// One file of a print run, on its job: through the dialog
-/// ([`crate::print::print_one`]), downloaded first when it is remote — into
-/// a folder of its own under the print scratch folder, under the name it has
-/// on the server, so the dialog, the PDF and any error are named as it is —
-/// and the download removed once it has printed. The first of a session
-/// sweeps away the scratch folders crashed sessions left
+/// One file of a print run, on its job: to the printer under the card's
+/// `request` ([`crate::print::print_file`]), downloaded first when it is
+/// remote — into a folder of its own under the print scratch folder, under
+/// the name it has on the server, so the job, the PDF and any error are named
+/// as it is — and the download removed once it has printed. The first of a
+/// session sweeps away the scratch folders crashed sessions left
 /// ([`crate::print::sweep_leftovers`]).
-fn print_file(source: PrintSource, ctx: &TaskCtx) -> crate::print::Printed {
+fn print_file(
+    source: PrintSource,
+    request: &crate::cups::LpRequest,
+    ctx: &TaskCtx,
+) -> crate::print::Printed {
     use crate::print::Printed;
     crate::print::sweep_leftovers();
     let scratch = crate::print::scratch();
@@ -1346,13 +1365,7 @@ fn print_file(source: PrintSource, ctx: &TaskCtx) -> crate::print::Printed {
             (file, Some(dir))
         }
     };
-    let printed = crate::print::print_one(
-        &file,
-        &scratch,
-        ctx,
-        crate::platform::print::prepare,
-        crate::platform::print::Session::print,
-    );
+    let printed = crate::print::print_file(&file, request, &scratch, ctx, crate::cups::send);
     if let Some(dir) = fetched {
         if let Err(e) = std::fs::remove_file(&file) {
             log::debug!("{}: {e}", file.display());
@@ -2970,6 +2983,13 @@ impl App {
         // screen, and its answers wait in the channel for it to come back.
         if let Some(Dialog::Bulk(bulk)) = &mut self.dialog {
             if bulk.poll() {
+                changed = true;
+            }
+        }
+        // What the print card's thread has found: the files, the printers,
+        // a printer's options.
+        if let Some(Dialog::Print(card)) = &mut self.dialog {
+            if card.poll() {
                 changed = true;
             }
         }
@@ -5548,11 +5568,11 @@ impl App {
     }
 
     /// `builtin:print` over `paths`, and `Command::Print` over the targets:
-    /// each file through the desktop's print dialog as a PDF
-    /// ([`crate::print`]), one at a time, since the dialog is one file's — a
-    /// run going already takes these on after its own.
+    /// the print card over the files ([`crate::printcard`]), whose answer
+    /// sends each to the printer in turn ([`crate::print`]) — after a run
+    /// that is going already.
     ///
-    /// Turned away where it cannot happen: a platform with no dialog, and an
+    /// Turned away where it cannot happen: a platform that does not print, and an
     /// archive's rows, which are no file to print until they are extracted
     /// ([`App::refusal`] says the same before the command gets here). A
     /// folder has nothing to print: alone it is refused, and among files it
@@ -5617,23 +5637,15 @@ impl App {
                 now,
             ),
         }
-        if let Some(run) = &mut self.printing {
-            run.rest.extend(files);
-            return;
-        }
-        let mut rest: std::collections::VecDeque<PathBuf> = files.into();
-        if let Some(first) = rest.pop_front() {
-            let id = self.spawn_print(first);
-            self.printing = Some(PrintRun { id, rest });
-        }
+        self.open_print_card(files);
     }
 
     /// One file's turn in the print run: a job that downloads it first when
-    /// it is remote, then puts the dialog up and makes the PDF meanwhile
-    /// ([`print_file`]). Its slot says "Sent … to the printer" or what went
-    /// wrong; cancelled, it says nothing and the run stops
+    /// it is remote, then makes its PDF, draws its pages and hands them to
+    /// `lp` ([`print_file`]). Its slot says "Sent … to the printer" or what
+    /// went wrong; cancelled, it says nothing and the run stops
     /// ([`App::print_turn_over`]).
-    fn spawn_print(&mut self, path: PathBuf) -> TaskId {
+    fn spawn_print(&mut self, path: PathBuf, request: crate::cups::LpRequest) -> TaskId {
         let (name, source) = match crate::remote::at_of(&path) {
             None => (file_name(&path), PrintSource::Local(path)),
             Some(at) => (at.name().to_string(), PrintSource::Remote(at, self.vfs())),
@@ -5647,7 +5659,7 @@ impl App {
             let Some((source, name)) = work.take() else {
                 return Ok(());
             };
-            let (result, ended) = match print_file(source, ctx) {
+            let (result, ended) = match print_file(source, &request, ctx) {
                 crate::print::Printed::Sent => (
                     Ok(RemoteDone {
                         message: format!("Sent {name} to the printer"),
@@ -5696,8 +5708,8 @@ impl App {
         }
         let next = self.printing.as_mut().and_then(|run| run.rest.pop_front());
         match next {
-            Some(path) => {
-                let id = self.spawn_print(path);
+            Some((path, request)) => {
+                let id = self.spawn_print(path, request);
                 if let Some(run) = &mut self.printing {
                     run.id = id;
                 }
@@ -6738,8 +6750,8 @@ impl App {
                 }
                 return;
             }
-            // The desktop's print dialog, a file at a time — the door the
-            // `print` command goes through too, gates and all.
+            // The print card over the files — the door the `print` command
+            // goes through too, gates and all.
             if builtin == open::PRINT_BUILTIN {
                 self.print_paths(paths, now);
                 return;
@@ -7437,6 +7449,11 @@ impl App {
         if self.permissions_key(chord, now) {
             return;
         }
+        // The print card's too: its arrows walk its rows, and its range field
+        // takes digits a table would make something else of.
+        if self.print_key(chord, now) {
+            return;
+        }
         if self.overlay_literal(chord, now) {
             return;
         }
@@ -7722,8 +7739,8 @@ impl App {
                 return;
             }
             // Its arrows are its own, taken before the registry
-            // (`permissions_key`).
-            Some(Dialog::Permissions(_)) => return,
+            // (`permissions_key`, `print_key`).
+            Some(Dialog::Permissions(_)) | Some(Dialog::Print(_)) => return,
             None => {}
         }
         if let Some(card) = &mut self.mounts {
@@ -7789,6 +7806,10 @@ impl App {
         // is up, and must be what `Enter` answers.
         if matches!(self.dialog, Some(Dialog::Permissions(_))) {
             self.submit_permissions(now);
+            return;
+        }
+        if matches!(self.dialog, Some(Dialog::Print(_))) {
+            self.submit_print(now);
             return;
         }
         if self.finder.is_some() {
@@ -7894,7 +7915,8 @@ impl App {
                 self.sync_context();
                 return;
             }
-            Some(Dialog::Confirm(_)) | None => {}
+            // Nothing was printed, so nothing is said.
+            Some(Dialog::Print(_)) | Some(Dialog::Confirm(_)) | None => {}
         }
         self.picker = None;
         self.panel = None;
@@ -7997,7 +8019,7 @@ impl App {
             });
         }
         // Printing, which has no key by default either — and no row at all
-        // where the platform has no print dialog to put up.
+        // where the platform does not print.
         if crate::platform::print::SUPPORTED && !seen.contains(&Command::Print.id()) {
             rows.push(finder::Row {
                 label: "Print…".to_string(),
@@ -11096,8 +11118,8 @@ impl App {
         if command == Command::Tag && !df_core::fs::tags::read_here(self.tab().cwd.path()) {
             return Some("Tags are read on local drives only");
         }
-        // Printing puts up the desktop's print dialog, which only some
-        // platforms have behind `platform::print` yet…
+        // Printing goes through CUPS, which only Linux is wired to behind
+        // `platform::print` yet…
         if command == Command::Print && !crate::platform::print::SUPPORTED {
             return Some(PRINT_UNSUPPORTED);
         }
@@ -12641,6 +12663,11 @@ impl App {
                     crate::permissions::geometry(painter, area, card),
                 )))
             }
+            Some(Dialog::Print(card)) => {
+                return Some(OverlayGeom::Print(Box::new(crate::printcard::geometry(
+                    area, card,
+                ))))
+            }
             None => {}
         }
         if let Some(picker) = &self.picker {
@@ -12700,6 +12727,7 @@ impl App {
             OverlayGeom::Bulk(_) => matches!(self.dialog, Some(Dialog::Bulk(_))),
             OverlayGeom::Sync(_) => matches!(self.dialog, Some(Dialog::Sync(_))),
             OverlayGeom::Permissions(_) => matches!(self.dialog, Some(Dialog::Permissions(_))),
+            OverlayGeom::Print(_) => matches!(self.dialog, Some(Dialog::Print(_))),
             OverlayGeom::Picker(..) => self.picker.is_some(),
             OverlayGeom::Panel(..) => self.panel.is_some(),
             OverlayGeom::Spot(_) => self.spot.is_some(),
@@ -12884,6 +12912,7 @@ impl App {
                     }
                 }
                 Some(Dialog::Permissions(_)) => self.permissions_click(index, now),
+                Some(Dialog::Print(_)) => self.print_click(index, now),
                 None => {}
             },
             // The offset among the rows drawn, which is what the hit test
@@ -19811,6 +19840,9 @@ impl App {
             (Some(OverlayGeom::Permissions(geometry)), Some(Dialog::Permissions(card))) => {
                 crate::permissions::paint(&paint, card, geometry, &self.hovers, &self.ripples);
             }
+            (Some(OverlayGeom::Print(geometry)), Some(Dialog::Print(card))) => {
+                crate::printcard::paint(&paint, card, geometry, &self.hovers, &self.ripples);
+            }
             (Some(OverlayGeom::Conflict(geometry)), Some(Dialog::Conflict(conflict))) => {
                 dialog::paint_conflict(&paint, conflict, geometry, &self.hovers, &self.ripples);
             }
@@ -20757,7 +20789,8 @@ fn overlay_hints(overlay: &OverlayGeom, dialog: &Option<Dialog>) -> Vec<chrome::
         | OverlayGeom::Conflict(_)
         | OverlayGeom::Bulk(_)
         | OverlayGeom::Sync(_)
-        | OverlayGeom::Permissions(_) => match dialog {
+        | OverlayGeom::Permissions(_)
+        | OverlayGeom::Print(_) => match dialog {
             // The one card with no strip. It is a question and two buttons,
             // and its keys are the ones every yes/no in every program has —
             // `Enter` is the lit button, `Esc` is the other. A footer spelling
@@ -20772,6 +20805,9 @@ fn overlay_hints(overlay: &OverlayGeom, dialog: &Option<Dialog>) -> Vec<chrome::
             // The sync card's switches say what pressing them will do.
             Some(Dialog::Sync(card)) => card.hints(),
             Some(Dialog::Permissions(card)) => card.hints(),
+            // Nor has the print card, delightviewer's: its button and its `×`
+            // say what there is to do.
+            Some(Dialog::Print(_)) => Vec::new(),
             Some(Dialog::Conflict(_)) => vec![
                 Hint::inert("↑↓", "choose"),
                 Hint::inert("o s r", "overwrite / skip / rename"),

@@ -221,11 +221,11 @@ pub const DEFAULT_BOOKMARKS: &[(&str, &str, &str)] = &[
 /// into the directory it is in, and `extract-merged` puts several archives into
 /// one folder (the picker only offers it when several are selected).
 ///
-/// `print` is the fourth: the desktop's own print dialog, over a PDF of the
+/// `print` is the fourth: the print card, then CUPS, over a PDF of the
 /// file — the file itself when it is one, a page delightfile writes for a
 /// picture, and LibreOffice's rendering of anything else. It is Linux's
-/// alone, because Linux's is the only platform with a print dialog behind it
-/// yet; the macOS and Windows tables do not name it.
+/// alone, because Linux's is the only platform that prints yet; the macOS
+/// and Windows tables do not name it.
 pub const DEFAULT_OPENERS: &[(&str, &str, bool, &str)] = &[
     (
         "edit",

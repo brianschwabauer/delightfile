@@ -24,6 +24,8 @@ mod bulk;
 mod chrome;
 mod cli;
 mod clipboard;
+/// CUPS's printers and the `lp` call (`crate::printcard`, `crate::print`).
+mod cups;
 mod dialog;
 mod divider;
 mod dnd;
@@ -60,8 +62,10 @@ mod permissions;
 mod platform;
 mod playback;
 mod preview;
-/// Printing a file: the PDF the print dialog is handed (`builtin:print`).
+/// Printing a file: the PDF that goes to the printer (`builtin:print`).
 mod print;
+/// The print card: printer, copies, pages, paper (`crate::print`'s choices).
+mod printcard;
 /// Remote services browsed as directories (PLAN §7.6).
 mod remote;
 mod ripple;

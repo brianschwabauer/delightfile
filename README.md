@@ -436,16 +436,21 @@ nineteen custom directory icons. The one thing yazi never had is a light side, a
 follows the desktop.
 
 Printing is one of those openers, `print`, last in `O` for PDFs, pictures, office
-documents (Word, PowerPoint, Excel, OpenDocument, RTF), text, markdown and code. Each file
-gets the desktop's own print dialog, one at a time. A PDF goes to the printer as it is. A
-JPEG, PNG, WebP or GIF goes on a one-page PDF that delightfile writes itself: US Letter
-where the locale prints on it (the US, Canada, Mexico, the Philippines and much of Latin
-America), A4 anywhere else, on its side for a wide picture. Everything else goes
-through LibreOffice (`soffice --headless --convert-to pdf`) when it is installed; without
-it those files say so and nothing else changes. The `print` command does the same for the
-selection from the palette or the app menu's Edit ▸ Print…. It has no key by default, and
-a `keymap.toml` line such as `"ctrl+shift+p" = "print"` under `[files]` gives it one.
-Linux only for now.
+documents (Word, PowerPoint, Excel, OpenDocument, RTF), text, markdown and code. It puts
+up the print card, the same one delightviewer has: printer, copies, pages (for a single
+PDF), paper, orientation, scale, colour, two-sided and quality, starting at actual size on
+the printer's own defaults. `Enter` or Print sends every file to CUPS with `lp`; `Esc` or
+the `×` closes the card. A PDF's pages are drawn by pdfium, as the preview draws them, and
+the printer is sent those pictures (600 dots an inch, 300 for Draft, grey on a printer
+with no colour), so a page prints as it looks whatever CUPS's own PDF code makes of the
+file. Without pdfium the PDF goes as it is. A JPEG, PNG, WebP or GIF goes on a one-page PDF
+that delightfile writes itself: US Letter where the locale prints on it (the US, Canada,
+Mexico, the Philippines and much of Latin America), A4 anywhere else, on its side for a
+wide picture. Everything else goes through LibreOffice (`soffice --headless --convert-to
+pdf`) when it is installed, and its PDF is drawn like any other; without it those files
+say so and nothing else changes. The `print` command does the same for the selection from
+the palette or the app menu's Edit ▸ Print…. It has no key by default, and a `keymap.toml`
+line such as `"ctrl+shift+p" = "print"` under `[files]` gives it one. Linux only for now.
 
 `theme.toml` picks the flavour for each side and overrides single colours, on both sides
 or on one:

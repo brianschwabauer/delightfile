@@ -81,9 +81,9 @@ pub const SHELL_OPEN_WITH_BUILTIN: &str = "shell-open-with";
 /// does (`plans/other-platforms/04-windows.md` W4.43).
 pub const FONT_INSTALL_BUILTIN: &str = "font-install";
 
-/// The builtin that prints (`builtin:print`): each file through the
-/// desktop's own print dialog, as a PDF ([`crate::print`]). Only Linux's
-/// table names it, while only Linux has a dialog behind it
+/// The builtin that prints (`builtin:print`): the print card over the files
+/// ([`crate::printcard`]), then each to CUPS as a PDF ([`crate::print`]).
+/// Only Linux's table names it, while only Linux prints
 /// ([`crate::platform::print::SUPPORTED`]).
 pub const PRINT_BUILTIN: &str = "print";
 
@@ -768,10 +768,9 @@ mod tests {
     }
 
     /// A PDF, a picture, a Word file and markdown each end their choices in
-    /// printing, the built-in that puts up the desktop's print dialog; a
-    /// folder does not offer it, whatever its name says. Linux's tables: a
-    /// Mac's and Windows' do not name `print` while their platform has no
-    /// dialog behind it.
+    /// printing, the built-in that puts up the print card; a folder does
+    /// not offer it, whatever its name says. Linux's tables: a Mac's and
+    /// Windows' do not name `print` while their platform does not print.
     #[test]
     #[cfg(target_os = "linux")]
     fn printable_files_end_in_print_and_folders_do_not() {

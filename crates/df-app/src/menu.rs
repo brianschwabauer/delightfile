@@ -693,8 +693,8 @@ pub fn app_items(
         run("Move to trash", C::Trash, acts),
         run("Compress…", C::ArchiveCreate, acts),
         // The `print` opener's door for the selection, unbound by default;
-        // grey where the gate would refuse it — an archive, a platform with
-        // no print dialog.
+        // grey where the gate would refuse it — an archive, a platform that
+        // does not print yet.
         run("Print…", C::Print, acts),
     ];
     // Every parent is always live: a parent row only opens a list, and a
@@ -1833,7 +1833,7 @@ mod tests {
     /// A PDF row's "Open with" is the opener rules' list for it, so it ends
     /// in printing: the `print` opener, which the `O` picker calls "Print…".
     /// Linux's rules; a Mac's and Windows' name no `print` while their
-    /// platform has no print dialog behind it.
+    /// platform does not print.
     #[test]
     #[cfg(target_os = "linux")]
     fn a_pdf_rows_open_with_ends_in_print() {
