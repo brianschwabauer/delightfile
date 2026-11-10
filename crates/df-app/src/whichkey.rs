@@ -306,7 +306,7 @@ pub fn geometry(
     let per = fits.min(COLUMN);
     let keys: Vec<f32> = rows
         .iter()
-        .map(|row| text_width(painter, &row.keys, key_font(FONT)))
+        .map(|row| crate::chrome::key_caps_width(painter, &row.keys, &key_font(FONT - 1.0)))
         .collect();
     let words: Vec<f32> = rows
         .iter()

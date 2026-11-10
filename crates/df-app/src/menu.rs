@@ -1452,7 +1452,7 @@ fn width(items: &[Item], painter: &egui::Painter, top_level: bool) -> f32 {
         .map(|item| {
             let label = crate::chrome::text_width(painter, &item.label, label_font.clone());
             let keys = if top_level || !item.keys.is_empty() {
-                KEY_GAP + crate::chrome::text_width(painter, &item.keys, key_font(FONT - 1.0))
+                KEY_GAP + crate::chrome::key_caps_width(painter, &item.keys, &key_font(FONT - 1.0))
             } else {
                 0.0
             };
@@ -1736,15 +1736,18 @@ fn row(
     let keys_width = if item.keys.is_empty() {
         0.0
     } else {
-        let galley = inside.layout_no_wrap(item.keys.clone(), key_font(FONT - 1.0), key_color);
-        let width = galley.size().x;
-        inside.galley(
-            egui::pos2(
-                keys_right(rect, chevrons) - width,
-                rect.center().y - galley.size().y / 2.0,
-            ),
-            galley,
+        // As caps, the way delightvideo draws a shortcut: a key you press,
+        // not a word you read.
+        let font = key_font(FONT - 1.0);
+        let width = crate::chrome::key_caps_width(&inside, &item.keys, &font);
+        crate::chrome::key_caps(
+            &inside,
+            keys_right(rect, chevrons) - width,
+            rect.center().y,
+            &item.keys,
+            font,
             key_color,
+            crate::chrome::key_cap_fill(palette).gamma_multiply(alpha),
         );
         width + PAD_X
     };

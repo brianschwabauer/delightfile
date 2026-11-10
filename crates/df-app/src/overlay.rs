@@ -307,17 +307,54 @@ pub fn paint_finder(
         } else {
             FontId::proportional(FONT - 0.5)
         };
-        let detail_width = chrome::text_width(&inside, &row.detail, detail_font.clone());
-        spans(
-            &inside,
-            egui::pos2(rect.right() - PAD_X - detail_width, rect.center().y),
-            &row.detail,
-            palette.faint,
-            crate::theme::ink(palette, palette.sky),
-            &hit.detail,
-            detail_font,
-            detail_width,
-        );
+        let detail_width = if row.kind == Kind::Command {
+            // A command's detail is its chord: drawn as caps, as the menus
+            // draw theirs, with the query's matches still lit inside them.
+            let width = chrome::key_caps_width(&inside, &row.detail, &detail_font);
+            let caps = chrome::key_cap_layout(
+                &inside,
+                rect.right() - PAD_X - width,
+                rect.center().y,
+                &row.detail,
+                &detail_font,
+            );
+            chrome::key_cap_plates(&inside, &caps, chrome::key_cap_fill(palette));
+            for (cap, range) in &caps {
+                let runs: Vec<df_core::fs::Span> = hit
+                    .detail
+                    .iter()
+                    .map(|&(start, end)| (start.max(range.start), end.min(range.end)))
+                    .filter(|&(start, end)| start < end)
+                    .map(|(start, end)| (start - range.start, end - range.start))
+                    .collect();
+                let token = &row.detail[range.clone()];
+                let token_width = chrome::text_width(&inside, token, detail_font.clone());
+                spans(
+                    &inside,
+                    egui::pos2(cap.center().x - token_width / 2.0, cap.center().y),
+                    token,
+                    palette.faint,
+                    crate::theme::ink(palette, palette.sky),
+                    &runs,
+                    detail_font.clone(),
+                    token_width + 1.0,
+                );
+            }
+            width
+        } else {
+            let width = chrome::text_width(&inside, &row.detail, detail_font.clone());
+            spans(
+                &inside,
+                egui::pos2(rect.right() - PAD_X - width, rect.center().y),
+                &row.detail,
+                palette.faint,
+                crate::theme::ink(palette, palette.sky),
+                &hit.detail,
+                detail_font,
+                width,
+            );
+            width
+        };
         let label_left = rect.left() + PAD_X + ICON_COLUMN;
         spans(
             &inside,

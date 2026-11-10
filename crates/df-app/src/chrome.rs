@@ -3342,13 +3342,14 @@ pub fn which_key(
             );
         }
         let y = rect.center().y;
-        crate::glyphs::text(
+        key_caps(
             &painter,
-            egui::pos2(rect.left() + PAD_X, y),
-            egui::Align2::LEFT_CENTER,
+            rect.left() + PAD_X / 2.0,
+            y,
             &row.keys,
-            key_font(FONT),
+            key_font(FONT - 1.0),
             fade(crate::theme::ink(palette, palette.yellow), alpha),
+            key_cap_fill(palette).gamma_multiply(alpha),
         );
         crate::glyphs::text(
             &painter,
@@ -3626,12 +3627,14 @@ pub fn help_overlay(
                 if index == help.cursor {
                     painter.rect_filled(row, CARD_ROW_RADIUS, palette.surface1);
                 }
-                painter.text(
-                    egui::pos2(row.left() + PAD_X, row.center().y),
-                    egui::Align2::LEFT_CENTER,
+                key_caps(
+                    &painter,
+                    row.left() + PAD_X / 2.0,
+                    row.center().y,
                     &binding.keys,
-                    key_font(FONT),
+                    key_font(FONT - 1.0),
                     crate::theme::ink(palette, palette.yellow),
+                    key_cap_fill(palette),
                 );
                 let description_left = row.left() + PAD_X + HELP_KEYS_COLUMN;
                 let id_galley = painter.layout_no_wrap(
@@ -3835,6 +3838,105 @@ pub fn close_button(
 pub fn fade(color: egui::Color32, alpha: f32) -> egui::Color32 {
     let a = (alpha.clamp(0.0, 1.0) * color.a() as f32).round() as u8;
     egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
+}
+
+// ── Key caps ────────────────────────────────────────────────────────────────
+
+/// The air either side of a key's text inside its cap.
+pub const KEY_CAP_PAD: f32 = 5.0;
+
+/// Between two caps of one sequence (`g` `g`): close, so the pair reads as
+/// one shortcut, but apart, so it reads as two presses.
+pub const KEY_CAP_GAP: f32 = 3.0;
+
+/// A cap's corner: a small key, a small round — delightvideo's `kbd`.
+pub const KEY_CAP_RADIUS: u8 = 4;
+
+/// The cap's height over its text's size: two and a half points above and
+/// below, so a cap sits inside a [`CARD_ROW`] row with air round it.
+const KEY_CAP_LIFT: f32 = 5.0;
+
+/// The plate a key cap stands on: the text's own colour, washed very thin, so
+/// it reads on a card, on a highlighted row and on either side of the theme
+/// without a colour of its own (`delightvideo`'s `TEXT` at 9%).
+pub fn key_cap_fill(palette: &crate::theme::Palette) -> egui::Color32 {
+    palette.text.gamma_multiply(if palette.light { 0.08 } else { 0.10 })
+}
+
+/// Where each cap of `keys` goes, its left edge at `left` and centred on `y`:
+/// one cap per press of a sequence (`g g` is two, `Ctrl+c` one), and the byte
+/// range of `keys` each one shows. One measurement for the width, the paint
+/// and a caller that paints its own text in them (the palette's matches).
+pub fn key_cap_layout(
+    painter: &egui::Painter,
+    left: f32,
+    y: f32,
+    keys: &str,
+    font: &egui::FontId,
+) -> Vec<(egui::Rect, std::ops::Range<usize>)> {
+    let height = font.size + KEY_CAP_LIFT;
+    let mut x = left;
+    let mut caps = Vec::new();
+    let mut start = None;
+    // Tokens on spaces, by byte offset, so a range indexes `keys` itself.
+    for (i, c) in keys.char_indices().chain([(keys.len(), ' ')]) {
+        match (c == ' ', start) {
+            (false, None) => start = Some(i),
+            (true, Some(from)) => {
+                let width = text_width(painter, &keys[from..i], font.clone()) + KEY_CAP_PAD * 2.0;
+                caps.push((
+                    egui::Rect::from_min_size(
+                        egui::pos2(x, y - height / 2.0),
+                        egui::vec2(width, height),
+                    ),
+                    from..i,
+                ));
+                x += width + KEY_CAP_GAP;
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    caps
+}
+
+/// How wide [`key_caps`] draws `keys`: its caps and the gaps between them.
+pub fn key_caps_width(painter: &egui::Painter, keys: &str, font: &egui::FontId) -> f32 {
+    key_cap_layout(painter, 0.0, 0.0, keys, font)
+        .last()
+        .map_or(0.0, |(rect, _)| rect.right())
+}
+
+/// The plates under a laid-out row of caps.
+pub fn key_cap_plates(
+    painter: &egui::Painter,
+    caps: &[(egui::Rect, std::ops::Range<usize>)],
+    fill: egui::Color32,
+) {
+    for (rect, _) in caps {
+        painter.rect_filled(*rect, KEY_CAP_RADIUS, fill);
+    }
+}
+
+/// `keys` as caps, left edge at `left`, centred on `y`, in `ink` on plates of
+/// `fill`. Returns how wide they were.
+pub fn key_caps(
+    painter: &egui::Painter,
+    left: f32,
+    y: f32,
+    keys: &str,
+    font: egui::FontId,
+    ink: egui::Color32,
+    fill: egui::Color32,
+) -> f32 {
+    let caps = key_cap_layout(painter, left, y, keys, &font);
+    key_cap_plates(painter, &caps, fill);
+    for (rect, range) in &caps {
+        let line = crate::glyphs::line(painter, keys[range.clone()].to_string(), font.clone(), ink);
+        let size = line.size();
+        line.paint(painter, rect.center() - size / 2.0, ink);
+    }
+    caps.last().map_or(0.0, |(rect, _)| rect.right() - left)
 }
 
 /// The font every keyboard shortcut on the chrome is drawn in — monospace, so
