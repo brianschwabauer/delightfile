@@ -55,11 +55,12 @@ pub const CARD_MARGIN: f32 = 16.0;
 
 /// How opaque a card's plate is, 0–255.
 ///
-/// Not quite opaque: a hint of the pane beneath is what says the card is a
-/// temporary thing lying on top rather than a region of the window that has
-/// changed. Below about 220 the file names underneath start showing through the
-/// text on the card, which is where "layered" turns into "unreadable".
-const CARD_ALPHA: u8 = 242;
+/// Fully. It used to be a shade under, so a hint of the pane beneath said the
+/// card was lying on top — but at 242 the file names under a small card read
+/// through its rows as ghost text (the opener picker over a listing was the
+/// worst of it), and a ghost word between two real ones is noise. The card's
+/// hairline edge and, for a modal, the scrim already say "on top".
+const CARD_ALPHA: u8 = 255;
 
 /// Body text on the chrome, in logical points. A shade under the pane's row
 /// text: this is the frame, not the content.

@@ -486,32 +486,51 @@ pub fn paint_picker(
                 crate::theme::splash(palette, splash.alpha),
             );
         }
-        // The description is what the picker is read for; the opener's name is
-        // the thing you would write in `delightfile.toml`, so it goes quietly
-        // on the right where it can be found but not tripped over.
-        let name = inside.layout_no_wrap(
-            choice.name.clone(),
-            egui::FontId::monospace(FONT - 1.0),
-            palette.faint,
-        );
-        inside.galley(
-            egui::pos2(
-                rect.right() - PAD_X - name.size().x,
-                rect.center().y - name.size().y / 2.0,
-            ),
-            name.clone(),
-            palette.faint,
-        );
+        // The description is what the picker is read for. The opener's name
+        // (`zed-workspace`) is config vocabulary, not something to read while
+        // choosing, so it is shown only when it is the one thing telling two
+        // rows apart: a description two openers share, or none at all.
+        let shared = choice.description.is_empty()
+            || picker
+                .choices
+                .iter()
+                .filter(|other| other.description == choice.description)
+                .nth(1)
+                .is_some();
+        let name_width = if shared {
+            let name = inside.layout_no_wrap(
+                choice.name.clone(),
+                egui::FontId::monospace(FONT - 1.0),
+                palette.faint,
+            );
+            let width = name.size().x;
+            inside.galley(
+                egui::pos2(
+                    rect.right() - PAD_X - width,
+                    rect.center().y - name.size().y / 2.0,
+                ),
+                name,
+                palette.faint,
+            );
+            width + 8.0
+        } else {
+            0.0
+        };
+        let label = if choice.description.is_empty() {
+            &choice.name
+        } else {
+            &choice.description
+        };
         chrome::truncated(
             &inside,
             egui::pos2(rect.left() + PAD_X, rect.center().y),
-            &choice.description,
+            label,
             if on_cursor {
                 palette.text
             } else {
                 palette.subtext0
             },
-            (rect.width() - PAD_X * 2.0 - name.size().x - 8.0).max(0.0),
+            (rect.width() - PAD_X * 2.0 - name_width).max(0.0),
         );
     }
     if let Some(bar) = picker_bar(card, rects, picker) {
