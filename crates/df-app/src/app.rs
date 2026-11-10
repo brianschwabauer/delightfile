@@ -21768,6 +21768,9 @@ mod tests {
     /// Light and dark: the commands, the desktop, and the radios.
     mod appearance;
 
+    /// Offscreen screenshots of the real frame: a dev tool, `--ignored`.
+    mod snapshot;
+
     /// **The bug this fixes**: `Ctrl+u` is in two tables — the help sheet pages
     /// half a screen with it, the line editor kills back to the start of the
     /// line with it — and the sheet was matched first, so `Ctrl+u` in a
