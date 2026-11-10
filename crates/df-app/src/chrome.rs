@@ -24,7 +24,6 @@
 use std::sync::Arc;
 
 use df_core::fs::is_case_sensitive;
-use df_core::keymap::{Chord, Command};
 use df_core::text::grouped;
 
 use crate::help::{self, Help, HelpLine};
@@ -3090,210 +3089,6 @@ fn inked_job(
 /// hairline caret disappears against a busy line at fractional scaling.
 pub const CARET_WIDTH: f32 = 1.5;
 
-// ── An overlay's hints (PLAN §4) ───────────────────────────────────────────
-
-/// The height of the hint strip along the bottom of an overlay card.
-///
-/// Sixteen: a line of [`HINT_FONT`] plus the air a line of text needs under a
-/// list of rows to read as a footnote rather than as one more row.
-pub const HINT_ROW: f32 = 16.0;
-
-/// The hints' text size. Under the card's own body text, because the hints are
-/// what you can do next and the card is what you are doing now — a footer that
-/// matched the body would be a second thing to read (`ui-anti-slop`: hierarchy
-/// by size, not by decoration).
-const HINT_FONT: f32 = FONT - 1.0;
-
-/// Where a card's hints go: the strip inside its bottom padding.
-///
-/// Every overlay reserves [`HINT_ROW`] for this in its own geometry, so the
-/// strip is *inside* the plate and the rows above it never run under it.
-pub fn hint_rect(card: egui::Rect) -> egui::Rect {
-    egui::Rect::from_min_max(
-        egui::pos2(card.left() + CARD_PAD, card.bottom() - CARD_PAD - HINT_ROW),
-        egui::pos2(card.right() - CARD_PAD, card.bottom() - CARD_PAD),
-    )
-}
-
-/// One entry of a card's hint strip: a key, what it does on that card, and what
-/// a press on the hint does ([`Control::Hint`]). `None` is a hint that only
-/// describes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Hint {
-    pub keys: &'static str,
-    pub label: &'static str,
-    pub act: Option<HintAct>,
-}
-
-/// What a press on a hint does: what its key does on the card, one of two ways.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HintAct {
-    /// The command the key's row in the card's context runs — the form to
-    /// prefer, because it is read off df-core's table, so the pointer's copy of
-    /// a verb and the keyboard's cannot drift apart.
-    Command(Command),
-    /// The key itself, typed into the card as the keyboard would type it: for
-    /// the keys a card matches by hand (`overlay_literal`), which have no row
-    /// and so no command to run.
-    Key(Chord),
-}
-
-impl Hint {
-    /// A hint the pointer can press: `keys` is one chord, and `command` is what
-    /// that chord runs on the card.
-    pub const fn new(keys: &'static str, label: &'static str, command: Command) -> Hint {
-        Hint {
-            keys,
-            label,
-            act: Some(HintAct::Command(command)),
-        }
-    }
-
-    /// A hint the pointer presses by typing its key, `chord`, into the card: a
-    /// key the card matches by hand, with no command behind it.
-    pub const fn key(keys: &'static str, label: &'static str, chord: Chord) -> Hint {
-        Hint {
-            keys,
-            label,
-            act: Some(HintAct::Key(chord)),
-        }
-    }
-
-    /// A hint that describes and does not do: two keys or a range (`↑↓`,
-    /// `Tab / Esc`), which no one press could stand for. No hover, no press,
-    /// no hand.
-    pub const fn inert(keys: &'static str, label: &'static str) -> Hint {
-        Hint {
-            keys,
-            label,
-            act: None,
-        }
-    }
-}
-
-/// Where each hint goes along the strip `rect`, in order: its key and label
-/// with [`HINT_AIR`] either side, the strip's full height.
-///
-/// One function for the hit test and the paint, so a press lands on the hint
-/// it is seen to. A hint that does not fit is **dropped whole**, and so is
-/// everything after it, which is why this can be shorter than `hints`. The
-/// strip used to be clipped, which cut the last hint off mid-word — `Enter ope`
-/// — and a hint truncated into a different word is worse than no hint, because
-/// the reader has no way of telling that is what happened. The hints are in
-/// importance order already, so dropping from the end drops the least
-/// important thing on the strip.
-///
-/// The first rect starts at the strip's own edge, which is the card's padding
-/// in from the card's: a hover plate there is concentric with the card's
-/// corner (`delightful-ui` §15).
-pub fn hint_rects(painter: &egui::Painter, rect: egui::Rect, hints: &[Hint]) -> Vec<egui::Rect> {
-    let mut rects = Vec::with_capacity(hints.len());
-    let mut x = rect.left();
-    for hint in hints {
-        let width = HINT_AIR
-            + text_width(painter, hint.keys, key_font(HINT_FONT))
-            + HINT_KEY_GAP
-            + text_width(painter, hint.label, egui::FontId::proportional(HINT_FONT))
-            + HINT_AIR;
-        if x + width > rect.right() {
-            break;
-        }
-        rects.push(egui::Rect::from_min_max(
-            egui::pos2(x, rect.top()),
-            egui::pos2(x + width, rect.bottom()),
-        ));
-        x += width + HINT_SEP;
-    }
-    rects
-}
-
-/// What the keys do now, along the bottom of the surface that owns them, at
-/// the places [`hint_rects`] measured.
-///
-/// On the overlay rather than on a strip of window chrome: a hint is about the
-/// card it belongs to, and the eye that is reading the card should not have to
-/// travel to the other end of the window to find out what `Enter` does there.
-///
-/// A hint with a command is a button, and wears a row's plate under the
-/// pointer, the press and the ripple, with its label brightening towards the
-/// body text. An inert one is words, painted as the whole strip always was.
-pub fn hints(
-    paint: &Painting<'_>,
-    hints: &[Hint],
-    rects: &[egui::Rect],
-    hovers: &Hovers<Control>,
-    ripples: &Ripples<Control>,
-) {
-    let palette = paint.palette;
-    for (index, (hint, rect)) in hints.iter().zip(rects).enumerate() {
-        let key = Control::Hint(index);
-        let (hover, press) = match hint.act {
-            Some(_) => (hovers.hover(key), hovers.press(key)),
-            None => (0.0, 0.0),
-        };
-        let plate = pressed_rect(*rect, press);
-        if hover > 0.0 {
-            paint.painter.rect_filled(
-                plate,
-                CARD_ROW_RADIUS,
-                mix(palette.crust, palette.surface1, hover),
-            );
-        }
-        if hint.act.is_some() {
-            let inside = paint.painter.with_clip_rect(plate);
-            for splash in ripples.splashes(key, paint.now) {
-                inside.circle_filled(
-                    splash.center,
-                    splash.radius,
-                    crate::theme::splash(palette, splash.alpha),
-                );
-            }
-        }
-        let painter = paint.painter.with_clip_rect(*rect);
-        let label_colour = mix(palette.faint, palette.text, hover);
-        let key_line = crate::glyphs::line(
-            &painter,
-            hint.keys.to_string(),
-            key_font(HINT_FONT),
-            palette.subtext0,
-        );
-        let label_line = crate::glyphs::line(
-            &painter,
-            hint.label.to_string(),
-            egui::FontId::proportional(HINT_FONT),
-            label_colour,
-        );
-        let x = rect.left() + HINT_AIR;
-        let (key_size, label_size) = (key_line.size(), label_line.size());
-        key_line.paint(
-            &painter,
-            egui::pos2(x, rect.center().y - key_size.y / 2.0),
-            palette.subtext0,
-        );
-        label_line.paint(
-            &painter,
-            egui::pos2(
-                x + key_size.x + HINT_KEY_GAP,
-                rect.center().y - label_size.y / 2.0,
-            ),
-            label_colour,
-        );
-    }
-}
-
-/// Between a hint's key and what it does. Narrower than the gap between two
-/// hints, so the strip reads as pairs rather than as a row of words.
-const HINT_KEY_GAP: f32 = 6.0;
-
-/// The air either side of a hint's words, inside its rect: half a chip's
-/// padding, so a hover plate has room round its text without the strip
-/// spreading out.
-const HINT_AIR: f32 = PAD_X / 2.0;
-
-/// Between two hints' rects: the words keep the two-gap spacing they always
-/// had, less the air each rect now carries inside it.
-const HINT_SEP: f32 = GAP * 2.0 - HINT_AIR * 2.0;
-
 // ── The which-key card (PLAN §4, §8) ────────────────────────────────────────
 
 /// Draw the card listing what could finish the pending chord, where
@@ -3449,15 +3244,15 @@ pub fn help_rect(area: egui::Rect, top: f32, bottom: f32) -> egui::Rect {
 }
 
 /// Where the help card's lines are drawn, and clipped: the card less its
-/// padding, its heading row and its hint strip.
+/// padding and its heading row.
 pub fn help_body(rect: egui::Rect) -> egui::Rect {
     egui::Rect::from_min_max(
         egui::pos2(rect.left() + CARD_PAD, rect.top() + CARD_PAD + CARD_ROW),
-        egui::pos2(rect.right() - CARD_PAD, rect.bottom() - CARD_PAD - HINT_ROW),
+        egui::pos2(rect.right() - CARD_PAD, rect.bottom() - CARD_PAD),
     )
 }
 
-/// How many help lines fit in the card — its own heading row and its hint strip
+/// How many help lines fit in the card — its own heading row
 /// come out of the height first.
 pub fn help_page(rect: egui::Rect) -> usize {
     crate::viewport::visible_rows(help_body(rect).height(), HELP_ROW)
@@ -3831,6 +3626,151 @@ pub fn close_button(
         // heading's count.
         egui::FontId::proportional(FONT + 5.0),
         mix(palette.faint, palette.text, hover),
+    );
+}
+
+// ── Icon buttons ────────────────────────────────────────────────────────────
+
+/// The pictures on a card's small square buttons. Drawn as strokes and fills
+/// rather than set from a font, so they are the same picture with a Nerd Font
+/// or without one, at any scale — delightvideo's icons are drawn the same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    Pause,
+    Play,
+    /// Cancel a task, unpin a place: an `×` of two strokes.
+    Cancel,
+    Eject,
+    Refresh,
+    /// Go to a hit's folder: an arrow into a corner.
+    Reveal,
+    Stop,
+}
+
+/// The side of a card's square icon button: a [`CARD_ROW`], so one sits in a
+/// row the way the `×` sits in a heading.
+pub const ICON_BUTTON: f32 = CARD_ROW;
+
+/// Draw `icon` centred on `center`, `size` points across, in `ink`.
+pub fn paint_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, icon: Icon, ink: egui::Color32) {
+    use egui::{pos2, vec2, Shape, Stroke};
+    let h = size / 2.0;
+    let stroke = Stroke::new((size / 9.0).max(1.2), ink);
+    let at = |x: f32, y: f32| pos2(center.x + x * h, center.y + y * h);
+    match icon {
+        Icon::Pause => {
+            for x in [-0.45, 0.45] {
+                painter.rect_filled(
+                    egui::Rect::from_center_size(at(x, 0.0), vec2(size * 0.2, size * 0.8)),
+                    1,
+                    ink,
+                );
+            }
+        }
+        Icon::Play => {
+            painter.add(Shape::convex_polygon(
+                vec![at(-0.55, -0.75), at(0.75, 0.0), at(-0.55, 0.75)],
+                ink,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Cancel => {
+            painter.line_segment([at(-0.6, -0.6), at(0.6, 0.6)], stroke);
+            painter.line_segment([at(0.6, -0.6), at(-0.6, 0.6)], stroke);
+        }
+        Icon::Eject => {
+            painter.add(Shape::convex_polygon(
+                vec![at(0.0, -0.8), at(0.8, 0.15), at(-0.8, 0.15)],
+                ink,
+                Stroke::NONE,
+            ));
+            painter.rect_filled(
+                egui::Rect::from_min_max(at(-0.8, 0.45), at(0.8, 0.75)),
+                1,
+                ink,
+            );
+        }
+        Icon::Refresh => {
+            // Three quarters of a circle, open at the top right, with its head.
+            let r = h * 0.7;
+            let points: Vec<egui::Pos2> = (0..=24)
+                .map(|i| {
+                    let a = -0.25 * std::f32::consts::PI
+                        - i as f32 / 24.0 * 1.5 * std::f32::consts::PI;
+                    pos2(center.x + r * a.cos(), center.y + r * a.sin())
+                })
+                .collect();
+            let start = points[0];
+            painter.add(Shape::line(points, stroke));
+            let head = h * 0.45;
+            painter.add(Shape::convex_polygon(
+                vec![
+                    pos2(start.x + head * 0.2, start.y - head),
+                    pos2(start.x + head * 0.2, start.y + head * 0.6),
+                    pos2(start.x - head, start.y - head * 0.1),
+                ],
+                ink,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Reveal => {
+            // A folder's outline with an arrow going in.
+            painter.add(Shape::line(
+                vec![at(-0.2, -0.55), at(-0.8, -0.55), at(-0.8, 0.7), at(0.8, 0.7), at(0.8, 0.1)],
+                stroke,
+            ));
+            painter.line_segment([at(-0.15, 0.15), at(0.75, -0.75)], stroke);
+            painter.add(Shape::line(
+                vec![at(0.1, -0.75), at(0.75, -0.75), at(0.75, -0.1)],
+                stroke,
+            ));
+        }
+        Icon::Stop => {
+            painter.rect_filled(
+                egui::Rect::from_center_size(center, vec2(size * 0.7, size * 0.7)),
+                2,
+                ink,
+            );
+        }
+    }
+}
+
+/// A small square button on a card, `key` its control: an icon at rest in
+/// `ink`, a row's plate under the pointer, and the press and ripple every
+/// control gets — the `×`'s manner ([`close_button`]), with a picture.
+pub fn icon_button(
+    paint: &Painting<'_>,
+    rect: egui::Rect,
+    key: Control,
+    icon: Icon,
+    ink: egui::Color32,
+    hovers: &Hovers<Control>,
+    ripples: &Ripples<Control>,
+) {
+    let palette = paint.palette;
+    let hover = hovers.hover(key);
+    let plate = pressed_rect(rect, hovers.press(key));
+    if hover > 0.0 {
+        paint.painter.rect_filled(
+            plate,
+            CARD_ROW_RADIUS,
+            mix(egui::Color32::TRANSPARENT, palette.surface1, hover),
+        );
+    }
+    let inside = paint.painter.with_clip_rect(plate);
+    for splash in ripples.splashes(key, paint.now) {
+        inside.circle_filled(
+            splash.center,
+            splash.radius,
+            crate::theme::splash(palette, splash.alpha),
+        );
+    }
+    paint_icon(
+        &inside,
+        plate.center(),
+        (plate.height() * 0.55).round(),
+        icon,
+        mix(ink, palette.text, hover),
     );
 }
 
@@ -5084,7 +5024,7 @@ mod tests {
         assert_eq!(bar.hit.right(), rect.right(), "flush with the card's edge");
         let close = close_button_rect(rect);
         assert!(bar.hit.top() >= close.bottom(), "the band is over the ×");
-        assert!(bar.hit.bottom() <= hint_rect(rect).top(), "over the hints");
+        assert!(bar.hit.bottom() <= rect.bottom(), "off the card");
     }
 
     /// The pointer and the paint read one layout: the boundary the paint puts
@@ -5564,20 +5504,44 @@ mod tests {
             rename.error = Some("photo.jpg already exists".to_string());
             let row = egui::Rect::from_min_size(egui::pos2(300.0, 400.0), egui::vec2(400.0, 22.0));
             prompt_popup(&paint, area, row, &rename);
-            let strip = hint_rect(egui::Rect::from_min_size(
-                egui::pos2(300.0, 500.0),
-                egui::vec2(400.0, 120.0),
-            ));
-            let shown = [
-                Hint::inert("↑↓", "move"),
-                Hint::new("Esc", "close", Command::Escape),
-            ];
-            hints(
-                &paint,
-                &shown,
-                &hint_rects(paint.painter, strip, &shown),
-                &Hovers::new(),
-                &Ripples::new(),
+            // The icon buttons and the key caps, every picture.
+            for (i, icon) in [
+                Icon::Pause,
+                Icon::Play,
+                Icon::Cancel,
+                Icon::Eject,
+                Icon::Refresh,
+                Icon::Reveal,
+                Icon::Stop,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let at = egui::Rect::from_min_size(
+                    egui::pos2(300.0 + i as f32 * 24.0, 500.0),
+                    egui::vec2(ICON_BUTTON, ICON_BUTTON),
+                );
+                icon_button(
+                    &paint,
+                    at,
+                    Control::RowButton(0, i),
+                    icon,
+                    paint.palette.quiet,
+                    &Hovers::new(),
+                    &Ripples::new(),
+                );
+            }
+            let width = key_caps(
+                paint.painter,
+                300.0,
+                540.0,
+                "g g",
+                key_font(FONT - 1.0),
+                paint.palette.faint,
+                key_cap_fill(paint.palette),
+            );
+            assert!(
+                (width - key_caps_width(paint.painter, "g g", &key_font(FONT - 1.0))).abs() < 1e-3
             );
 
             let rows: Vec<crate::whichkey::Row> = (0..14)

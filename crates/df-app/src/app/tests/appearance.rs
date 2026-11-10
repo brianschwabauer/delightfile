@@ -553,10 +553,9 @@ fn the_newer_surfaces_paint_from_the_light_palette() {
     on_latte("the undo history", &colours);
     assert_eq!(set_in(&texts, "just now"), light.faint);
     // Its row pressed, so its ripple is on the frame.
-    let card = app.undo_history.as_ref().expect("up");
     let rows = history::rows(&app.journal);
     let row =
-        history::geometry(screen(), screen().bottom() - ui::GAP, card, rows).rects[0].center();
+        history::geometry(screen(), screen().bottom() - ui::GAP, rows).rects[0].center();
     click_at(&mut app, &ctx, row);
     let (colours, _, circles) = painted(&mut app, &ctx);
     on_latte("the undo history's ripple", &colours);

@@ -104,8 +104,8 @@ impl FinderGeom {
 pub fn finder_geometry(area: Rect, hits: usize) -> FinderGeom {
     let shown = hits.min(crate::finder::ROWS);
     let width = (area.width() - chrome::CARD_MARGIN * 2.0).min(CARD_WIDTH);
-    // The field, and the strip its own hints go in (PLAN §4).
-    let fixed = CARD_PAD * 2.0 + FIELD_ROW + GAP + chrome::HINT_ROW;
+    // The field, over the rows.
+    let fixed = CARD_PAD * 2.0 + FIELD_ROW + GAP;
     // One row's worth of height for the empty state's sentence, so the card
     // does not collapse to a bare field when a query matches nothing.
     let (lines, card) = crate::dialog::fit_rows(area, width, fixed, CARD_ROW, shown.max(1));
@@ -410,11 +410,22 @@ pub struct SearchGeom {
     /// The band the hits' bar is pointed at and taken by, while there are
     /// more hits than rows ([`crate::scrollbar::band`]).
     pub band: Option<Rect>,
+    /// The stop button at the field's right end, while a search is running
+    /// (the app clears it when none is): `Ctrl+s` for the pointer.
+    pub stop: Option<Rect>,
 }
 
 impl SearchGeom {
     pub fn row_at(&self, pos: egui::Pos2) -> Option<usize> {
         self.rows.iter().position(|rect| rect.contains(pos))
+    }
+
+    /// The "go there" button on hit row `row`: `Alt+Enter` for the pointer,
+    /// the hit's folder with the cursor on it.
+    pub fn reveal_at(&self, pos: egui::Pos2) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|rect| reveal_rect(*rect).contains(pos))
     }
 
     /// Which half of the switch `pos` is on.
@@ -521,12 +532,8 @@ pub fn search_geometry(
         Mode::Content => CONTENT_ROW,
     };
     let body_top = field.bottom() + GAP;
-    // The panel is as tall as the two panes it covers, so its hint strip comes
-    // out of the rows rather than adding to the card.
-    let count = crate::viewport::visible_rows(
-        card.bottom() - CARD_PAD - chrome::HINT_ROW - body_top,
-        row_height,
-    );
+    // The panel is as tall as the two panes it covers.
+    let count = crate::viewport::visible_rows(card.bottom() - CARD_PAD - body_top, row_height);
     let body = Rect::from_min_size(
         egui::pos2(card.left() + CARD_PAD, body_top),
         egui::vec2(card.width() - CARD_PAD * 2.0, count as f32 * row_height),
@@ -539,6 +546,11 @@ pub fn search_geometry(
             )
         })
         .collect();
+    let side = chrome::ICON_BUTTON;
+    let stop = Rect::from_min_size(
+        egui::pos2(field.right() - 4.0 - side, field.center().y - side / 2.0),
+        egui::vec2(side, side),
+    );
     SearchGeom {
         card,
         field,
@@ -547,7 +559,23 @@ pub fn search_geometry(
         body,
         rows,
         band: crate::scrollbar::band(card, body, count as f32, hits as f32),
+        stop: Some(stop),
     }
+}
+
+/// Where a hit row's "go there" button is: a square at its right end, on the
+/// path's line — the row's middle for a name, the upper line for a match.
+pub fn reveal_rect(row: Rect) -> Rect {
+    let side = chrome::ICON_BUTTON;
+    let y = if row.height() > NAME_ROW {
+        row.top() + row.height() * 0.3
+    } else {
+        row.center().y
+    };
+    Rect::from_min_size(
+        egui::pos2(row.right() - 4.0 - side, y - side / 2.0),
+        egui::vec2(side, side),
+    )
 }
 
 /// The panel's bar, beside its hits, while it shows fewer than it has.
@@ -626,8 +654,23 @@ pub fn paint_search(
     } else {
         hits
     };
+    let status_right = match geometry.stop {
+        Some(stop) => {
+            chrome::icon_button(
+                paint,
+                stop,
+                Control::CardButton(0),
+                chrome::Icon::Stop,
+                palette.quiet,
+                hovers,
+                ripples,
+            );
+            stop.left() - 2.0
+        }
+        None => field.right() - PAD_X,
+    };
     painter.text(
-        egui::pos2(field.right() - PAD_X, baseline),
+        egui::pos2(status_right, baseline),
         Align2::RIGHT_CENTER,
         status,
         FontId::proportional(FONT - 1.0),
@@ -646,10 +689,7 @@ pub fn paint_search(
                 // what to do about it.
                 "Nothing to show. Esc to close.".to_string()
             } else if search.query().is_empty() {
-                format!(
-                    "Type to search. Esc to close, {} to stop.",
-                    crate::keys::written("ctrl+s")
-                )
+                "Type to search.".to_string()
             } else if search.searching() {
                 "Searching…".to_string()
             } else {
@@ -714,6 +754,27 @@ pub fn paint_search(
                 );
             }
         };
+        // "Go there" on the row under the pointer and the cursor's row: on
+        // every row at once it would be a column of the same arrow.
+        let reveal_key = Control::RowButton(offset, 0);
+        let reveal = reveal_rect(geometry.rows[offset]);
+        let reveal_shown = on_cursor || hover > 0.0 || hovers.hover(reveal_key) > 0.0;
+        if reveal_shown {
+            chrome::icon_button(
+                paint,
+                reveal,
+                reveal_key,
+                chrome::Icon::Reveal,
+                palette.quiet,
+                hovers,
+                ripples,
+            );
+        }
+        let text_right = if reveal_shown {
+            reveal.left() - 2.0
+        } else {
+            rect.right() - PAD_X
+        };
         let text_left = rect.left() + PAD_X + ICON_COLUMN;
         match hit.line {
             None => {
@@ -724,7 +785,7 @@ pub fn paint_search(
                     &hit.relative,
                     palette.text,
                     palette.quiet,
-                    rect.right() - PAD_X - text_left,
+                    text_right - text_left,
                 );
             }
             Some(number) => {

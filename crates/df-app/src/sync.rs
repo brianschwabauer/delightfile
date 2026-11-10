@@ -19,14 +19,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use df_core::keymap::{Chord, Command, Key};
 use df_core::sync::rsync::Transfer;
 use df_core::sync::{Class, Kind, Mode, Removal, Root, SyncOptions, SyncPlan, SyncReport, Verify};
 use df_core::tasks::{FnJob, Job, Lane, TaskCtx, TaskId};
 use df_core::text::grouped;
 use df_core::DfError;
 
-use crate::chrome::{self, Hint, CARD_PAD, FONT, PAD_X};
+use crate::chrome::{self, CARD_PAD, FONT, PAD_X};
 use crate::dialog::{self, ANSWER_GAP, BUTTON_HEIGHT, MAX_WIDTH, ROW};
 use crate::hover::Hovers;
 use crate::ripple::Ripples;
@@ -420,9 +419,19 @@ impl SyncCard {
 
     /// The settings, beside the buttons: what `Enter` will do, read at the
     /// moment the hand is on its way there.
+    #[cfg(test)]
     pub fn status(&self) -> String {
+        self.switches().join(" · ")
+    }
+
+    /// The three settings as words — and, on the card, as the switches
+    /// that change them: a click on `Update` makes it `Mirror` (`m`), on
+    /// `verify copied` makes it `verify everything` (`v`), on `by size and
+    /// date` makes it `by contents` (`c`). In [`SWITCH_KEYS`]' order. A result
+    /// has none.
+    pub fn switches(&self) -> Vec<&'static str> {
         if self.is_result() {
-            return String::new();
+            return Vec::new();
         }
         let mode = match self.mode {
             Mode::Update => "Update",
@@ -437,7 +446,7 @@ impl SyncCard {
         } else {
             "by size and date"
         };
-        format!("{mode} · {verify} · {compare}")
+        vec![mode, verify, compare]
     }
 
     /// The buttons, left to right: the way out, then the answer. The result
@@ -471,41 +480,6 @@ impl SyncCard {
             Stage::Ready(plan) if plan.in_sync(self.mode) => Verify::Everything,
             _ => self.verify,
         }
-    }
-
-    /// The card's hint strip. Each switch says what pressing it will do, the
-    /// status line says what is set now.
-    pub fn hints(&self) -> Vec<Hint> {
-        if self.is_result() {
-            return vec![
-                Hint::inert("↑↓", "scroll"),
-                Hint::new("Esc", "close", Command::OverlayClose),
-            ];
-        }
-        let verify = match self.verify {
-            Verify::Copied => "verify everything",
-            Verify::Everything => "verify copied",
-        };
-        let compare = if self.content {
-            "compare size, date"
-        } else {
-            "compare contents"
-        };
-        let enter = match &self.stage {
-            Stage::Ready(plan) if plan.in_sync(self.mode) => "verify",
-            _ => "sync",
-        };
-        let mode = match self.mode {
-            Mode::Update => "mirror",
-            Mode::Mirror => "update only",
-        };
-        vec![
-            Hint::key("m", mode, Chord::plain(Key::Char('m'))),
-            Hint::key("v", verify, Chord::plain(Key::Char('v'))),
-            Hint::key("c", compare, Chord::plain(Key::Char('c'))),
-            Hint::new("Enter", enter, Command::OverlaySubmit),
-            Hint::new("Esc", "cancel", Command::OverlayClose),
-        ]
     }
 }
 
@@ -808,6 +782,9 @@ pub struct Geometry {
     /// The status, on the buttons' line from the card's padding to a gap
     /// short of the first button.
     pub status: egui::Rect,
+    /// The switches the status is made of ([`SyncCard::switches`]), each its
+    /// own words.
+    pub switches: Vec<egui::Rect>,
     /// The band the list's bar is pointed at by, while the list has more rows
     /// than it shows ([`crate::scrollbar::band`]).
     pub band: Option<egui::Rect>,
@@ -825,6 +802,9 @@ impl Geometry {
                 crate::scrollbar::Surface::Sync,
             )));
         }
+        if let Some(i) = self.switches.iter().position(|rect| rect.contains(pos)) {
+            return Some(Control::CardButton(i));
+        }
         self.actions
             .iter()
             .position(|rect| rect.contains(pos))
@@ -835,6 +815,7 @@ impl Geometry {
         match control {
             Control::Close => Some(self.close),
             Control::Action(i) => self.actions.get(i).copied(),
+            Control::CardButton(i) => self.switches.get(i).copied(),
             Control::Bar(crate::scrollbar::Bar::Card(_)) => self.band,
             _ => None,
         }
@@ -851,6 +832,19 @@ impl Geometry {
 /// the hint strip, the pad. The buttons are measured and placed by the confirm
 /// card's own rule ([`dialog::button_row`]), the last one [`CARD_PAD`] in from
 /// the card's right edge, so its corner is concentric with the card's.
+/// The keys the status's three switches stand for, in their order
+/// ([`SyncCard::switches`]).
+pub const SWITCH_KEYS: [char; 3] = ['m', 'v', 'c'];
+
+/// The air either side of a switch's words, inside its plate; the plate's
+/// left edge sits this far out from the status's, so the words start where
+/// the status's text did.
+const SWITCH_PAD: f32 = 6.0;
+/// A switch's plate: a row's height, centred on the buttons' line.
+const SWITCH_HEIGHT: f32 = 22.0;
+/// Between two switches, with the `·` in the middle of it.
+const SWITCH_GAP: f32 = 10.0;
+
 pub fn geometry(painter: &egui::Painter, area: egui::Rect, card: &SyncCard) -> Geometry {
     let wanted = card.wanted();
     let gap = if wanted > 0 { LIST_GAP } else { 0.0 };
@@ -863,8 +857,7 @@ pub fn geometry(painter: &egui::Painter, area: egui::Rect, card: &SyncCard) -> G
     // Everything but the rows, which get what the window leaves above the
     // buttons: a short window scrolls the list rather than running it down
     // behind the answers.
-    let fixed =
-        CARD_PAD + ROW * lines + gap + ANSWER_GAP + BUTTON_HEIGHT + chrome::HINT_ROW + CARD_PAD;
+    let fixed = CARD_PAD + ROW * lines + gap + ANSWER_GAP + BUTTON_HEIGHT + CARD_PAD;
     let (visible, rect) = dialog::fit_rows(area, MAX_WIDTH, fixed, ROW, wanted);
     let inner_left = rect.left() + CARD_PAD;
     let inner_right = rect.right() - CARD_PAD;
@@ -881,7 +874,7 @@ pub fn geometry(painter: &egui::Painter, area: egui::Rect, card: &SyncCard) -> G
             )
         })
         .collect();
-    let buttons_top = rect.bottom() - CARD_PAD - chrome::HINT_ROW - BUTTON_HEIGHT;
+    let buttons_top = rect.bottom() - CARD_PAD - BUTTON_HEIGHT;
     let labels = card.labels();
     let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
     let actions = dialog::button_row(painter, inner_right, buttons_top, &labels);
@@ -893,6 +886,22 @@ pub fn geometry(painter: &egui::Painter, area: egui::Rect, card: &SyncCard) -> G
             buttons_top + BUTTON_HEIGHT,
         ),
     );
+    // The switches along the status, each its words with a chip's air round
+    // them; one that would run past the status's end is left off.
+    let font = egui::FontId::proportional(FONT);
+    let mut switches = Vec::new();
+    let mut x = status.left() - SWITCH_PAD;
+    for words in card.switches() {
+        let width = chrome::text_width(painter, words, font.clone()) + SWITCH_PAD * 2.0;
+        if x + width > status.right() {
+            break;
+        }
+        switches.push(egui::Rect::from_min_size(
+            egui::pos2(x, status.center().y - SWITCH_HEIGHT / 2.0),
+            egui::vec2(width, SWITCH_HEIGHT),
+        ));
+        x += width + SWITCH_GAP;
+    }
     Geometry {
         card: rect,
         close: chrome::close_button_rect(rect),
@@ -901,6 +910,7 @@ pub fn geometry(painter: &egui::Painter, area: egui::Rect, card: &SyncCard) -> G
         visible,
         actions,
         status,
+        switches,
         band: crate::scrollbar::band(rect, body, visible as f32, card.rows().len() as f32),
     }
 }
@@ -1036,16 +1046,54 @@ pub fn paint(
         );
     }
 
-    let status = card.status();
-    if !status.is_empty() {
-        chrome::truncated_in(
-            painter,
-            egui::pos2(geometry.status.left(), geometry.status.center().y),
-            &status,
-            palette.quiet,
-            geometry.status.width().max(0.0),
-            font,
+    // The status is its switches: each word a ghost chip that lifts under
+    // the pointer and flips its setting on a press, with the dots between.
+    let words = card.switches();
+    for (i, (rect, words)) in geometry.switches.iter().zip(&words).enumerate() {
+        let key = Control::CardButton(i);
+        let hover = hovers.hover(key);
+        let plate = crate::hover::pressed_rect(*rect, hovers.press(key));
+        if hover > 0.0 {
+            painter.rect_filled(
+                plate,
+                chrome::CARD_ROW_RADIUS,
+                crate::theme::mix(palette.crust, palette.surface1, hover),
+            );
+        }
+        let inside = painter.with_clip_rect(plate);
+        for splash in ripples.splashes(key, paint.now) {
+            inside.circle_filled(
+                splash.center,
+                splash.radius,
+                crate::theme::splash(palette, splash.alpha),
+            );
+        }
+        // Underlined in the faint ink at rest: the one mark that says these
+        // words can be pressed, without making a row of buttons of them.
+        let ink = crate::theme::mix(palette.quiet, palette.text, hover);
+        let galley = painter.layout_no_wrap((*words).to_string(), font.clone(), ink);
+        let at = egui::pos2(
+            plate.center().x - galley.size().x / 2.0,
+            plate.center().y - galley.size().y / 2.0,
         );
+        let underline = at.y + galley.size().y - 1.0;
+        painter.line_segment(
+            [
+                egui::pos2(at.x, underline),
+                egui::pos2(at.x + galley.size().x, underline),
+            ],
+            egui::Stroke::new(1.0, palette.surface2),
+        );
+        painter.galley(at, galley, ink);
+        if i + 1 < geometry.switches.len() {
+            painter.text(
+                egui::pos2(rect.right() + SWITCH_GAP / 2.0, rect.center().y),
+                egui::Align2::CENTER_CENTER,
+                "·",
+                font.clone(),
+                palette.faint,
+            );
+        }
     }
 
     let labels = card.labels();
@@ -1272,7 +1320,7 @@ mod tests {
             ]
         );
         assert_eq!(card.labels(), ["Close"]);
-        assert!(card.hints().iter().all(|hint| hint.keys != "Enter"));
+        assert!(card.switches().is_empty(), "a result has no switches");
     }
 
     #[test]
@@ -1310,24 +1358,17 @@ mod tests {
     }
 
     #[test]
-    fn the_hints_say_what_each_switch_will_do() {
+    fn the_switches_say_what_is_set() {
         let mut card = card();
-        let labels = |card: &SyncCard| {
-            card.hints()
-                .iter()
-                .map(|hint| format!("{} {}", hint.keys, hint.label))
-                .collect::<Vec<_>>()
-                .join(" · ")
-        };
         assert_eq!(
-            labels(&card),
-            "m mirror · v verify everything · c compare contents · Enter sync · Esc cancel"
+            card.switches(),
+            ["Update", "verify copied", "by size and date"]
         );
         card.toggle_verify();
         card.toggle_content();
         assert_eq!(
-            labels(&card),
-            "m mirror · v verify copied · c compare size, date · Enter sync · Esc cancel"
+            card.switches(),
+            ["Update", "verify everything", "by contents"]
         );
     }
 
@@ -1414,7 +1455,7 @@ mod tests {
                 (Mark::Extra, "photos/stray.txt".to_string()),
             ]
         );
-        assert!(card.hints()[0].label == "update only");
+        assert_eq!(card.switches()[0], "Mirror");
 
         card.toggle_mode();
         assert_eq!(card.rows().len(), 1, "and back, at once");
@@ -1638,13 +1679,15 @@ mod tests {
                 assert!(g.card.contains_rect(g.body));
                 let last = *g.actions.last().unwrap();
                 assert!((g.card.right() - CARD_PAD - last.right()).abs() < 1e-3);
-                let strip = chrome::hint_rect(g.card);
-                assert!((strip.top() - last.bottom()).abs() < 1e-3);
+                assert!((g.card.bottom() - CARD_PAD - last.bottom()).abs() < 1e-3);
                 assert!(g.status.right() < g.actions[0].left());
                 assert!(g.card.contains_rect(g.close));
-                let hints = card.hints();
-                let fitted = chrome::hint_rects(ui.painter(), strip, &hints);
-                assert_eq!(fitted.len(), hints.len(), "a hint fell off the strip");
+                // Every switch fits whole on the status's line.
+                assert_eq!(g.switches.len(), card.switches().len());
+                assert!(g
+                    .switches
+                    .iter()
+                    .all(|s| s.right() <= g.status.right() && g.card.contains_rect(*s)));
             }
         });
     }

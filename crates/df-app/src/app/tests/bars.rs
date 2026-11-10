@@ -210,7 +210,7 @@ fn a_press_on_a_cards_row_is_the_rows() {
     app.run(Command::TasksShow, 10, Instant::now());
     let t0 = Instant::now();
     frame(&mut app, &ctx, screen(), Vec::new(), t0);
-    let Some(OverlayGeom::Panel(_, rects, _)) = overlay_of(&app) else {
+    let Some(OverlayGeom::Panel(_, rects, ..)) = overlay_of(&app) else {
         panic!("no task panel");
     };
     let row = egui::pos2(rects[3].left() + 20.0, rects[3].center().y);

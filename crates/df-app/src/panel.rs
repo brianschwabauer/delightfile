@@ -332,7 +332,7 @@ impl TaskPanel {
 /// `bar_top` ([`crate::dialog::fit_rows`]): a short window scrolls the
 /// tasks rather than hanging the panel's heading off its top.
 pub fn geometry(area: egui::Rect, bar_top: f32, rows: usize) -> (egui::Rect, Vec<egui::Rect>) {
-    let fixed = CARD_PAD * 2.0 + chrome::CARD_ROW + chrome::HINT_ROW;
+    let fixed = CARD_PAD * 2.0 + chrome::CARD_ROW;
     let above = egui::Rect::from_min_max(area.min, egui::pos2(area.right(), bar_top));
     let (listed, fitted) =
         crate::dialog::fit_rows(above, WIDTH, fixed, ROW, rows.clamp(1, VISIBLE));
@@ -384,6 +384,27 @@ pub fn band(card: egui::Rect, rects: &[egui::Rect], rows: usize) -> Option<egui:
 fn body(rects: &[egui::Rect]) -> Option<egui::Rect> {
     let (first, last) = (rects.first()?, rects.last()?);
     Some(egui::Rect::from_min_max(first.min, last.max))
+}
+
+/// The buttons on a task's row, left to right, and where they go: pause or
+/// resume, then cancel — the panel's `p` and `x`, which had no control but
+/// their keys. Only on a task that is still going; a finished one has
+/// nothing left to pause or stop. They sit on the name's line at the row's
+/// right end, and the state chip moves left of them.
+pub fn row_buttons(rect: egui::Rect, row: &TaskRow) -> Vec<(chrome::Icon, egui::Rect)> {
+    let pause = match row.tone {
+        Tone::Running | Tone::Waiting => chrome::Icon::Pause,
+        Tone::Paused => chrome::Icon::Play,
+        Tone::Good | Tone::Bad | Tone::Quiet => return Vec::new(),
+    };
+    let side = chrome::ICON_BUTTON;
+    let top = rect.top() + 3.0;
+    let cancel = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - 4.0 - side, top),
+        egui::vec2(side, side),
+    );
+    let pause_rect = cancel.translate(egui::vec2(-(side + 2.0), 0.0));
+    vec![(pause, pause_rect), (chrome::Icon::Cancel, cancel)]
 }
 
 /// Draw the panel.
@@ -487,6 +508,23 @@ pub fn paint(
             Tone::Waiting | Tone::Quiet => tone,
             _ => crate::theme::ink(palette, tone),
         };
+        // The row's buttons at the name line's right end, the chip left of
+        // them.
+        let buttons = row_buttons(rects[i], row);
+        let chip_right = buttons
+            .first()
+            .map_or(rect.right() - PAD_X, |(_, button)| button.left() - 4.0);
+        for (slot, (icon, button)) in buttons.iter().enumerate() {
+            chrome::icon_button(
+                paint,
+                *button,
+                Control::RowButton(i, slot),
+                *icon,
+                palette.quiet,
+                hovers,
+                ripples,
+            );
+        }
         // The state chip, right-aligned on the name's line.
         let chip = inside.layout_no_wrap(
             row.state.clone(),
@@ -495,7 +533,7 @@ pub fn paint(
         );
         let chip_rect = egui::Rect::from_min_size(
             egui::pos2(
-                rect.right() - PAD_X - chip.size().x - 12.0,
+                chip_right - chip.size().x - 12.0,
                 rect.top() + 6.0,
             ),
             egui::vec2(chip.size().x + 12.0, chip.size().y + 4.0),

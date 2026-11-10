@@ -30,20 +30,19 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use df_core::fs::{Entry, Kind};
-use df_core::keymap::{Chord, Command, Key, Mods};
+use df_core::keymap::{Chord, Key, Mods};
 use df_core::ops::mode::{Cell, Grid, MODE_BITS};
 use df_core::text::grouped;
 
-use crate::chrome::{self, Hint, CARD_PAD, FONT, PAD_X};
+use crate::chrome::{self, CARD_PAD, FONT, PAD_X};
 use crate::dialog::{self, ANSWER_GAP, BUTTON_HEIGHT, ROW};
 use crate::hover::{pressed_rect, Hovers};
 use crate::ripple::Ripples;
 use crate::theme::mix;
 use crate::ui::{Control, Painting, ROW_RADIUS};
 
-/// The card's width. Room for the row labels, three columns of boxes and
-/// the hint strip's five hints on one line; a name longer than that loses
-/// its middle rather than widening the card.
+/// The card's width. Room for the row labels and three columns of boxes; a
+/// name longer than that loses its middle rather than widening the card.
 pub const WIDTH: f32 = 420.0;
 
 /// The row labels' column: "Owner", "Group", "Others", "Octal", "Owned by".
@@ -263,8 +262,7 @@ impl PermCard {
     // ── Keys ────────────────────────────────────────────────────────────────
 
     /// One keystroke. The arrows, `Space`, `Tab`, the digits and `Backspace`
-    /// are the card's; `Enter` and `Esc` are the registry's, so the hints
-    /// that press them run what the keys run.
+    /// are the card's; `Enter` and `Esc` are the registry's.
     pub fn key(&mut self, chord: Chord) -> Outcome {
         let plain = chord.mods.is_none();
         if plain {
@@ -435,16 +433,6 @@ impl PermCard {
         }
     }
 
-    /// The card's hint strip.
-    pub fn hints(&self) -> Vec<Hint> {
-        vec![
-            Hint::inert("↑↓←→", "move"),
-            Hint::key("Space", "toggle", Chord::plain(Key::Space)),
-            Hint::inert("0–7", "octal"),
-            Hint::new("Enter", "apply", Command::OverlaySubmit),
-            Hint::new("Esc", "cancel", Command::OverlayClose),
-        ]
-    }
 }
 
 // ── Geometry ────────────────────────────────────────────────────────────────
@@ -509,8 +497,7 @@ impl Geometry {
 /// Lay the card out: the pad, the title and the subtitle, [`SECTION_GAP`],
 /// the column headings and three rows of boxes, [`SECTION_GAP`], the field,
 /// the owner, the checkbox and its note when there is a folder, then
-/// [`ANSWER_GAP`], the status and the buttons on one line, the hint strip and
-/// the pad. The buttons are the confirm card's ([`dialog::button_row`]), the
+/// [`ANSWER_GAP`], the status and the buttons on one line, and the pad. The buttons are the confirm card's ([`dialog::button_row`]), the
 /// last [`CARD_PAD`] in from the corner, so its corner is concentric with the
 /// card's.
 pub fn geometry(painter: &egui::Painter, area: egui::Rect, card: &PermCard) -> Geometry {
@@ -526,7 +513,6 @@ pub fn geometry(painter: &egui::Painter, area: egui::Rect, card: &PermCard) -> G
         + if folder { CELL_ROW + ROW } else { 0.0 }
         + ANSWER_GAP
         + BUTTON_HEIGHT
-        + chrome::HINT_ROW
         + CARD_PAD;
     let rect = dialog::place_card(area, WIDTH, height);
     let left = rect.left() + CARD_PAD;
@@ -579,7 +565,7 @@ pub fn geometry(painter: &egui::Painter, area: egui::Rect, card: &PermCard) -> G
     };
     // The buttons from the bottom up, which is where the height above put
     // them: the checkbox's two lines are in that height only with a folder.
-    let buttons_top = rect.bottom() - CARD_PAD - chrome::HINT_ROW - BUTTON_HEIGHT;
+    let buttons_top = rect.bottom() - CARD_PAD - BUTTON_HEIGHT;
     let actions = dialog::button_row(painter, right, buttons_top, &["Cancel", "Apply"]);
     let first_button = actions.first().map_or(right, egui::Rect::left);
     let status = egui::Rect::from_min_max(
@@ -997,7 +983,7 @@ mod tests {
         file.key(Chord::plain(Key::Tab));
         file.key(Chord::plain(Key::Tab));
         assert_eq!(file.focus, Focus::Cell(0), "no checkbox to stop at");
-        // `Enter` and `Esc` are the registry's, so their hints run them.
+        // `Enter` and `Esc` are the registry's.
         assert_eq!(file.key(Chord::plain(Key::Enter)), Outcome::Ignored);
         assert_eq!(file.key(Chord::plain(Key::Escape)), Outcome::Ignored);
         // Not octal is swallowed, not typed.
@@ -1044,14 +1030,11 @@ mod tests {
             }
             let apply = g.actions[APPLY];
             assert!((g.card.right() - apply.right() - CARD_PAD).abs() < 0.01);
-            assert!((g.card.bottom() - chrome::HINT_ROW - apply.bottom() - CARD_PAD).abs() < 0.01);
+            assert!((g.card.bottom() - apply.bottom() - CARD_PAD).abs() < 0.01);
             // Everything is on the plate.
             for rect in g.cells.iter().chain([&g.field, &recursive, &g.status]) {
                 assert!(g.card.contains_rect(*rect), "{rect:?} is off the card");
             }
-            // The five hints fit the strip whole.
-            let strip = chrome::hint_rects(painter, chrome::hint_rect(g.card), &card.hints());
-            assert_eq!(strip.len(), card.hints().len(), "a hint fell off the strip");
         });
     }
 

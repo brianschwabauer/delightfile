@@ -156,7 +156,7 @@ fn the_wheel_over_the_task_panel_scrolls_the_panel_and_not_the_list() {
     }
     app.run(Command::TasksShow, 10, Instant::now());
     run_frame(&mut app, &ctx, Vec::new());
-    let Some(OverlayGeom::Panel(_, rects, rows)) = overlay_of(&app) else {
+    let Some(OverlayGeom::Panel(_, rects, rows, _)) = overlay_of(&app) else {
         panic!("no task panel");
     };
     assert!(rows.len() > rects.len(), "the tasks fit the panel");

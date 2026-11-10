@@ -823,7 +823,7 @@ pub struct Geometry {
     /// than the body ([`crate::scrollbar::band`]).
     pub band: Option<egui::Rect>,
     /// Whether the file has permission bits to show ([`Facts::posix`]): the
-    /// title's octal and the bit keys' hint are the card's only when it has.
+    /// title's octal is the card's only when it has.
     pub posix: bool,
 }
 
@@ -876,12 +876,11 @@ fn row_height(row: &Row, checksum: &Checksum) -> f32 {
     }
 }
 
-/// Everything on the card that is not a row: the padding, the title row and
-/// the hint strip.
-const FIXED: f32 = CARD_PAD * 2.0 + chrome::CARD_ROW + chrome::HINT_ROW;
+/// Everything on the card that is not a row: the padding and the title row.
+const FIXED: f32 = CARD_PAD * 2.0 + chrome::CARD_ROW;
 
 /// How tall the rows may be in `area` with the card hanging above `bar_top`:
-/// what the window leaves between the title row and the hint strip.
+/// what the window leaves under the title row.
 pub fn window(area: egui::Rect, bar_top: f32) -> f32 {
     let room = (bar_top - chrome::CARD_MARGIN) - (area.top() + chrome::CARD_MARGIN);
     (room - FIXED).max(0.0)

@@ -333,8 +333,7 @@ fn the_history_walks_the_journal_to_the_row_under_the_cursor() {
 
     // The row under the cursor is over the line now, and `Enter` says so.
     let rows = history::rows(&app.journal);
-    let geometry = history::geometry(screen(), screen().bottom() - ui::GAP, card, rows);
-    assert!(geometry.on_redo);
+    assert!(rows[card.cursor].redo, "the cursor is over the line");
     press(&mut app, &ctx, Chord::plain(Key::Enter));
     assert!(app.files.join("two.txt").is_file(), "redone to that row");
     assert!(!app.files.join("three.txt").exists(), "and no further");
@@ -395,8 +394,7 @@ fn a_click_is_the_cursor_and_a_double_click_is_enter() {
     app.run(Command::UndoHistory, 10, now);
     run_frame(&mut app, &ctx, Vec::new());
     let rows = history::rows(&app.journal);
-    let card = app.undo_history.as_ref().expect("up");
-    let geometry = history::geometry(screen(), screen().bottom() - ui::GAP, card, rows);
+    let geometry = history::geometry(screen(), screen().bottom() - ui::GAP, rows);
     let second = geometry.rects[1].center();
 
     click_at(&mut app, &ctx, second);

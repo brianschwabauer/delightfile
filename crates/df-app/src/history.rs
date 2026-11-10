@@ -282,16 +282,13 @@ impl HistoryCard {
 }
 
 /// Where the card's pieces are this frame, and the rows they were measured
-/// for. Shared by the hit test, the hints and the paint.
+/// for. Shared by the hit test and the paint.
 #[derive(Debug, Clone)]
 pub struct Geometry {
     pub card: egui::Rect,
     /// One rect per row the card has room for, from its `first` row down.
     pub rects: Vec<egui::Rect>,
     pub rows: Vec<Row>,
-    /// Whether the cursor is above the line, so `Enter` redoes rather than
-    /// undoes — what the hint strip says it will do.
-    pub on_redo: bool,
     /// The band its bar is pointed at by, while there are more rows than it
     /// shows ([`crate::scrollbar::band`]).
     pub band: Option<egui::Rect>,
@@ -311,10 +308,9 @@ impl Geometry {
 
 /// Lay the card out: hung above `bar_top` where the task panel hangs, up to
 /// [`VISIBLE`] rows and as many as the window has room for
-/// ([`crate::dialog::fit_rows`]), a heading above them and the hint strip
-/// under them.
-pub fn geometry(area: egui::Rect, bar_top: f32, card: &HistoryCard, rows: Vec<Row>) -> Geometry {
-    let fixed = CARD_PAD * 2.0 + chrome::CARD_ROW + chrome::HINT_ROW;
+/// ([`crate::dialog::fit_rows`]), with a heading above them.
+pub fn geometry(area: egui::Rect, bar_top: f32, rows: Vec<Row>) -> Geometry {
+    let fixed = CARD_PAD * 2.0 + chrome::CARD_ROW;
     let above = egui::Rect::from_min_max(area.min, egui::pos2(area.right(), bar_top));
     let (listed, fitted) =
         crate::dialog::fit_rows(above, WIDTH, fixed, ROW, rows.len().clamp(1, VISIBLE));
@@ -337,12 +333,10 @@ pub fn geometry(area: egui::Rect, bar_top: f32, card: &HistoryCard, rows: Vec<Ro
     let band = body(&rects).and_then(|body| {
         crate::scrollbar::band(plate, body, rects.len() as f32, rows.len() as f32)
     });
-    let on_redo = rows.get(card.cursor).is_some_and(|row| row.redo);
     Geometry {
         card: plate,
         rects,
         rows,
-        on_redo,
         band,
     }
 }
@@ -703,14 +697,13 @@ mod tests {
         let card = HistoryCard::new(&rows);
 
         let tall = window(900.0);
-        let geometry = geometry(tall, tall.bottom() - 8.0, &card, rows.clone());
+        let geometry = geometry(tall, tall.bottom() - 8.0, rows.clone());
         assert_eq!(geometry.rects.len(), VISIBLE);
         assert!(geometry.band.is_some());
         assert!(bar(&geometry, &card).is_some());
-        assert!(!geometry.on_redo, "the cursor starts below the line");
 
         let short = window(200.0);
-        let geometry = super::geometry(short, short.bottom() - 8.0, &card, rows.clone());
+        let geometry = super::geometry(short, short.bottom() - 8.0, rows.clone());
         assert!(short.contains_rect(geometry.card), "{:?}", geometry.card);
         assert!(!geometry.rects.is_empty() && geometry.rects.len() < VISIBLE);
         assert!(geometry
@@ -718,10 +711,10 @@ mod tests {
             .iter()
             .all(|rect| geometry.card.contains_rect(*rect)));
 
-        let few = super::geometry(tall, tall.bottom() - 8.0, &card, rows[..3].to_vec());
+        let few = super::geometry(tall, tall.bottom() - 8.0, rows[..3].to_vec());
         assert_eq!(few.band, None, "three rows fit");
 
-        let empty = super::geometry(short, short.bottom() - 8.0, &card, Vec::new());
+        let empty = super::geometry(short, short.bottom() - 8.0, Vec::new());
         assert!(empty.rects.is_empty() && short.contains_rect(empty.card));
     }
 
@@ -755,7 +748,7 @@ mod tests {
             };
             let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1400.0, 900.0));
             for rows in [rows.clone(), Vec::new()] {
-                let geometry = geometry(area, 860.0, &card, rows);
+                let geometry = geometry(area, 860.0, rows);
                 paint(&painting, &geometry, &card, &Hovers::new(), &Ripples::new());
             }
         });

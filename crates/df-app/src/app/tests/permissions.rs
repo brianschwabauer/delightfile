@@ -540,25 +540,6 @@ fn enter_on_the_spots_permission_row_opens_the_card_over_it() {
     assert_eq!(mode_of(&app.files.join("a.txt")), 0o200);
 }
 
-/// `C` over the spot is on the help sheet (it is a `[spot]` row) and not on
-/// the card's strip: the five hints there fill about 528 of its 540 points,
-/// and a sixth would push `Tab / Esc` off the end. `Enter` on the
-/// Permissions row is the panel's own door to the card. This is the guard.
-#[test]
-fn the_spots_strip_keeps_every_hint_it_has() {
-    let mut app = Fixture::new("perm-spot-hints", &["a.txt"]);
-    app.run(Command::Spot, 10, Instant::now());
-    let geometry = overlay_of(&app).expect("the spot card");
-    let hints = overlay_hints(&geometry, &app.dialog);
-    let strip = strip_of(geometry.card(), &hints);
-    assert_eq!(strip.rects.len(), hints.len(), "a hint fell off the strip");
-    assert!(app
-        .keymap
-        .active_bindings(&ContextStack::with(&[Context::Spot]), WhenFlags::NONE)
-        .iter()
-        .any(|binding| binding.command == Command::Permissions));
-}
-
 /// The spot's chips are refused where `C` is: in the trash view a press on
 /// one says why, changes nothing and journals nothing.
 #[test]

@@ -370,9 +370,9 @@ pub fn picker_geometry(
     anchor: egui::Rect,
     count: usize,
 ) -> (egui::Rect, Vec<egui::Rect>) {
-    /// Wide enough for "Open in Zed" plus its opener name.
+    /// Wide enough for "Open as a Zed workspace" whole.
     const WIDTH: f32 = 260.0;
-    let fixed = CARD_PAD * 2.0 + chrome::HINT_ROW;
+    let fixed = CARD_PAD * 2.0;
     let (rows, fitted) =
         crate::dialog::fit_rows(area, WIDTH, fixed, chrome::CARD_ROW, count.max(1));
     let (width, height) = (fitted.width(), fitted.height());

@@ -1232,16 +1232,17 @@ mod tests {
         // will, here), so the first row is the connect row for now.
         assert_eq!(card.cursor, 0, "the card opens on its first row");
         assert_eq!(card.selected(), Some(Item::Connect));
-        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        // The keys the selected row's buttons press.
         let strip = |app: &App| -> Vec<String> {
             let card = app.mounts.as_ref().expect("the card");
-            super::super::overlay_hints(
-                &super::super::OverlayGeom::Mounts(crate::mounts::geometry(area, card)),
-                &None,
-            )
-            .iter()
-            .map(|hint| hint.keys.to_string())
-            .collect()
+            card.selected()
+                .map(|item| {
+                    crate::mounts::row_buttons(card, item)
+                        .iter()
+                        .map(|button| button.key.to_string())
+                        .collect()
+                })
+                .unwrap_or_default()
         };
         assert!(
             !strip(&s.app).contains(&"d".to_string()),
@@ -1255,7 +1256,7 @@ mod tests {
             s.app.mounts.as_ref().and_then(|c| c.selected()),
             Some(Item::Place(1))
         );
-        assert_eq!(strip(&s.app)[1], "d", "d is offered on a pin");
+        assert_eq!(strip(&s.app)[0], "d", "d is offered on a pin");
         s.keys("d");
         assert_eq!(
             s.toast(),

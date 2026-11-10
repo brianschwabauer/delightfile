@@ -1534,10 +1534,10 @@ const MIN_DETAIL: f32 = 24.0;
 /// The key chip's padding either side of its key.
 const CHIP_PAD: f32 = 5.0;
 /// The `+N more` line under the rows of a card that scrolls: a caption's
-/// line, the hint strip's height. Its own line, and not the last row's
+/// line. Its own line, and not the last row's
 /// corner, which it used to share — with a place's key chip there now, the
 /// count was drawn over the key.
-const MORE_LINE: f32 = crate::chrome::HINT_ROW;
+const MORE_LINE: f32 = 16.0;
 /// The card's inner padding — `chrome::CARD_PAD`, not a number of its own.
 ///
 /// The plate is [`crate::chrome::card`], whose radius is
@@ -1570,19 +1570,15 @@ pub struct Geometry {
     pub rows: Vec<egui::Rect>,
     /// The `×` at the title row's far end.
     pub close: Option<egui::Rect>,
-    /// The cursor is on a pinned place, so the hint strip offers `d` to unpin
-    /// it. Only then: a `[goto]` row is the config's, and a key on the strip
-    /// that could only ever say "not this one" is a key that lied.
-    pub unpin: bool,
-    /// The cursor is on a cloud remote, so the hint strip leaves out `m`, `u`
-    /// and `e`: a remote is gone to, never mounted, and those three keys do
-    /// nothing on its row. The same rule as [`Geometry::unpin`], from the
-    /// other side — a key the row cannot use is not offered on it.
-    pub cloud: bool,
+    /// The small buttons at the rows' right ends ([`row_buttons`]): the
+    /// drawn row each is on, its place among that row's, and where it is.
+    pub buttons: Vec<(usize, usize, egui::Rect)>,
+    /// The refresh button, left of the `×` in the heading.
+    pub refresh: Option<egui::Rect>,
     /// The band the body's bar is pointed at by, while there are lines the
     /// body does not show ([`crate::scrollbar::band`]).
     pub band: Option<egui::Rect>,
-    /// The `+N more` line, under the body and over the hint strip, while the
+    /// The `+N more` line, under the body, while the
     /// card scrolls ([`Card::overflows`]); `None` when every line is shown.
     pub more: Option<egui::Rect>,
 }
@@ -1597,11 +1593,99 @@ impl Geometry {
         }
         self.rows.iter().position(|r| r.contains(pos))
     }
+
+    /// The row button under `pos`, as the drawn row and its slot.
+    pub fn button_at(&self, pos: egui::Pos2) -> Option<(usize, usize)> {
+        if !self.body.contains(pos) {
+            return None;
+        }
+        self.buttons
+            .iter()
+            .find(|(_, _, rect)| rect.contains(pos))
+            .map(|&(row, slot, _)| (row, slot))
+    }
+
+    /// Where row `row`'s button `slot` is.
+    pub fn button_rect(&self, row: usize, slot: usize) -> Option<egui::Rect> {
+        self.buttons
+            .iter()
+            .find(|&&(r, s, _)| r == row && s == slot)
+            .map(|&(_, _, rect)| rect)
+    }
 }
 
-/// Everything on the card that is not a line of the body: the padding, the
-/// heading and the hint strip.
-const FIXED: f32 = PAD * 2.0 + HEADING + crate::chrome::HINT_ROW;
+/// One of a row's small buttons: the picture on it and the card's key whose
+/// work it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowButton {
+    pub icon: crate::chrome::Icon,
+    pub key: char,
+    /// Its tooltip's words.
+    pub label: &'static str,
+}
+
+/// The buttons `item`'s row ends in — the card's verbs that had no control
+/// but a key: put away a disk, a phone or a share that is mounted (eject when
+/// the drive can be ejected, unmount when it cannot), and take a pin off the
+/// list. Mounting has none: a click on an unmounted row mounts it and goes
+/// there, which is what mounting is for. A `[goto]` row and a cloud remote
+/// have none, having nothing to put away.
+pub fn row_buttons(card: &Card, item: Item) -> Vec<RowButton> {
+    use crate::chrome::Icon;
+    let eject = RowButton {
+        icon: Icon::Eject,
+        key: 'e',
+        label: "Eject",
+    };
+    let unmount = RowButton {
+        icon: Icon::Eject,
+        key: 'u',
+        label: "Unmount",
+    };
+    match item {
+        Item::Disk(i) => match card.devices.get(i) {
+            Some(device) if device.ejectable && device.drive.is_some() => vec![eject],
+            Some(device) if device.is_mounted() => vec![unmount],
+            _ => Vec::new(),
+        },
+        Item::Phone(i) => match card.phones.get(i) {
+            Some(phone) if phone.is_mounted() => vec![unmount],
+            _ => Vec::new(),
+        },
+        // A share is listed because gvfs has it mounted.
+        Item::Share(_) => vec![unmount],
+        Item::Place(i) => match card.places.get(i) {
+            Some(place) if place.pinned => vec![RowButton {
+                icon: Icon::Cancel,
+                key: 'd',
+                label: "Unpin",
+            }],
+            _ => Vec::new(),
+        },
+        Item::Cloud(_) | Item::Connect => Vec::new(),
+    }
+}
+
+/// The rects of `count` buttons at `row`'s right end, right to left from its
+/// edge, each a square of the row's height or [`crate::chrome::ICON_BUTTON`],
+/// whichever is less, centred on the row.
+fn button_rects(row: egui::Rect, count: usize) -> Vec<egui::Rect> {
+    let side = crate::chrome::ICON_BUTTON.min(row.height());
+    let inset = (row.height() - side) / 2.0;
+    (0..count)
+        .map(|slot| {
+            let right = row.right() - inset - (count - 1 - slot) as f32 * (side + 2.0);
+            egui::Rect::from_min_size(
+                egui::pos2(right - side, row.center().y - side / 2.0),
+                egui::vec2(side, side),
+            )
+        })
+        .collect()
+}
+
+/// Everything on the card that is not a line of the body: the padding and the
+/// heading.
+const FIXED: f32 = PAD * 2.0 + HEADING;
 
 /// How tall the body may be in `area`: [`WINDOW`], or less in a window too
 /// short for it.
@@ -1628,9 +1712,8 @@ pub fn geometry(area: egui::Rect, card: &Card) -> Geometry {
     let more_line = if card.overflows() { MORE_LINE } else { 0.0 };
     let rect = crate::dialog::place_card(area, MAX_WIDTH, FIXED + card.body_height() + more_line);
     let body_top = rect.top() + PAD + HEADING;
-    let strip_top = rect.bottom() - PAD - crate::chrome::HINT_ROW;
-    // Never upside down: a window shorter than the heading and the hint
-    // strip leaves the body no height at all, and nothing is drawn or
+    let strip_top = rect.bottom() - PAD;
+    // Never upside down: a window shorter than the heading leaves the body no height at all, and nothing is drawn or
     // pressed in it, rather than a body whose bottom is above its top.
     let body = egui::Rect::from_min_max(
         egui::pos2(rect.left() + PAD, body_top),
@@ -1649,25 +1732,31 @@ pub fn geometry(area: egui::Rect, card: &Card) -> Geometry {
     });
     let mut lines = Vec::new();
     let mut rows = Vec::new();
+    let mut buttons = Vec::new();
     for (line, offset) in card.visible() {
         let rect = egui::Rect::from_min_size(
             egui::pos2(body.left(), body_top + offset),
             egui::vec2(body.width(), line.height()),
         );
-        if matches!(line, Line::Item(_)) {
+        if let Line::Item(item) = line {
+            let count = row_buttons(card, item).len();
+            for (slot, button) in button_rects(rect, count).into_iter().enumerate() {
+                buttons.push((rows.len(), slot, button));
+            }
             rows.push(rect);
         }
         lines.push((line, rect));
     }
+    let close = crate::chrome::close_button_rect(rect);
     let (window, total) = extent(card);
     Geometry {
         card: rect,
         body,
         lines,
         rows,
-        close: Some(crate::chrome::close_button_rect(rect)),
-        unpin: card.selected_place().is_some_and(|place| place.pinned),
-        cloud: card.selected_cloud().is_some(),
+        close: Some(close),
+        buttons,
+        refresh: Some(close.translate(egui::vec2(-(close.width() + 2.0), 0.0))),
         band: crate::scrollbar::band(rect, body, window, total),
         more,
     }
@@ -1935,11 +2024,17 @@ pub fn paint(
     if let Some(close) = geometry.close {
         crate::chrome::close_button(paint, close, hovers, ripples);
     }
-    // The keys are *not* repeated here: they are on the hint strip along the
-    // bottom, where every other overlay puts them
-    // ([`crate::chrome::hint_rect`]). Saying them twice on one card taught the
-    // eye that the title row was a second place to look, and the two copies
-    // did not even agree — the strip knew about `u`, this line did not.
+    if let Some(refresh) = geometry.refresh {
+        crate::chrome::icon_button(
+            paint,
+            refresh,
+            crate::ui::Control::CardButton(0),
+            crate::chrome::Icon::Refresh,
+            palette.faint,
+            hovers,
+            ripples,
+        );
+    }
 
     let clipped = painter.with_clip_rect(geometry.body);
     let selected = card.selected();
@@ -1992,13 +2087,29 @@ pub fn paint(
                         crate::theme::splash(palette, splash.alpha),
                     );
                 }
-                paint_face(
-                    &clipped,
-                    rect,
-                    &face(card, item, palette),
-                    palette,
-                    paint.nerd,
-                );
+                let buttons = row_buttons(card, item);
+                let room = if buttons.is_empty() {
+                    rect
+                } else {
+                    let first = geometry
+                        .button_rect(row - 1, 0)
+                        .map_or(rect.right(), |b| b.left());
+                    egui::Rect::from_min_max(rect.min, egui::pos2(first - 2.0, rect.max.y))
+                };
+                paint_face(&clipped, room, &face(card, item, palette), palette, paint.nerd);
+                for (slot, button) in buttons.iter().enumerate() {
+                    if let Some(at) = geometry.button_rect(row - 1, slot) {
+                        crate::chrome::icon_button(
+                            paint,
+                            at,
+                            crate::ui::Control::RowButton(row - 1, slot),
+                            button.icon,
+                            palette.faint,
+                            hovers,
+                            ripples,
+                        );
+                    }
+                }
             }
         }
     }
@@ -2723,8 +2834,8 @@ pub(crate) mod tests {
             assert!(area.contains_rect(g.card), "past the window in {height}");
             assert!(g.card.contains_rect(line));
             assert!(
-                line.bottom() <= g.card.bottom() - PAD - crate::chrome::HINT_ROW + 0.01,
-                "over the hint strip in {height}"
+                line.bottom() <= g.card.bottom() - PAD + 0.01,
+                "past the card's padding in {height}"
             );
             // The last row drawn is a place with its key, whole in the body,
             // and its chip is above the count's line.
@@ -2733,11 +2844,12 @@ pub(crate) mod tests {
                 panic!("the last line in {height} is {last:?}");
             };
             assert!(card.places[i].key.is_some());
-            assert!(g.body.contains_rect(rect));
+            // A hundredth of slack: the edges are sums of row heights.
+            assert!(g.body.expand(0.01).contains_rect(rect), "in {height}");
             let chip = row_layout(rect, true, 40.0, Some(30.0))
                 .chip
                 .expect("a key, so a chip");
-            assert!(g.body.contains_rect(chip), "the chip is cut in {height}");
+            assert!(g.body.expand(0.01).contains_rect(chip), "the chip is cut in {height}");
             assert!(chip.bottom() <= line.top(), "the count is over the chip");
             assert!(rect.bottom() <= line.top() + 0.01, "the count is in a row");
             assert_eq!(g.row_at(line.center()), None, "the line is not a row");
@@ -2772,8 +2884,8 @@ pub(crate) mod tests {
         let (_, last) = *g.lines.last().expect("lines");
         assert_eq!(last.height(), ROW);
         assert!(
-            g.card.bottom() - last.bottom() >= crate::chrome::HINT_ROW + PAD - 0.01,
-            "the hint strip would be drawn over the last row"
+            g.card.bottom() - last.bottom() >= PAD - 0.01,
+            "the last row runs into the card's padding"
         );
         // Everything sits under the title and no two lines overlap.
         assert!(g.lines[0].1.top() >= g.card.top() + PAD + TITLE);
@@ -3363,12 +3475,8 @@ pub(crate) mod tests {
         assert_eq!(on.name, "gdrive");
         assert_eq!(on.target(), PathBuf::from("rclone://gdrive"));
 
-        let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1400.0, 900.0));
-        let g = geometry(area, &card);
-        assert!(g.cloud, "the strip drops m, u and e here");
-        assert!(!g.unpin);
-        card.select(Item::Connect);
-        assert!(!geometry(area, &card).cloud);
+        // A remote has nothing to put away, so its row has no buttons.
+        assert!(row_buttons(&card, Item::Cloud(0)).is_empty());
 
         let palette = palette();
         let row = face(&card, Item::Cloud(0), &palette);

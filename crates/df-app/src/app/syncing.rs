@@ -1163,34 +1163,17 @@ mod tests {
         assert_eq!(row(&items).map(|(enabled, _)| enabled), Some(false));
     }
 
+    /// Each of the status's three switches flips its setting, as its key
+    /// does.
     #[test]
-    fn the_cards_hints_run_what_their_keys_run() {
-        let (_tree, mut app) = yanked("sync-app-hints");
+    fn a_click_on_each_switch_flips_it() {
+        let (_tree, mut app) = yanked("sync-app-switches");
         app.run(Command::PasteSync, 10, Instant::now());
         compared(&mut app);
-        let now = Instant::now();
-        for hint in card(&app).hints() {
-            let Ok(chord) = df_core::keymap::parse_chord(&hint.keys.to_lowercase()) else {
-                assert!(hint.act.is_none(), "`{}` is not one key", hint.keys);
-                continue;
-            };
-            let dispatched = app.keymap.dispatch(
-                &mut KeymapState::new(),
-                &app.overlay_stack(),
-                WhenFlags::NONE,
-                chord,
-                now,
-            );
-            match hint.act {
-                Some(chrome::HintAct::Command(command)) => {
-                    assert_eq!(dispatched, Dispatch::Match(command), "{}", hint.keys)
-                }
-                Some(chrome::HintAct::Key(typed)) => {
-                    assert_eq!(typed, chord);
-                    assert_eq!(dispatched, Dispatch::NoMatch, "{} has a row", hint.keys);
-                }
-                None => panic!("`{}` is one key and does nothing", hint.keys),
-            }
+        assert_eq!(card(&app).status(), "Update · verify copied · by size and date");
+        for index in 0..crate::sync::SWITCH_KEYS.len() {
+            app.card_button(crate::ui::Control::CardButton(index), 10, Instant::now());
         }
+        assert_eq!(card(&app).status(), "Mirror · verify everything · by contents");
     }
 }

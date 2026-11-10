@@ -505,10 +505,15 @@ pub enum Control {
     /// One variant serves every card, because only one closable surface is
     /// ever under the pointer.
     Close,
-    /// A hint on the open card's strip that runs what its key runs, by its
-    /// index in that strip's list ([`crate::chrome::Hint`]). One variant for
-    /// every card, for the reason [`Control::Close`] is one.
-    Hint(usize),
+    /// A small button on a card's row: which drawn row, and which of that
+    /// row's buttons, left to right ([`crate::chrome::icon_button`]) — the
+    /// task panel's pause and cancel, the Places card's eject and unpin, the
+    /// search panel's "go there".
+    RowButton(usize, usize),
+    /// A button of a card's own, not on any row — the Places card's refresh,
+    /// the search panel's stop, the sync card's switches — by its index on
+    /// that card.
+    CardButton(usize),
     /// A row of the which-key card, by its index in the card's rows: a click
     /// presses that row's key into the pending chord
     /// ([`crate::whichkey::Row`]).

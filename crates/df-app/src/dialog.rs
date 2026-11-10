@@ -843,8 +843,7 @@ pub fn conflict_geometry(
         + 10.0
         + FACTS_HEIGHT
         + ANSWER_GAP
-        + BUTTON_HEIGHT
-        + chrome::HINT_ROW; // the card's own hint strip
+        + BUTTON_HEIGHT;
     let wanted = dialog.len().min(CONFLICT_VISIBLE);
     let (listed, card) = fit_rows(area, MAX_WIDTH, fixed, ROW, wanted);
     let inner_left = card.left() + CARD_PAD;
@@ -862,7 +861,7 @@ pub fn conflict_geometry(
         egui::pos2(inner_left, body_top),
         egui::pos2(inner_right, body_top + listed as f32 * ROW),
     );
-    let buttons_top = card.bottom() - CARD_PAD - chrome::HINT_ROW - BUTTON_HEIGHT;
+    let buttons_top = card.bottom() - CARD_PAD - BUTTON_HEIGHT;
     let labels: Vec<&str> = ConflictAction::ALL.iter().map(|a| a.label()).collect();
     let actions = button_row(painter, inner_right, buttons_top, &labels);
     // The toggle sits on the left of the same line as the buttons: it modifies
@@ -2023,10 +2022,18 @@ pub fn paint_conflict(
         painter,
         egui::pos2(left, geometry.card.top() + CARD_PAD + ROW + ROW / 2.0),
         egui::Align2::LEFT_CENTER,
-        dialog
-            .error
-            .clone()
-            .unwrap_or_else(|| "↑↓ choose · o/s/r answer · Enter apply · Esc cancel".to_string()),
+        dialog.error.clone().unwrap_or_else(|| {
+            // Where the paste is going: the one thing the names under it do
+            // not say. The keys go unsaid, as on every card — the buttons
+            // below name the answers.
+            let into = dialog
+                .plan
+                .dest_dir
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| dialog.plan.dest_dir.display().to_string());
+            format!("Pasting into {into}")
+        }),
         egui::FontId::proportional(FONT),
         if dialog.error.is_some() {
             crate::theme::ink(palette, palette.red)

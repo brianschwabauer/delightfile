@@ -618,7 +618,9 @@ enum OverlayGeom {
     /// The card, its rows, and its bar's band while it has more choices than
     /// rows.
     Picker(egui::Rect, Vec<egui::Rect>, Option<egui::Rect>),
-    Panel(egui::Rect, Vec<egui::Rect>, Vec<TaskRow>),
+    /// The card, its drawn rows' rects, every task's row, and the first
+    /// task drawn (the panel's scroll).
+    Panel(egui::Rect, Vec<egui::Rect>, Vec<TaskRow>, usize),
     Spot(spot::Geometry),
     /// The fuzzy card (PLAN §4.4).
     Finder(FinderGeom),
@@ -642,7 +644,7 @@ impl OverlayGeom {
             OverlayGeom::Sync(g) => g.card,
             OverlayGeom::Permissions(g) => g.card,
             OverlayGeom::Print(g) => g.card,
-            OverlayGeom::Picker(card, ..) | OverlayGeom::Panel(card, _, _) => *card,
+            OverlayGeom::Picker(card, ..) | OverlayGeom::Panel(card, ..) => *card,
             OverlayGeom::Spot(g) => g.card,
             OverlayGeom::Finder(g) => g.card,
             OverlayGeom::Mounts(g) => g.card,
@@ -726,7 +728,7 @@ impl OverlayGeom {
             // print card's is.
             OverlayGeom::Print(g) => Some(g.close),
             OverlayGeom::Picker(..) => None,
-            OverlayGeom::Panel(card, _, _) => Some(chrome::close_button_rect(*card)),
+            OverlayGeom::Panel(card, ..) => Some(chrome::close_button_rect(*card)),
             OverlayGeom::Spot(g) => g.close,
             OverlayGeom::Finder(g) => g.close,
             OverlayGeom::Mounts(g) => g.close,
@@ -744,7 +746,7 @@ impl OverlayGeom {
             OverlayGeom::Confirm(g) => g.band.map(|band| (band, Surface::Confirm)),
             OverlayGeom::Conflict(g) => g.band.map(|band| (band, Surface::Conflict)),
             OverlayGeom::Picker(_, _, band) => band.map(|band| (band, Surface::Picker)),
-            OverlayGeom::Panel(card, rects, rows) => {
+            OverlayGeom::Panel(card, rects, rows, _) => {
                 panel::band(*card, rects, rows.len()).map(|band| (band, Surface::Tasks))
             }
             OverlayGeom::Finder(g) => g.band.map(|band| (band, Surface::Palette)),
@@ -795,7 +797,19 @@ impl OverlayGeom {
                         .map(|_| Control::Action(dialog::ConflictAction::ALL.len()))
                 })
                 .or_else(|| g.row_at(pos).map(Control::PanelRow)),
-            OverlayGeom::Picker(_, rows, _) | OverlayGeom::Panel(_, rows, _) => rows
+            // A task's pause and cancel before the row they sit on.
+            OverlayGeom::Panel(_, rects, rows, first) => rects
+                .iter()
+                .zip(rows.iter().skip(*first))
+                .enumerate()
+                .find_map(|(i, (rect, row))| {
+                    panel::row_buttons(*rect, row)
+                        .iter()
+                        .position(|(_, button)| button.contains(pos))
+                        .map(|slot| Control::RowButton(i, slot))
+                })
+                .or_else(|| rects.iter().position(|r| r.contains(pos)).map(Control::PanelRow)),
+            OverlayGeom::Picker(_, rows, _) => rows
                 .iter()
                 .position(|r| r.contains(pos))
                 .map(Control::PanelRow),
@@ -804,8 +818,25 @@ impl OverlayGeom {
             OverlayGeom::Search(geometry) => geometry
                 .switch_at(pos)
                 .map(overlay::switch_control)
+                .or_else(|| {
+                    geometry
+                        .stop
+                        .filter(|stop| stop.contains(pos))
+                        .map(|_| Control::CardButton(0))
+                })
+                .or_else(|| geometry.reveal_at(pos).map(|row| Control::RowButton(row, 0)))
                 .or_else(|| geometry.row_at(pos).map(Control::PanelRow)),
-            OverlayGeom::Mounts(geometry) => geometry.row_at(pos).map(Control::PanelRow),
+            // The heading's refresh, a row's eject or unpin, then the rows.
+            OverlayGeom::Mounts(geometry) => geometry
+                .refresh
+                .filter(|refresh| refresh.contains(pos))
+                .map(|_| Control::CardButton(0))
+                .or_else(|| {
+                    geometry
+                        .button_at(pos)
+                        .map(|(row, slot)| Control::RowButton(row, slot))
+                })
+                .or_else(|| geometry.row_at(pos).map(Control::PanelRow)),
             OverlayGeom::History(geometry) => geometry.row_at(pos).map(Control::PanelRow),
             // The spot has two kinds of target on one card — nine permission
             // chips and the checksum's button — so it does its own hit test.
@@ -825,11 +856,15 @@ impl OverlayGeom {
                 g.rows.get(i).copied()
             }
             (
-                OverlayGeom::Picker(_, rows, _) | OverlayGeom::Panel(_, rows, _),
+                OverlayGeom::Picker(_, rows, _) | OverlayGeom::Panel(_, rows, ..),
                 Control::PanelRow(i),
             ) => rows.get(i).copied(),
             (OverlayGeom::Finder(geometry), Control::PanelRow(i)) => geometry.rows.get(i).copied(),
             (OverlayGeom::Search(geometry), Control::PanelRow(i)) => geometry.rows.get(i).copied(),
+            (OverlayGeom::Search(geometry), Control::RowButton(i, _)) => {
+                geometry.rows.get(i).map(|row| overlay::reveal_rect(*row))
+            }
+            (OverlayGeom::Search(geometry), Control::CardButton(_)) => geometry.stop,
             (OverlayGeom::Search(geometry), Control::SearchNames) => {
                 Some(geometry.switch_rect(search::Mode::Names))
             }
@@ -837,6 +872,14 @@ impl OverlayGeom {
                 Some(geometry.switch_rect(search::Mode::Content))
             }
             (OverlayGeom::Mounts(geometry), Control::PanelRow(i)) => geometry.rows.get(i).copied(),
+            (OverlayGeom::Mounts(geometry), Control::RowButton(row, slot)) => {
+                geometry.button_rect(row, slot)
+            }
+            (OverlayGeom::Mounts(geometry), Control::CardButton(_)) => geometry.refresh,
+            (OverlayGeom::Panel(_, rects, rows, first), Control::RowButton(i, slot)) => rects
+                .get(i)
+                .zip(rows.get(first + i))
+                .and_then(|(rect, row)| panel::row_buttons(*rect, row).get(slot).map(|(_, r)| *r)),
             (OverlayGeom::History(geometry), Control::PanelRow(i)) => {
                 geometry.rects.get(i).copied()
             }
@@ -1153,37 +1196,8 @@ struct Geom<'a> {
     prompt: Option<&'a chrome::FieldGeom>,
     /// The help sheet's card, while it is up.
     help: Option<egui::Rect>,
-    /// The hint strip that answers the pointer — the open card's, or the help
-    /// sheet's when no card is over it — and where each hint was drawn.
-    hints: &'a [chrome::Hint],
-    hint_rects: &'a [egui::Rect],
     /// The which-key card, while it is fully up.
     which: Option<&'a crate::whichkey::Geometry>,
-}
-
-/// A card's hint strip as this frame laid it out: its hints, and where each one
-/// that fitted went ([`chrome::hint_rects`]). Measured before the hit test and
-/// painted from the same numbers, so a press lands on the hint it is seen to.
-struct HintStrip {
-    hints: Vec<chrome::Hint>,
-    rects: Vec<egui::Rect>,
-}
-
-impl HintStrip {
-    fn measure(painter: &egui::Painter, card: egui::Rect, hints: Vec<chrome::Hint>) -> HintStrip {
-        let rects = chrome::hint_rects(painter, chrome::hint_rect(card), &hints);
-        HintStrip { hints, rects }
-    }
-
-    /// The hint under `pos` that a press would run. An inert one is no
-    /// control: the pointer over it is over the card and nothing else.
-    fn hit(&self, pos: egui::Pos2) -> Option<Control> {
-        self.hints
-            .iter()
-            .zip(&self.rects)
-            .position(|(hint, rect)| hint.act.is_some() && rect.contains(pos))
-            .map(Control::Hint)
-    }
 }
 
 impl Geom<'_> {
@@ -12678,14 +12692,15 @@ impl App {
         if self.panel.is_some() {
             let rows = self.task_rows();
             let (card, rects) = panel::geometry(area, bar_top, rows.len());
-            return Some(OverlayGeom::Panel(card, rects, rows));
+            let first = self.panel.as_ref().map_or(0, |panel| panel.first);
+            return Some(OverlayGeom::Panel(card, rects, rows, first));
         }
-        if let Some(card) = &self.undo_history {
+        if self.undo_history.is_some() {
             // Read from the journal every frame, as the task panel's rows are
             // read from the engine: the card keeps a cursor, not the journal.
             let rows = history::rows(&self.journal);
             return Some(OverlayGeom::History(history::geometry(
-                area, bar_top, card, rows,
+                area, bar_top, rows,
             )));
         }
         if let Some(card) = &self.mounts {
@@ -12706,7 +12721,7 @@ impl App {
         if let Some(search) = &self.search {
             // The two left columns only: the live preview is half of what this
             // overlay is for, so the pane showing it stays uncovered.
-            return Some(OverlayGeom::Search(Box::new(overlay::search_geometry(
+            let mut geometry = overlay::search_geometry(
                 painter,
                 layout.parent.left(),
                 layout.list.right(),
@@ -12714,7 +12729,11 @@ impl App {
                 bar_top - crate::ui::GAP,
                 search.mode,
                 search.hits.len(),
-            ))));
+            );
+            if !search.searching() {
+                geometry.stop = None;
+            }
+            return Some(OverlayGeom::Search(Box::new(geometry)));
         }
         None
     }
@@ -12738,25 +12757,134 @@ impl App {
         }
     }
 
-    /// The open card's hint strip, laid along the bottom of the card `overlay`
-    /// measured.
-    fn card_hints(
-        &self,
-        painter: &egui::Painter,
-        overlay: &Option<OverlayGeom>,
-    ) -> Option<HintStrip> {
-        let geometry = overlay.as_ref()?;
-        Some(HintStrip::measure(
-            painter,
-            geometry.card(),
-            overlay_hints(geometry, &self.dialog),
-        ))
+    /// A card button's tooltip: what a press does, and the key that does
+    /// the same ([`App::card_button`]).
+    fn button_tip(&self, control: Control) -> Option<String> {
+        if let (Some(panel), Control::RowButton(offset, slot)) = (&self.panel, control) {
+            let rows = self.task_rows();
+            let row = rows.get(panel.first + offset)?;
+            return Some(match slot {
+                0 if row.tone == panel::Tone::Paused => "Resume (p)".to_string(),
+                0 => "Pause (p)".to_string(),
+                _ => "Cancel (x)".to_string(),
+            });
+        }
+        if let Some(card) = &self.mounts {
+            return match control {
+                Control::RowButton(offset, slot) => {
+                    let item = card.visible_items().get(offset).copied()?;
+                    let button = *crate::mounts::row_buttons(card, item).get(slot)?;
+                    Some(format!("{} ({})", button.label, button.key))
+                }
+                Control::CardButton(_) => Some("Refresh (r)".to_string()),
+                _ => None,
+            };
+        }
+        if self.search.is_some() {
+            return match control {
+                Control::RowButton(..) => Some(format!(
+                    "Go to its folder ({})",
+                    crate::keys::written("alt+enter")
+                )),
+                Control::CardButton(_) => {
+                    Some(format!("Stop ({})", crate::keys::written("ctrl+s")))
+                }
+                _ => None,
+            };
+        }
+        if let (Some(Dialog::Sync(card)), Control::CardButton(index)) = (&self.dialog, control) {
+            let words = match index {
+                0 if card.mode == df_core::sync::Mode::Update => "Mirror instead (m)",
+                0 => "Update only (m)",
+                1 if card.verify == df_core::sync::Verify::Copied => "Verify everything (v)",
+                1 => "Verify only what is copied (v)",
+                2 if card.content => "Compare by size and date (c)",
+                2 => "Compare by contents (c)",
+                _ => return None,
+            };
+            return Some(words.to_string());
+        }
+        None
+    }
+
+    /// A press on one of a card's small buttons ([`Control::RowButton`],
+    /// [`Control::CardButton`]): the pointer's copy of a key the card has no
+    /// other control for — the task panel's `p` and `x`, the Places card's
+    /// `e`, `u`, `d` and `r`, the search panel's `Alt+Enter` and `Ctrl+s`,
+    /// the sync card's `m`, `v` and `c`. Each goes through the key's own
+    /// path, so a refusal or a toast is the key's.
+    fn card_button(&mut self, control: Control, page: usize, now: Instant) {
+        use df_core::keymap::Key as K;
+        // A click is never a key held down.
+        self.key_repeat = false;
+        let typed = |c: char| Chord::plain(K::Char(c));
+        if self.panel.is_some() {
+            if let Control::RowButton(offset, slot) = control {
+                let rows = self.task_rows();
+                if let Some(panel) = &mut self.panel {
+                    panel.select(panel.first + offset, rows.len());
+                }
+                let command = if slot == 0 {
+                    Command::TaskPauseResume
+                } else {
+                    Command::TaskCancel
+                };
+                self.overlay_command(command, page, now);
+            }
+            return;
+        }
+        if self.mounts.is_some() {
+            match control {
+                Control::RowButton(offset, slot) => {
+                    let Some(card) = &mut self.mounts else { return };
+                    let Some(item) = card.visible_items().get(offset).copied() else {
+                        return;
+                    };
+                    let Some(key) = crate::mounts::row_buttons(card, item).get(slot).map(|b| b.key)
+                    else {
+                        return;
+                    };
+                    card.select(item);
+                    self.overlay_key(typed(key), page, now);
+                }
+                Control::CardButton(_) => self.overlay_key(typed('r'), page, now),
+                _ => {}
+            }
+            return;
+        }
+        if self.search.is_some() {
+            match control {
+                Control::RowButton(offset, _) => {
+                    let Some(search) = &mut self.search else { return };
+                    // A row of the panel with no hit on it has no folder.
+                    if search.first + offset >= search.hits.len() {
+                        return;
+                    }
+                    search.set_cursor(search.first + offset);
+                    self.overlay_command(Command::Reveal, page, now);
+                }
+                Control::CardButton(_) => self.overlay_command(Command::CancelSearch, page, now),
+                _ => {}
+            }
+            return;
+        }
+        if let (Control::CardButton(index), Some(Dialog::Sync(_))) = (control, &self.dialog) {
+            if let Some(key) = crate::sync::SWITCH_KEYS.get(index) {
+                self.overlay_key(typed(*key), page, now);
+            }
+        }
     }
 
     /// A click on a surface. Pressing a button *is* choosing it — the pointer
     /// does not get a two-step "select, then confirm" the keyboard does not
     /// have.
     fn overlay_click(&mut self, control: Control, double: bool, page: usize, now: Instant) {
+        // A card's small buttons do what a key does there, so each is one
+        // line here: the row it sits on is chosen first, then its key's work.
+        if matches!(control, Control::RowButton(..) | Control::CardButton(_)) {
+            self.card_button(control, page, now);
+            return;
+        }
         // The two overlays with a list of results: a click is "this one", the
         // same as arrowing to it and pressing Enter.
         if self.finder.is_some() || self.search.is_some() {
@@ -12866,7 +12994,8 @@ impl App {
                 | Control::PickButton
                 | Control::CancelButton
                 | Control::Close
-                | Control::Hint(_)
+                | Control::RowButton(..)
+                | Control::CardButton(_)
                 | Control::WhichKey(_)
                 | Control::Toast
                 | Control::ToastAction
@@ -12984,7 +13113,6 @@ impl App {
             | Control::PickButton
             | Control::CancelButton
             | Control::Close
-            | Control::Hint(_)
             | Control::WhichKey(_)
             | Control::Toast
             | Control::ToastAction
@@ -12992,6 +13120,8 @@ impl App {
             | Control::BulkTemplate
             | Control::BulkRow(_)
             | Control::BulkCandidate(_)
+            | Control::RowButton(..)
+            | Control::CardButton(_)
             | Control::Bar(_) => {}
         }
     }
@@ -13540,7 +13670,7 @@ impl App {
             (Surface::Palette, Some(OverlayGeom::Finder(geometry)), _) => {
                 overlay::finder_bar(geometry, self.finder.as_ref()?)
             }
-            (Surface::Tasks, Some(OverlayGeom::Panel(card, rects, rows)), _) => {
+            (Surface::Tasks, Some(OverlayGeom::Panel(card, rects, rows, _)), _) => {
                 panel::bar(*card, rects, self.panel.as_ref()?, rows.len())
             }
             (Surface::Mounts, Some(OverlayGeom::Mounts(geometry)), _) => {
@@ -14056,6 +14186,8 @@ impl App {
             }
             Control::Action(_)
             | Control::PanelRow(_)
+            | Control::RowButton(..)
+            | Control::CardButton(_)
             | Control::SearchNames
             | Control::SearchContents
             | Control::BulkCandidate(_) => {
@@ -14084,37 +14216,6 @@ impl App {
                     rect
                 }
             },
-            // A hint on the strip: what its key runs, through the match the
-            // key itself goes through, so a refusal or a toast is the key's.
-            // The card's strip when a card is up, as for the `×`.
-            Control::Hint(index) => {
-                let rect = geom
-                    .hint_rects
-                    .get(index)
-                    .copied()
-                    .unwrap_or(egui::Rect::ZERO);
-                let card = geom.overlay.is_some();
-                match geom.hints.get(index).and_then(|hint| hint.act) {
-                    Some(chrome::HintAct::Command(command)) if card => {
-                        self.overlay_command(command, geom.page, now);
-                    }
-                    Some(chrome::HintAct::Command(command)) => self.help_command(command),
-                    // A key the card matches by hand is typed into it, from
-                    // the top of the card's own router — the rename card's
-                    // fields and the literal keys first, as the keyboard's is.
-                    Some(chrome::HintAct::Key(chord)) => {
-                        // A click is never a key held down.
-                        self.key_repeat = false;
-                        if card {
-                            self.overlay_key(chord, geom.page, now);
-                        } else {
-                            self.help_key(chord, now);
-                        }
-                    }
-                    None => {}
-                }
-                rect
-            }
             // A row of the which-key card: its key, pressed into the chord in
             // hand through the keyboard's own router, so `g` `g` goes to the
             // top and a row whose binding goes on brings up the next rows.
@@ -17869,12 +17970,6 @@ impl App {
             }
         }
 
-        // The hint strips along the bottoms of the open card and the sheet,
-        // measured before the hit test for the reason the breadcrumb is: the
-        // press and the paint read one set of rects.
-        let mut card_hints = self.card_hints(&painter, &overlay);
-        let mut help_hints =
-            help_card.map(|card| HintStrip::measure(&painter, card, HELP_HINTS.to_vec()));
         // A press anywhere on the which-key card is the card's, its padding
         // included: it starts no drag and no band, and reaches no transport
         // under it.
@@ -17921,32 +18016,26 @@ impl App {
             }
             // A modal surface takes the pointer with the keyboard: nothing
             // behind the scrim is hoverable, so a stray click cannot move the
-            // cursor under a question about the row it was on. The card's
-            // hint strip is on the card, below everything else on it.
+            // cursor under a question about the row it was on.
             if let Some(overlay) = &overlay {
-                return overlay
-                    .hit(p)
-                    .or_else(|| card_hints.as_ref().and_then(|strip| strip.hit(p)))
-                    .map(|control| (control, p));
+                return overlay.hit(p).map(|control| (control, p));
             }
-            // The help sheet is a surface like any other: its `×`, its
-            // strip's `Esc` and its bar are the things in it to take hold of,
+            // The help sheet is a surface like any other: its `×` and its bar
+            // are the things in it to take hold of,
             // and everything else under its scrim — the top row included, now
             // that its filter is typed in the card's own heading — is inert
             // while it is up. Without this the pointer reached straight
             // through the card and moved the cursor in the listing behind it.
-            // The bar's band is under the heading and over the strip, and
-            // where it touches either by a hair the button is the button's.
+            // The bar's band is under the heading, and where it touches the
+            // `×` by a hair the button is the button's.
             if let Some(card) = help_card {
                 if chrome::close_button_rect(card).contains(p) {
                     return Some((Control::Close, p));
                 }
                 let bar = Control::Bar(Bar::Card(crate::scrollbar::Surface::Help));
-                return help_hints
-                    .as_ref()
-                    .and_then(|strip| strip.hit(p))
-                    .or_else(|| help_band.filter(|band| band.contains(p)).map(|_| bar))
-                    .map(|control| (control, p));
+                return help_band
+                    .filter(|band| band.contains(p))
+                    .map(|_| (bar, p));
             }
             // The rename card floats over the row it renames and over part of
             // its neighbours, and what it covers is not clickable through it.
@@ -18256,20 +18345,18 @@ impl App {
                 if let Some(open) = &overlay {
                     if !open.covers(p) {
                         self.close_overlay(now);
-                        // Measured again, closed: the hints and the anchored
-                        // prompt below read this geometry, and a card that
+                        // Measured again, closed: the anchored prompt below
+                        // reads this geometry, and a card that
                         // outlived the press by a frame would flinch. Not
                         // always `None` — a prompt the dialog opened closes
                         // first and leaves the card up.
                         overlay =
                             self.overlay_geometry(&painter, area, &layout, area.bottom() - ui::GAP);
-                        card_hints = self.card_hints(&painter, &overlay);
                         dismissing = true;
                     }
                 } else if help_card.is_some_and(|card| !card.contains(p)) {
                     self.close_help();
                     help_card = None;
-                    help_hints = None;
                     dismissing = true;
                 }
             }
@@ -18305,9 +18392,6 @@ impl App {
             }
         }
 
-        // A card is hit-tested before the sheet, so when both are up the
-        // strip that answers is the card's.
-        let live_hints = card_hints.as_ref().or(help_hints.as_ref());
         let geom = Geom {
             layout: &layout,
             page,
@@ -18328,12 +18412,6 @@ impl App {
             tabs: &tab_widths,
             prompt: prompt_field.as_ref(),
             help: help_card,
-            hints: live_hints
-                .map(|strip| strip.hints.as_slice())
-                .unwrap_or_default(),
-            hint_rects: live_hints
-                .map(|strip| strip.rects.as_slice())
-                .unwrap_or_default(),
             which: which_geometry.as_ref(),
         };
 
@@ -18836,7 +18914,8 @@ impl App {
                 | Control::PickButton
                 | Control::CancelButton
                 | Control::Close
-                | Control::Hint(_)
+                | Control::RowButton(..)
+                | Control::CardButton(_)
                 | Control::WhichKey(_)
                 | Control::Toast
                 | Control::ToastAction
@@ -19166,7 +19245,7 @@ impl App {
         // because the panel is painted from the same list the pointer was hit
         // tested against.
         let task_rows = match &overlay {
-            Some(OverlayGeom::Panel(_, _, rows)) => rows.clone(),
+            Some(OverlayGeom::Panel(_, _, rows, _)) => rows.clone(),
             _ => Vec::new(),
         };
         if let Some(panel) = &mut self.panel {
@@ -19174,7 +19253,7 @@ impl App {
             // …and then told how many rows it was laid out with: after the
             // tasks, so a view a task leaving the list moves is the list
             // rebuilt rather than a scroll ([`TaskPanel::tick`]).
-            if let Some(OverlayGeom::Panel(_, rects, _)) = &overlay {
+            if let Some(OverlayGeom::Panel(_, rects, ..)) = &overlay {
                 panel.fit(rects.len(), task_rows.len(), now);
             }
         }
@@ -19771,31 +19850,6 @@ impl App {
                 &self.hovers,
                 &self.ripples,
             );
-            let strip = match help_hints.take() {
-                Some(strip) => strip,
-                // A sheet a click opened this frame was not up to be measured
-                // with everything else.
-                None => HintStrip::measure(&painter, *rect, HELP_HINTS.to_vec()),
-            };
-            if overlay.is_none() {
-                chrome::hints(
-                    &paint,
-                    &strip.hints,
-                    &strip.rects,
-                    &self.hovers,
-                    &self.ripples,
-                );
-            } else {
-                // Under a modal card the sheet's strip is only words: the card
-                // has the pointer, and its own hints share these indices.
-                chrome::hints(
-                    &paint,
-                    &strip.hints,
-                    &strip.rects,
-                    &Hovers::new(),
-                    &Ripples::new(),
-                );
-            }
         }
 
         // An anchored prompt (`r`, `R`, the conflict rename) floats over the
@@ -19807,7 +19861,7 @@ impl App {
         // The rename card is measured again for its paint: a press this frame
         // may have moved a caret, opened or closed the `{` list or scrolled a
         // line, and the hit test has had its use of the measurement from
-        // before it. Its hints are none, so nothing else needs the new one.
+        // before it.
         if matches!(self.dialog, Some(Dialog::Bulk(_))) {
             overlay = self.overlay_geometry(&painter, area, &layout, area.bottom() - ui::GAP);
         }
@@ -19863,7 +19917,7 @@ impl App {
         if let (Some(OverlayGeom::History(geometry)), Some(card)) = (&overlay, &self.undo_history) {
             history::paint(&paint, geometry, card, &self.hovers, &self.ripples);
         }
-        if let (Some(OverlayGeom::Panel(card, rects, _)), Some(panel)) = (&overlay, &self.panel) {
+        if let (Some(OverlayGeom::Panel(card, rects, ..)), Some(panel)) = (&overlay, &self.panel) {
             panel::paint(
                 &paint,
                 *card,
@@ -19875,19 +19929,17 @@ impl App {
                 now,
             );
         }
-        // Each surface's own hints, along the bottom edge of its card: what
-        // the keys do now belongs to the thing that has taken them, and an eye
-        // reading a dialog should not have to travel to the other end of the
-        // window to find out what `Enter` does in it (PLAN §4). Not for a card
-        // a click on its `×` closed this frame: its strip would outlive it.
-        if let Some(strip) = card_hints.as_ref().filter(|_| self.overlay_open()) {
-            chrome::hints(
-                &paint,
-                &strip.hints,
-                &strip.rects,
-                &self.hovers,
-                &self.ripples,
-            );
+        // A card button's tooltip — what it does and its key, the way
+        // delightvideo says it — over every card, so no later row covers it.
+        if let Some(overlay) = overlay.as_ref().filter(|_| self.overlay_open()) {
+            for (control, warm) in self.hovers.warm() {
+                if !matches!(control, Control::RowButton(..) | Control::CardButton(_)) {
+                    continue;
+                }
+                if let (Some(rect), Some(line)) = (overlay.rect_of(control), self.button_tip(control)) {
+                    chrome::tip(&paint, area, rect, &[line], 1, warm);
+                }
+            }
         }
 
         // The floating prompt goes over the card that opened it — the conflict
@@ -20678,158 +20730,6 @@ fn op_toast(outcome: &df_core::ops::OpOutcome) -> (String, crate::toast::ToastKi
     }
     (message, ToastKind::Notice)
 }
-
-/// What a modal surface's hint strip says while it owns the keyboard, and what
-/// a press on each hint runs.
-///
-/// Keyed on the surface that is open rather than on a handful of booleans: the
-/// hints and the card are one thing, and a list that could describe a card that
-/// is not up is a list that will eventually describe the wrong one. Each
-/// command is the one the key's row in the surface's own context gives it
-/// ([`App::overlay_stack`]); `Esc` is `overlay-close` in every one of them. A
-/// key with no row there — one `overlay_literal` matches by hand — is typed
-/// into the card instead.
-fn overlay_hints(overlay: &OverlayGeom, dialog: &Option<Dialog>) -> Vec<chrome::Hint> {
-    use chrome::Hint;
-    use df_core::keymap::Key as K;
-    use Command as C;
-    match overlay {
-        // The mount card's own vocabulary, including the five `[pick]` has no
-        // row for — which is exactly why they are listed here: a key that is
-        // not on the help sheet has to be on the card or it may as well not
-        // exist. With no row there is no command, so a press on one of those
-        // five types its key.
-        OverlayGeom::Mounts(geometry) => {
-            let mut hints = vec![
-                Hint::new("Enter", "open", C::OverlaySubmit),
-                Hint::key("m", "mount", Chord::plain(K::Char('m'))),
-                Hint::key("u", "unmount", Chord::plain(K::Char('u'))),
-                Hint::key("e", "eject", Chord::plain(K::Char('e'))),
-                Hint::key("c", "connect", Chord::plain(K::Char('c'))),
-                Hint::key("r", "refresh", Chord::plain(K::Char('r'))),
-                Hint::new("Esc", "close", C::OverlayClose),
-            ];
-            // Only on a pin: see `mounts::Geometry::unpin`.
-            if geometry.unpin {
-                hints.insert(1, Hint::key("d", "unpin", Chord::plain(K::Char('d'))));
-            }
-            // Not on a cloud remote, which has nothing to mount, unmount or
-            // eject: see `mounts::Geometry::cloud`.
-            if geometry.cloud {
-                hints.retain(|hint| !matches!(hint.keys, "m" | "u" | "e"));
-            }
-            hints
-        }
-        // Every key the spot card answers to, including the two df-core's
-        // `[spot]` table has no row for, for the same reason — and, for the
-        // same reason, a press on `Space` types it.
-        // A file with no permission bits (a Windows drive's, W4.29) has no
-        // bit to move to or toggle.
-        OverlayGeom::Spot(geometry) if !geometry.posix => vec![
-            Hint::inert("↑↓", "row"),
-            Hint::inert("←→", "previous / next file"),
-            Hint::key("Space", "hash", Chord::plain(K::Space)),
-            Hint::inert("Tab / Esc", "close"),
-        ],
-        OverlayGeom::Spot(_) => vec![
-            Hint::inert("↑↓", "row"),
-            Hint::inert("←→", "previous / next file"),
-            Hint::inert("⇧←→", "permission bit"),
-            Hint::key("Space", "toggle / hash", Chord::plain(K::Space)),
-            Hint::inert("Tab / Esc", "close"),
-        ],
-        OverlayGeom::Finder(_) => vec![
-            Hint::inert("↑↓", "move"),
-            Hint::new("Enter", "run", C::OverlaySubmit),
-            Hint::new("Esc", "close", C::OverlayClose),
-        ],
-        OverlayGeom::Search(_) => vec![
-            Hint::inert("↑↓", "move"),
-            // Every hit into the pane, or the highlighted one's folder
-            // (PLAN §7.2).
-            Hint::new("Enter", "list them", C::OverlaySubmit),
-            Hint::new(crate::keys::written("alt+enter"), "go there", C::Reveal),
-            // `⟷` and not the shorter `↔`, here and on the help sheet: no
-            // face the program ships draws `↔`, so it would be a box
-            // (`icons`' glyph test holds the line).
-            Hint::new("Tab", "names ⟷ contents", C::SearchToggle),
-            Hint::new(crate::keys::written("ctrl+s"), "stop", C::CancelSearch),
-            Hint::new("Esc", "close", C::OverlayClose),
-        ],
-        OverlayGeom::Picker(..) => vec![
-            Hint::inert("↑↓", "choose"),
-            Hint::new("Enter", "open", C::OverlaySubmit),
-            Hint::new("Esc", "close", C::OverlayClose),
-        ],
-        // What `Enter` does depends on which side of the line the cursor is,
-        // and an empty journal has no `Enter` to offer at all.
-        OverlayGeom::History(geometry) if geometry.rows.is_empty() => {
-            vec![Hint::new("Esc", "close", C::OverlayClose)]
-        }
-        OverlayGeom::History(geometry) => vec![
-            Hint::new(
-                "Enter",
-                if geometry.on_redo {
-                    "redo to here"
-                } else {
-                    "undo to here"
-                },
-                C::OverlaySubmit,
-            ),
-            Hint::new("Esc", "close", C::OverlayClose),
-        ],
-        OverlayGeom::Panel(_, _, _) => vec![
-            Hint::inert("↑↓", "select"),
-            Hint::new("p", "pause", C::TaskPauseResume),
-            Hint::new("x", "cancel", C::TaskCancel),
-            Hint::new("Enter", "inspect", C::TaskInspect),
-            Hint::inert("w / Esc", "close"),
-        ],
-        OverlayGeom::Confirm(_)
-        | OverlayGeom::Conflict(_)
-        | OverlayGeom::Bulk(_)
-        | OverlayGeom::Sync(_)
-        | OverlayGeom::Permissions(_)
-        | OverlayGeom::Print(_) => match dialog {
-            // The one card with no strip. It is a question and two buttons,
-            // and its keys are the ones every yes/no in every program has —
-            // `Enter` is the lit button, `Esc` is the other. A footer spelling
-            // that out was the most crowded line on the smallest card. The
-            // keys themselves (`y`, `n`, the arrows) all still work.
-            Some(Dialog::Confirm(_)) => Vec::new(),
-            // Nor has the rename card. Its keys are an editor's, which no
-            // footer could list, and the status beside its buttons already
-            // says the one thing that matters: what `Enter` will do, or why
-            // it will not.
-            Some(Dialog::Bulk(_)) => Vec::new(),
-            // The sync card's switches say what pressing them will do.
-            Some(Dialog::Sync(card)) => card.hints(),
-            Some(Dialog::Permissions(card)) => card.hints(),
-            // Nor has the print card, delightviewer's: its button and its `×`
-            // say what there is to do.
-            Some(Dialog::Print(_)) => Vec::new(),
-            Some(Dialog::Conflict(_)) => vec![
-                Hint::inert("↑↓", "choose"),
-                Hint::inert("o s r", "overwrite / skip / rename"),
-                Hint::new("a", "apply to all", C::ConflictApplyAll),
-                Hint::new("Enter", "apply", C::OverlaySubmit),
-                Hint::new("Esc", "cancel the paste", C::OverlayClose),
-            ],
-            // The geometry outliving its dialog by a frame is not a state the
-            // program can be in, but a card with no hints reads better than a
-            // card with somebody else's.
-            None => Vec::new(),
-        },
-    }
-}
-
-/// The help sheet's strip. `Esc` is `[help]`'s `escape` — clear the filter, or
-/// close — and the two ranges only describe.
-const HELP_HINTS: [chrome::Hint; 3] = [
-    chrome::Hint::inert("↑↓", "move"),
-    chrome::Hint::inert("PgUp PgDn", "page"),
-    chrome::Hint::new("Esc", "clear / close", Command::Escape),
-];
 
 /// "1 item" / "3 items" / "1,234 items". The same wording df-core's jobs use,
 /// so a toast about a paste and a toast about a link count the same way —
@@ -22923,124 +22823,6 @@ mod tests {
         // must *not* resolve to something else by accident.
         assert_eq!(dispatch(Context::Spot, "space"), None);
         assert_eq!(dispatch(Context::Spot, "shift+left"), None);
-    }
-
-    /// Every modal surface says what its keys do, and never claims a key the
-    /// surface does not have — except the confirm, which is a question and two
-    /// buttons and says nothing else at all, and the rename card, whose keys
-    /// are an editor's and whose status says what `Enter` will do.
-    #[test]
-    fn each_overlay_teaches_its_own_keys() {
-        let nowhere = egui::Rect::ZERO;
-        let empty = dialog::Geometry {
-            card: nowhere,
-            body: nowhere,
-            rows: Vec::new(),
-            actions: Vec::new(),
-            apply_all: None,
-            close: None,
-            band: None,
-        };
-        let confirm = overlay_hints(
-            &OverlayGeom::Confirm(empty.clone()),
-            &Some(Dialog::Confirm(Confirm::new(
-                ConfirmKind::Delete,
-                vec![PathBuf::from("/tmp/a")],
-            ))),
-        );
-        assert!(confirm.is_empty(), "the confirm grew a footer: {confirm:?}");
-        let bulk = crate::bulk::Bulk::new(
-            PathBuf::from("/tmp"),
-            vec!["a".to_string(), "b".to_string()],
-            &[],
-            df_core::fs::no_notifier(),
-        )
-        .expect("a local directory builds a card");
-        let mut measured = None;
-        let _ = egui::Context::default().run_ui(Default::default(), |ui| {
-            measured = Some(dialog::bulk_geometry(ui.painter(), screen(), &bulk));
-        });
-        let bulk = overlay_hints(
-            &OverlayGeom::Bulk(Box::new(measured.expect("measured"))),
-            &Some(Dialog::Bulk(Box::new(bulk))),
-        );
-        assert!(bulk.is_empty(), "the rename card grew a footer: {bulk:?}");
-        // A card with no dialog behind it says nothing rather than somebody
-        // else's keys.
-        assert!(overlay_hints(&OverlayGeom::Confirm(empty), &None).is_empty());
-
-        let panel = overlay_hints(&OverlayGeom::Panel(nowhere, Vec::new(), Vec::new()), &None);
-        assert!(panel
-            .iter()
-            .any(|hint| hint.keys == "x" && hint.label == "cancel"));
-        let picker = overlay_hints(&OverlayGeom::Picker(nowhere, Vec::new(), None), &None);
-        assert!(picker.iter().any(|hint| hint.label == "open"));
-        // The spot's hints cover the two keys df-core's `[spot]` table has no
-        // row for, which is the only place they are ever advertised.
-        let spot = overlay_hints(
-            &OverlayGeom::Spot(spot::Geometry {
-                card: nowhere,
-                body: nowhere,
-                first: 0,
-                band: None,
-                rows: Vec::new(),
-                bits: Vec::new(),
-                action: None,
-                close: None,
-                posix: true,
-            }),
-            &None,
-        );
-        assert!(spot.iter().any(|hint| hint.keys.contains("Space")));
-        assert!(spot.iter().any(|hint| hint.keys.contains('⇧')));
-        assert!(spot.iter().any(|hint| hint.keys.contains("Tab")));
-        // A file with no permission bits has no bit keys to advertise (W4.29).
-        let bitless = overlay_hints(
-            &OverlayGeom::Spot(spot::Geometry {
-                card: nowhere,
-                body: nowhere,
-                first: 0,
-                band: None,
-                rows: Vec::new(),
-                bits: Vec::new(),
-                action: None,
-                close: None,
-                posix: false,
-            }),
-            &None,
-        );
-        assert!(!bitless.iter().any(|hint| hint.keys.contains('⇧')));
-        assert!(bitless.iter().any(|hint| hint.label == "hash"));
-        // The mount card advertises the five verbs `[pick]` has no row for.
-        let mount_hints = |cloud: bool| {
-            overlay_hints(
-                &OverlayGeom::Mounts(crate::mounts::Geometry {
-                    card: nowhere,
-                    body: nowhere,
-                    lines: Vec::new(),
-                    rows: Vec::new(),
-                    close: None,
-                    unpin: false,
-                    cloud,
-                    band: None,
-                    more: None,
-                }),
-                &None,
-            )
-            .iter()
-            .map(|hint| format!("{} {}", hint.keys, hint.label))
-            .collect::<Vec<String>>()
-            .join(" · ")
-        };
-        assert_eq!(
-            mount_hints(false),
-            "Enter open · m mount · u unmount · e eject · c connect · r refresh · Esc close"
-        );
-        // On a cloud remote the three verbs it has no use for are not offered.
-        assert_eq!(
-            mount_hints(true),
-            "Enter open · c connect · r refresh · Esc close"
-        );
     }
 
     /// **Only video and audio grow a transport** (PLAN §4.3). A PDF has pages
@@ -27667,19 +27449,6 @@ mod tests {
         assert_eq!(app.scale_of(), ViewScale::Compact);
     }
 
-    // ── A card's hints, pressed ─────────────────────────────────────────────
-
-    /// The strip the frame lays along `card`, measured as the frame measures
-    /// it.
-    fn strip_of(card: egui::Rect, hints: &[chrome::Hint]) -> HintStrip {
-        let measure = egui::Context::default();
-        let mut out = None;
-        let _ = measure.run_ui(Default::default(), |ui| {
-            out = Some(HintStrip::measure(ui.painter(), card, hints.to_vec()));
-        });
-        out.expect("measured")
-    }
-
     /// The help sheet's card, where the frame puts it.
     fn help_card(app: &App) -> egui::Rect {
         chrome::help_rect(
@@ -27687,388 +27456,6 @@ mod tests {
             layout_of(app).path.bottom() + ui::GAP,
             screen().bottom() - ui::GAP,
         )
-    }
-
-    /// Where the open card's hint `keys` is, and its index on the strip.
-    fn card_hint(app: &App, keys: &str) -> (usize, egui::Rect) {
-        let geometry = overlay_of(app).expect("a card");
-        let strip = strip_of(geometry.card(), &overlay_hints(&geometry, &app.dialog));
-        let index = strip
-            .hints
-            .iter()
-            .position(|hint| hint.keys == keys)
-            .unwrap_or_else(|| panic!("no `{keys}` hint"));
-        let rect = *strip
-            .rects
-            .get(index)
-            .unwrap_or_else(|| panic!("`{keys}` did not fit on the strip"));
-        (index, rect)
-    }
-
-    /// Every hint sits inside its card's strip, one after another with air
-    /// between: a press on one can never be read as a press on its neighbour.
-    /// The first starts at the strip's own edge, so its plate is concentric
-    /// with the card's corner, and a strip too narrow for them all drops the
-    /// ones that do not fit whole.
-    #[test]
-    fn hints_lie_inside_their_strip_and_do_not_overlap() {
-        let now = Instant::now();
-        let mut app = Fixture::with_folders("hint-rects", &["a.txt", "b.txt"], &["sub"]);
-        let check = |card: egui::Rect, hints: &[chrome::Hint], what: &str| {
-            let strip = chrome::hint_rect(card);
-            let measured = strip_of(card, hints);
-            assert!(!measured.rects.is_empty(), "{what}: nothing fitted");
-            assert!(measured.rects.len() <= hints.len());
-            assert!(
-                (measured.rects[0].left() - strip.left()).abs() < 1e-3,
-                "{what}: the first hint is off the strip's edge"
-            );
-            for rect in &measured.rects {
-                assert!(
-                    strip.contains_rect(*rect),
-                    "{what}: {rect:?} is off the strip"
-                );
-                assert!(
-                    (rect.height() - chrome::HINT_ROW).abs() < 1e-3,
-                    "{what}: not the strip's height"
-                );
-            }
-            for pair in measured.rects.windows(2) {
-                assert!(
-                    pair[0].right() < pair[1].left(),
-                    "{what}: {:?} runs into {:?}",
-                    pair[0],
-                    pair[1]
-                );
-            }
-        };
-
-        app.run(Command::CommandPalette, 10, now);
-        let geometry = overlay_of(&app).expect("the palette");
-        check(
-            geometry.card(),
-            &overlay_hints(&geometry, &app.dialog),
-            "palette",
-        );
-        app.close_overlay(now);
-        app.run(Command::SearchName, 10, now);
-        let geometry = overlay_of(&app).expect("the search panel");
-        check(
-            geometry.card(),
-            &overlay_hints(&geometry, &app.dialog),
-            "search",
-        );
-        app.close_overlay(now);
-        app.run(Command::TasksShow, 10, now);
-        let geometry = overlay_of(&app).expect("the task panel");
-        check(
-            geometry.card(),
-            &overlay_hints(&geometry, &app.dialog),
-            "panel",
-        );
-        app.close_overlay(now);
-        let mounts = OverlayGeom::Mounts(crate::mounts::geometry(
-            screen(),
-            &crate::mounts::Card::new(),
-        ));
-        check(mounts.card(), &overlay_hints(&mounts, &None), "mounts");
-        check(help_card(&app), &HELP_HINTS, "help");
-
-        // A card too narrow for the whole strip keeps the hints that fit, in
-        // order, and not a word of the next one.
-        let narrow = egui::Rect::from_min_size(egui::pos2(40.0, 40.0), egui::vec2(160.0, 80.0));
-        let hints = overlay_hints(&mounts, &None);
-        let kept = strip_of(narrow, &hints);
-        assert!(kept.rects.len() < hints.len(), "all seven fitted in 160");
-        check(narrow, &hints, "narrow");
-    }
-
-    /// A hint runs what its key runs on that card: each command is the one
-    /// the key's row in the card's own context gives it, dispatched the way
-    /// the card dispatches a key. A hint that types its key instead is a key
-    /// that context has no row for — matched by hand, so there is no command
-    /// to prefer — and one that does nothing is a pair or a range.
-    #[test]
-    fn a_hint_runs_what_its_key_runs() {
-        use chrome::HintAct;
-        let now = Instant::now();
-        let mut app = Fixture::with_folders("hint-commands", &["a.txt", "b.txt"], &["sub"]);
-        let check = |app: &App, stack: &ContextStack, hints: &[chrome::Hint], what: &str| {
-            for hint in hints {
-                // A Mac writes a chord with its key caps' marks (`⌥Enter`),
-                // which is no spelling `parse_chord` reads: such a hint is
-                // found by the label the keymap writes its chord with (M2.21).
-                let chord = df_core::keymap::parse_chord(&hint.keys.to_lowercase()).or_else(|e| {
-                    app.keymap
-                        .bindings()
-                        .iter()
-                        .filter(|binding| binding.seq.len() == 1)
-                        .map(|binding| binding.seq[0])
-                        .find(|chord| chord.label() == hint.keys)
-                        .ok_or(e)
-                });
-                let dispatched = chord.as_ref().ok().map(|chord| {
-                    app.keymap.dispatch(
-                        &mut KeymapState::new(),
-                        stack,
-                        WhenFlags::NONE,
-                        *chord,
-                        now,
-                    )
-                });
-                match (hint.act, dispatched) {
-                    (Some(HintAct::Command(command)), Some(dispatched)) => assert_eq!(
-                        dispatched,
-                        Dispatch::Match(command),
-                        "{what}: `{}` runs something else",
-                        hint.keys
-                    ),
-                    (Some(HintAct::Key(typed)), Some(dispatched)) => {
-                        assert_eq!(
-                            chord.as_ref().ok(),
-                            Some(&typed),
-                            "{what}: `{}` types another key",
-                            hint.keys
-                        );
-                        assert_eq!(
-                            dispatched,
-                            Dispatch::NoMatch,
-                            "{what}: `{}` has a row, and its command is the one to run",
-                            hint.keys
-                        );
-                    }
-                    (Some(_), None) => panic!("{what}: `{}` is not one key", hint.keys),
-                    (None, Some(_)) => panic!(
-                        "{what}: `{}` is one key, and a press on it does nothing",
-                        hint.keys
-                    ),
-                    (None, None) => {}
-                }
-            }
-        };
-        let card = |app: &mut App, what: &str| {
-            let geometry = overlay_of(app).unwrap_or_else(|| panic!("no {what}"));
-            let hints = overlay_hints(&geometry, &app.dialog);
-            check(app, &app.overlay_stack(), &hints, what);
-            app.close_overlay(now);
-        };
-
-        app.run(Command::CommandPalette, 10, now);
-        card(&mut app, "palette");
-        app.run(Command::SearchName, 10, now);
-        card(&mut app, "search");
-        app.run(Command::Spot, 10, now);
-        card(&mut app, "spot");
-        app.run(Command::TasksShow, 10, now);
-        card(&mut app, "panel");
-        // Built rather than opened, as `M` would start the udisks worker.
-        app.mounts = Some(crate::mounts::Card::new());
-        let mounts = overlay_hints(
-            &OverlayGeom::Mounts(crate::mounts::geometry(
-                screen(),
-                &crate::mounts::Card::new(),
-            )),
-            &None,
-        );
-        check(&app, &app.overlay_stack(), &mounts, "mounts");
-        app.mounts = None;
-        app.run(Command::SelectAll, 10, now);
-        app.run(Command::Rename, 10, now);
-        card(&mut app, "bulk");
-        // The card exists where a file has permission bits to edit (not on a
-        // Windows drive, W4.29).
-        if app.refusal(Command::Permissions).is_none() {
-            app.run(Command::Permissions, 10, now);
-            card(&mut app, "permissions");
-        }
-        std::fs::write(app.files.join("sub").join("a.txt"), b"y").expect("write the source");
-        let plan = plan_paste(
-            &Clipboard::yank([app.files.join("sub").join("a.txt")]),
-            &app.files,
-            false,
-        )
-        .expect("a plan");
-        app.dialog = Some(Dialog::Conflict(Box::new(ConflictDialog::new(plan))));
-        app.sync_context();
-        card(&mut app, "conflict");
-        check(
-            &app,
-            &ContextStack::with(&[Context::Help]),
-            &HELP_HINTS,
-            "help",
-        );
-    }
-
-    /// The disks card's five hand-matched keys are pressable: a press on one
-    /// types it into the card. `c` is the one of the five that answers without
-    /// the udisks worker — which a test must not start — and it takes the card
-    /// down for the address prompt, as the key does.
-    #[test]
-    fn a_click_on_the_disks_cards_connect_hint_types_c() {
-        let ctx = egui::Context::default();
-        let mut app = Fixture::new("hint-mounts", &["a.txt"]);
-        run_frame(&mut app, &ctx, Vec::new());
-        // Built rather than opened, as `M` would start the udisks worker.
-        app.mounts = Some(crate::mounts::Card::new());
-        app.sync_context();
-        run_frame(&mut app, &ctx, Vec::new());
-        for keys in ["m", "u", "e", "c", "r"] {
-            let (_, rect) = card_hint(&app, keys);
-            let geometry = overlay_of(&app).expect("the disks card");
-            let strip = strip_of(geometry.card(), &overlay_hints(&geometry, &app.dialog));
-            assert!(
-                strip.hit(rect.center()).is_some(),
-                "`{keys}` does not take the pointer"
-            );
-        }
-
-        let (index, connect) = card_hint(&app, "c");
-        click_at(&mut app, &ctx, connect.center());
-        assert!(app.mounts.is_none(), "the card stayed up over the prompt");
-        assert_eq!(
-            app.prompt.as_ref().map(|prompt| prompt.kind),
-            Some(PromptKind::Connect),
-            "the press did not ask for an address"
-        );
-        assert!(app.udisks.is_none(), "the press started the udisks worker");
-        assert!(
-            app.ripples
-                .splashes(Control::Hint(index), Instant::now())
-                .count()
-                > 0,
-            "the hint took the press without a ripple"
-        );
-    }
-
-    /// The spot's `Space` hint is `Space` on the focused row: over the
-    /// permission row it flips the chosen bit, on the file itself.
-    #[test]
-    #[cfg(unix)] // the chip's change is the platform's walk (S1.19, M2.28)
-    fn a_click_on_the_spots_space_hint_toggles_the_chosen_bit() {
-        use std::os::unix::fs::PermissionsExt;
-        let ctx = egui::Context::default();
-        let mut app = Fixture::new("hint-spot", &["a.txt"]);
-        let file = app.files.join("a.txt");
-        let mode = |file: &Path| {
-            std::fs::metadata(file)
-                .expect("the file is there")
-                .permissions()
-                .mode()
-                & 0o777
-        };
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))
-            .expect("set a known mode");
-        run_frame(&mut app, &ctx, Vec::new());
-        app.run(Command::Spot, 10, Instant::now());
-        let spot = app.spot.as_mut().expect("the spot");
-        let row = spot.perm_row().expect("a permission row");
-        spot.select(row);
-        // Group execute: off in 644, and harmless to turn on.
-        spot.bit = 5;
-        run_frame(&mut app, &ctx, Vec::new());
-
-        let (_, space) = card_hint(&app, "Space");
-        click_at(&mut app, &ctx, space.center());
-        assert_eq!(mode(&file), 0o654, "the press did not flip group execute");
-        assert!(app.spot.is_some(), "the press closed the card");
-
-        click_at(&mut app, &ctx, space.center());
-        assert_eq!(mode(&file), 0o644, "a second press did not flip it back");
-    }
-
-    /// The help sheet's `Esc` hint is its key: it clears a filter first, and
-    /// closes the sheet the next time — and ripples from where it was pressed.
-    #[test]
-    fn a_click_on_the_help_sheets_esc_hint_closes_it() {
-        let ctx = egui::Context::default();
-        let mut app = Fixture::new("hint-help", &["a.txt"]);
-        run_frame(&mut app, &ctx, Vec::new());
-        app.run(Command::Help, 10, Instant::now());
-        app.help_query = "zz".to_string();
-        run_frame(&mut app, &ctx, Vec::new());
-        let strip = strip_of(help_card(&app), &HELP_HINTS);
-        let esc = strip
-            .hints
-            .iter()
-            .position(|hint| hint.keys == "Esc")
-            .expect("an Esc hint");
-        let at = strip.rects[esc].center();
-
-        click_at(&mut app, &ctx, at);
-        assert!(app.help.is_some(), "the first Esc closed the sheet");
-        assert!(app.help_query.is_empty(), "the first Esc left the filter");
-        assert!(
-            app.ripples
-                .splashes(Control::Hint(esc), Instant::now())
-                .count()
-                > 0,
-            "the hint took the press without a ripple"
-        );
-
-        click_at(&mut app, &ctx, at);
-        assert!(app.help.is_none(), "the Esc hint left the sheet up");
-    }
-
-    /// An inert hint is words: the pointer over it is over nothing, and a
-    /// press on it runs nothing, draws nothing, and leaves the card as it was.
-    #[test]
-    fn a_click_on_an_inert_hint_does_nothing() {
-        let ctx = egui::Context::default();
-        let mut app = Fixture::new("hint-inert", &["a.txt", "b.txt", "c.txt"]);
-        run_frame(&mut app, &ctx, Vec::new());
-        app.run(Command::CommandPalette, 10, Instant::now());
-        run_frame(&mut app, &ctx, Vec::new());
-        let (index, rect) = card_hint(&app, "↑↓");
-        let geometry = overlay_of(&app).expect("the palette");
-        let strip = strip_of(geometry.card(), &overlay_hints(&geometry, &app.dialog));
-        assert_eq!(strip.hit(rect.center()), None, "the words took the pointer");
-        let cursor = app.finder.as_ref().expect("the palette").cursor;
-
-        click_at(&mut app, &ctx, rect.center());
-        let finder = app.finder.as_ref().expect("the press closed the palette");
-        assert_eq!(
-            finder.cursor, cursor,
-            "the press moved the palette's cursor"
-        );
-        assert_eq!(
-            app.ripples
-                .splashes(Control::Hint(index), Instant::now())
-                .count(),
-            0,
-            "an inert hint rippled"
-        );
-        assert_eq!(app.tab().cwd.dir.selected_count(), 0);
-    }
-
-    /// The palette's `Enter` hint runs the highlighted row, as `Enter` does.
-    #[test]
-    fn a_click_on_the_finders_enter_hint_runs_the_highlighted_row() {
-        let ctx = egui::Context::default();
-        let names = ["a.txt", "b.txt", "c.txt"];
-        let mut app = Fixture::new("hint-finder", &names);
-        run_frame(&mut app, &ctx, Vec::new());
-        app.run(Command::CommandPalette, 10, Instant::now());
-        let finder = app.finder.as_mut().expect("the palette");
-        finder.cursor = finder
-            .hits
-            .iter()
-            .position(|hit| {
-                matches!(
-                    finder.pool[hit.index].choice,
-                    Choice::Run(Command::SelectAll)
-                )
-            })
-            .expect("select-all is in the palette");
-        run_frame(&mut app, &ctx, Vec::new());
-        let (_, enter) = card_hint(&app, "Enter");
-
-        click_at(&mut app, &ctx, enter.center());
-        assert!(app.finder.is_none(), "the palette stayed up");
-        assert_eq!(
-            app.tab().cwd.dir.selected_count(),
-            names.len(),
-            "the highlighted row did not run"
-        );
     }
 
     /// The bulk rename's `Enter` renames, and so does its `Rename` button: the
