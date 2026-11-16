@@ -41,8 +41,9 @@
 //!    outside dv-media depends on `ffmpeg-next` directly). This is what makes
 //!    **AVIF and HEIF/HEIC** work — PLAN §6's "replaces the hand-written avif
 //!    plugin" — via dav1d and the HEVC decoder, with no libavif or libheif of
-//!    our own. It also picks up BMP, TIFF, ICO, JPEG-XL and the raw formats
-//!    for free, wherever the system ffmpeg has a decoder.
+//!    our own. It also picks up BMP, TIFF, ICO and JPEG-XL for free, wherever
+//!    the system ffmpeg has a decoder. (Not camera RAW: ffmpeg cannot develop
+//!    sensor data, and a RAW's picture comes from its preview, below.)
 //!
 //! Verified by hand on this machine (ffmpeg 9, `libdav1d` and `hevc` both
 //! present): a 320×200 AVIF written by `ffmpeg -c:v libaom-av1` comes back
@@ -80,6 +81,13 @@
 //!
 //! **An Affinity document's picture is its thumbnail**, a PNG it carries
 //! ([`Full::Embedded`], `df_core::preview::affinity`), decoded as any other.
+//!
+//! **A camera RAW's picture is the JPEG the camera made** ([`decode_raw`]):
+//! `df_core::preview::raw` finds it without reading the sensor data, and it
+//! is decoded, turned the way its orientation says and fitted like any other
+//! still — for the pane, the grid's tiles and the shared cache alike. A RAW
+//! with no such JPEG goes on down the chain above, as it did before, and when
+//! that fails too the pane says so in a sentence rather than in FFmpeg's.
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -88,7 +96,7 @@ use std::sync::Arc;
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use df_core::fs::Notifier;
-use df_core::preview::{store_thumb, PreviewKind, PreviewToken, STILL_SKIP};
+use df_core::preview::{raw, store_thumb, PreviewKind, PreviewToken, STILL_SKIP};
 
 /// The largest file the decoders are allowed to open, in bytes: 512 MiB.
 ///
@@ -104,6 +112,11 @@ const MAX_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
 /// thumbnail delightfile writes is the size delightviewer and yazi expect to
 /// find, and it is plenty for the placeholder it exists to be.
 const THUMB_MAX_SIDE: u32 = 900;
+
+/// What the pane says for a camera RAW that carries no picture of its own and
+/// that nothing else here could decode either: the sensor data is not
+/// developed, and FFmpeg's error about it says nothing a person can use.
+const RAW_WITHOUT_PREVIEW: &str = "A camera RAW with no embedded preview";
 
 /// JPEG quality for that write-back, 0–100.
 ///
@@ -419,11 +432,18 @@ fn run(job: Job, out: &Sender<Decoded>, state: &AtomicU64, notify: &Notifier) {
         // what a file without one becomes); one gone since is nothing to
         // draw, as a song with no sleeve is.
         Full::Embedded => decode_embedded(&path, target),
-        Full::File => read_source(&path).and_then(|read| {
-            let still = decode_bytes(&path, &read, target);
-            bytes = Some(read);
-            still.map(Some)
-        }),
+        // A RAW's picture is the camera's JPEG, found without reading the
+        // file whole; one without goes the way every other picture does.
+        Full::File => match decode_raw(&path, target) {
+            Some(still) => Ok(Some(still)),
+            None => read_source(&path)
+                .and_then(|read| {
+                    let still = decode_bytes(&path, &read, target);
+                    bytes = Some(read);
+                    still.map(Some)
+                })
+                .map_err(|e| raw_error(&path, e)),
+        },
     };
 
     match still {
@@ -723,8 +743,66 @@ pub fn to_color(image: &Rgba) -> Result<egui::ColorImage, String> {
 /// full-resolution buffer that ever exists is the one the decoder had to
 /// produce anyway.
 pub(crate) fn decode_file(path: &Path, target: (u32, u32)) -> Result<Rgba, String> {
-    let bytes = read_source(path)?;
-    decode_bytes(path, &bytes, target)
+    if let Some(still) = decode_raw(path, target) {
+        return Ok(still);
+    }
+    read_source(path)
+        .and_then(|bytes| decode_bytes(path, &bytes, target))
+        .map_err(|e| raw_error(path, e))
+}
+
+/// The picture a camera RAW carries of itself, upright and fitted to
+/// `target`. `None` for a file not named as a RAW, and for a RAW with no
+/// preview the `image` crate can open — both of which go on to the decoders
+/// every other picture goes to, so a RAW is never worse off for this.
+///
+/// Only the preview is read, never the file whole: a 25 MB CR2's picture is
+/// two of those megabytes, and the grid asks for a screenful at once.
+///
+/// **Fitted before it is turned**, as a portrait video's poster is: the
+/// upright picture's size is fitted to the pane, the stored one is scaled to
+/// that size on its side, and only the small result is turned.
+fn decode_raw(path: &Path, target: (u32, u32)) -> Option<Rgba> {
+    if !raw::is_raw_extension(path) {
+        return None;
+    }
+    let preview = match raw::preview(path) {
+        Ok(Some(preview)) => preview,
+        Ok(None) => {
+            log::debug!("{}: no embedded preview", path.display());
+            return None;
+        }
+        Err(e) => {
+            log::debug!("{}: {e}", path.display());
+            return None;
+        }
+    };
+    let image = image::load_from_memory_with_format(&preview.jpeg, image::ImageFormat::Jpeg)
+        .inspect_err(|e| log::debug!("{}: its preview will not decode: {e}", path.display()))
+        .ok()?;
+    let orientation = preview.orientation();
+    let stored = if orientation.swaps_axes() {
+        (target.1, target.0)
+    } else {
+        target
+    };
+    let (rotation, mirrored) = orientation.turn();
+    Some(rotate_rgba(
+        scale_dynamic(image, stored),
+        rotation,
+        mirrored,
+    ))
+}
+
+/// A failed decode's message, unless the file is a camera RAW: then the
+/// sentence that says why ([`RAW_WITHOUT_PREVIEW`]), with what the decoders
+/// said kept for the log.
+fn raw_error(path: &Path, message: String) -> String {
+    if !raw::is_raw_extension(path) {
+        return message;
+    }
+    log::debug!("{}: {message}", path.display());
+    RAW_WITHOUT_PREVIEW.to_string()
 }
 
 /// Read a file the decoders are allowed to open.
@@ -1634,6 +1712,336 @@ mod tests {
         // a resample.
         assert_eq!(fit(16, 16, (400, 600)), (16, 16));
         assert_eq!(fit(400, 600, (400, 600)), (400, 600));
+    }
+
+    /// A TIFF-shaped RAW: IFD0 with an orientation and a
+    /// `JPEGInterchangeFormat` pointer at `jpeg`, which follows it. The shape
+    /// a CR2's IFD0 has, cut down to what `raw::preview` reads.
+    fn tiff_raw(orientation: u16, jpeg: &[u8]) -> Vec<u8> {
+        let entries: [(u16, u16, u32); 3] = [
+            (0x0112, 3, u32::from(orientation)),
+            (0x0201, 4, 8 + 2 + 3 * 12 + 4),
+            (0x0202, 4, jpeg.len() as u32),
+        ];
+        let mut out = b"II\x2a\x00".to_vec();
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, kind, value) in entries {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&kind.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(jpeg);
+        out
+    }
+
+    /// A real 60×40 JPEG whose left half is red and right half blue, so which
+    /// way it was turned can be read back off the decoded pixels.
+    fn two_tone_jpeg() -> Vec<u8> {
+        let source = image::RgbImage::from_fn(60, 40, |x, _| {
+            if x < 30 {
+                image::Rgb([230, 20, 20])
+            } else {
+                image::Rgb([20, 20, 230])
+            }
+        });
+        let mut jpeg = Vec::new();
+        image::DynamicImage::ImageRgb8(source)
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .expect("encode");
+        jpeg
+    }
+
+    fn pixel(image: &Rgba, x: u32, y: u32) -> [u8; 4] {
+        let at = ((y * image.width + x) * 4) as usize;
+        [
+            image.pixels[at],
+            image.pixels[at + 1],
+            image.pixels[at + 2],
+            image.pixels[at + 3],
+        ]
+    }
+
+    /// **A RAW's picture is the camera's JPEG**, end to end through the path
+    /// the pane and the grid share: found, decoded, turned the way IFD0 says
+    /// — a quarter turn clockwise puts the left (red) half on top — and fitted
+    /// to the pane as the upright picture, not as the one stored on its side.
+    #[test]
+    fn a_raws_picture_is_its_preview_upright_and_fitted() {
+        let dir = df_core::test_support::TempTree::new("decode-raw");
+        let path = dir.file("IMG_0001.CR2", &tiff_raw(6, &two_tone_jpeg()));
+
+        let upright = decode_file(&path, (100, 100)).expect("decode");
+        assert_eq!((upright.width, upright.height), (40, 60), "portrait");
+        let top = pixel(&upright, 20, 5);
+        let bottom = pixel(&upright, 20, 54);
+        assert!(top[0] > 150 && top[2] < 100, "red on top: {top:?}");
+        assert!(bottom[2] > 150 && bottom[0] < 100, "blue below: {bottom:?}");
+
+        // The fit is the upright picture's: 40×60 into 30×30 is 20×30.
+        let fitted = decode_file(&path, (30, 30)).expect("decode");
+        assert_eq!((fitted.width, fitted.height), (20, 30));
+
+        // Unturned, it is the JPEG as it was stored.
+        let flat = dir.file("IMG_0002.CR2", &tiff_raw(1, &two_tone_jpeg()));
+        let flat = decode_file(&flat, (100, 100)).expect("decode");
+        assert_eq!((flat.width, flat.height), (60, 40));
+
+        // The same bytes under a name that is not a RAW's are a TIFF, and go
+        // to the decoders a TIFF goes to.
+        let tif = dir.file("scan.tif", &tiff_raw(6, &two_tone_jpeg()));
+        assert!(decode_raw(&tif, (100, 100)).is_none());
+    }
+
+    /// A RAW with no picture in it goes on down the chain, and when nothing
+    /// there can decode it either the pane gets a sentence, not a decoder's
+    /// complaint about sensor data.
+    #[test]
+    fn a_raw_without_a_preview_says_so_in_words() {
+        let dir = df_core::test_support::TempTree::new("decode-raw-bare");
+        let mut bare = b"II\x2a\x00".to_vec();
+        bare.extend_from_slice(&8u32.to_le_bytes());
+        bare.extend_from_slice(&1u16.to_le_bytes());
+        bare.extend_from_slice(&[0x12, 0x01, 3, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+        bare.extend_from_slice(&0u32.to_le_bytes());
+        bare.resize(4096, 0x5a);
+        let path = dir.file("bare.nef", &bare);
+        assert_eq!(
+            decode_file(&path, (100, 100)).err().as_deref(),
+            Some(RAW_WITHOUT_PREVIEW)
+        );
+
+        // A `.cr2` that is really a JPEG has no preview to find, and is shown
+        // as the JPEG it is.
+        let jpeg = dir.file("IMG_0003.CR2", &two_tone_jpeg());
+        let shown = decode_file(&jpeg, (100, 100)).expect("decode");
+        assert_eq!((shown.width, shown.height), (60, 40));
+    }
+
+    /// The worker, `store` on: the pane gets the upright picture and the
+    /// shared cache gets it too, as it does for any other still — which is
+    /// how delightviewer and the grid see a RAW the pane has shown.
+    #[test]
+    fn a_raws_picture_is_written_back_to_the_shared_cache() {
+        let dir = df_core::test_support::TempTree::new("decode-raw-store");
+        let path = dir.file("IMG_0004.CR2", &tiff_raw(8, &two_tone_jpeg()));
+        let (tx, rx) = unbounded();
+        let state = AtomicU64::new(9);
+        let job = Job {
+            token: PreviewToken(9),
+            path: path.clone(),
+            target: (100, 100),
+            thumb: None,
+            full: plan(&PreviewKind::Image, false).full,
+            store: plan(&PreviewKind::Image, false).store,
+        };
+        run(job, &tx, &state, &df_core::fs::no_notifier());
+        let full = rx
+            .try_iter()
+            .find(|decoded| decoded.stage == Stage::Full)
+            .expect("the full picture");
+        let Ok(Some(image)) = full.result else {
+            panic!("the RAW did not decode");
+        };
+        assert_eq!(image.size, [40, 60]);
+        let cached = df_core::preview::cached_thumb(&path);
+        if let Some(thumb) = &cached {
+            let _ = std::fs::remove_file(thumb);
+        }
+        assert!(cached.is_some(), "the picture was written back");
+    }
+
+    /// The turn a RAW's EXIF orientation is given ([`raw::Orientation::turn`])
+    /// is the one the `image` crate's own `apply_orientation` makes, for all
+    /// eight, on a picture whose every pixel is different.
+    #[test]
+    fn every_exif_orientation_turns_as_the_image_crate_turns_it() {
+        let source = image::RgbaImage::from_fn(3, 2, |x, y| {
+            image::Rgba([x as u8 * 40, y as u8 * 90, 7, 255])
+        });
+        for value in 1..=8u8 {
+            let mut expected = image::DynamicImage::ImageRgba8(source.clone());
+            let orientation =
+                image::metadata::Orientation::from_exif(value).expect("an orientation");
+            expected.apply_orientation(orientation);
+            let expected = expected.to_rgba8();
+
+            let (rotation, mirrored) = raw::Orientation::from_exif(u16::from(value)).turn();
+            let turned = rotate_rgba(
+                Rgba {
+                    width: 3,
+                    height: 2,
+                    pixels: source.clone().into_raw(),
+                },
+                rotation,
+                mirrored,
+            );
+            assert_eq!(
+                (turned.width, turned.height),
+                expected.dimensions(),
+                "{value}"
+            );
+            assert_eq!(turned.pixels, expected.into_raw(), "{value}");
+        }
+    }
+
+    /// Real RAWs, no window (`DF_RAW_DIR`): every RAW in the directory decodes
+    /// through the path the pane and the grid share, to a picture of a
+    /// plausible size that is upright by its own orientation. Names listed in
+    /// `DF_RAW_PORTRAIT` (comma-separated, as `exiftool -Orientation` found
+    /// them) must come out taller than wide. With `DF_RAW_OUT`, the first
+    /// landscape and the first portrait are written there to be looked at.
+    ///
+    /// ```text
+    /// DF_RAW_DIR=… DF_RAW_PORTRAIT=IMG_7537.CR2 DF_RAW_OUT=… \
+    ///     cargo test -p df-app real_raws -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "needs DF_RAW_DIR"]
+    fn real_raws_decode_upright_from_their_previews() {
+        use std::time::{Duration, Instant};
+
+        let Some(dir) = std::env::var_os("DF_RAW_DIR") else {
+            eprintln!("SKIP: DF_RAW_DIR is not set");
+            return;
+        };
+        let portraits: Vec<String> = std::env::var("DF_RAW_PORTRAIT")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        let out = std::env::var_os("DF_RAW_OUT").map(PathBuf::from);
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .expect("DF_RAW_DIR")
+            .filter_map(|e| Some(e.ok()?.path()))
+            .filter(|p| raw::is_raw_extension(p))
+            .collect();
+        files.sort();
+        assert!(
+            !files.is_empty(),
+            "no RAWs in {}",
+            PathBuf::from(&dir).display()
+        );
+
+        let pane = (1600, 1600);
+        let tile = (
+            (crate::grid::TILE_WIDTH * 2.0) as u32,
+            (crate::grid::TILE_WIDTH * 2.0) as u32,
+        );
+        let mut found_times = Vec::new();
+        let mut pane_times = Vec::new();
+        let mut tile_times = Vec::new();
+        let mut seen_portraits = Vec::new();
+        let mut written = (false, false);
+        for path in &files {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+
+            let started = Instant::now();
+            let preview = raw::preview(path)
+                .unwrap_or_else(|e| panic!("{name}: {e}"))
+                .unwrap_or_else(|| panic!("{name}: no embedded preview"));
+            found_times.push(started.elapsed());
+            let stored = image::ImageReader::new(std::io::Cursor::new(&preview.jpeg))
+                .with_guessed_format()
+                .expect("guess")
+                .into_dimensions()
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let orientation = preview.orientation();
+            let upright = if orientation.swaps_axes() {
+                (stored.1, stored.0)
+            } else {
+                stored
+            };
+
+            let started = Instant::now();
+            let decoded = decode_file(path, pane).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let pane_time = started.elapsed();
+            pane_times.push(pane_time);
+            let started = Instant::now();
+            let tiled = decode_file(path, tile).unwrap_or_else(|e| panic!("{name}: {e}"));
+            tile_times.push(started.elapsed());
+
+            // The camera's full-size picture, fitted: the fit of the upright
+            // stored size, so never a thumbnail and never on its side.
+            assert_eq!(
+                (decoded.width, decoded.height),
+                fit(upright.0, upright.1, pane),
+                "{name}"
+            );
+            assert_eq!(
+                (tiled.width, tiled.height),
+                fit(upright.0, upright.1, tile),
+                "{name}"
+            );
+            assert!(
+                upright.0.max(upright.1) >= 1000,
+                "{name}: {upright:?} is a thumbnail"
+            );
+            assert_eq!(
+                decoded.pixels.len(),
+                (decoded.width * decoded.height * 4) as usize
+            );
+            let tall = decoded.height > decoded.width;
+            if portraits.contains(&name) {
+                assert!(
+                    tall,
+                    "{name} is a portrait and came out {}×{}",
+                    decoded.width, decoded.height
+                );
+                seen_portraits.push(name.clone());
+            }
+            eprintln!(
+                "{name}: {orientation:?}, preview {}×{} found in {:?}, pane {}×{} in {pane_time:?}",
+                stored.0,
+                stored.1,
+                found_times.last().copied().unwrap_or_default(),
+                decoded.width,
+                decoded.height,
+            );
+
+            if let Some(out) = &out {
+                let slot = if tall { &mut written.1 } else { &mut written.0 };
+                if !*slot {
+                    *slot = true;
+                    let _ = std::fs::create_dir_all(out);
+                    let target = out.join(format!("{name}.jpg"));
+                    let rgba =
+                        image::RgbaImage::from_raw(decoded.width, decoded.height, decoded.pixels)
+                            .expect("a whole picture");
+                    image::DynamicImage::ImageRgba8(rgba)
+                        .to_rgb8()
+                        .save(&target)
+                        .expect("write");
+                    eprintln!("wrote {}", target.display());
+                }
+            }
+        }
+        for name in &portraits {
+            assert!(seen_portraits.contains(name), "{name} is not in DF_RAW_DIR");
+        }
+        let summary = |label: &str, times: &[Duration]| {
+            let total: Duration = times.iter().sum();
+            let max = times.iter().max().copied().unwrap_or_default();
+            let min = times.iter().min().copied().unwrap_or_default();
+            eprintln!(
+                "{label}: {} files, mean {:?}, min {min:?}, max {max:?}",
+                times.len(),
+                total / times.len().max(1) as u32,
+            );
+        };
+        summary("find the preview", &found_times);
+        summary("decode for a 1600 pane", &pane_times);
+        summary("decode for a grid tile", &tile_times);
     }
 
     /// The eight cases of a display matrix, on a picture whose every pixel

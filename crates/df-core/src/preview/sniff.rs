@@ -83,6 +83,8 @@ const MAGIC: &[(&[u8], &str)] = &[
     (b"MM\x00*", "image/tiff"),
     (b"\xff\x0a", "image/jxl"),                       // naked codestream
     (b"\x00\x00\x00\x0cJXL \r\n\x87\n", "image/jxl"), // ISO-BMFF wrapped
+    // Fujifilm's RAW, which names itself (`preview::raw`).
+    (b"FUJIFILMCCD-RAW", "image/x-fuji-raf"),
     // Audio.
     (b"fLaC", "audio/flac"),
     (b"ID3", "audio/mpeg"),
@@ -127,6 +129,9 @@ const FTYP_BRANDS: &[(&[u8], &str)] = &[
     (b"hevc", "image/heic"),
     (b"mif1", "image/heif"),
     (b"msf1", "image/heif"),
+    // Canon's CR3 is this container too, and a picture rather than a video:
+    // its preview is a JPEG in a box (`preview::raw`).
+    (b"crx ", "image/x-canon-cr3"),
     (b"M4A ", "audio/mp4"),
     (b"M4B ", "audio/mp4"),
     (b"qt  ", "video/quicktime"),
@@ -272,6 +277,19 @@ const ZIP_PACKAGES: &[&str] = &[
     "model/3mf",
 ];
 
+/// The camera RAWs whose bytes begin as a TIFF's do, by the type their name
+/// gives them ([`crate::fs::mime`]). See [`sniff_or_hint`].
+const TIFF_RAWS: &[&str] = &[
+    "image/x-adobe-dng",
+    "image/x-canon-cr2",
+    "image/x-nikon-nef",
+    "image/x-olympus-orf",
+    "image/x-panasonic-rw2",
+    "image/x-pentax-pef",
+    "image/x-samsung-srw",
+    "image/x-sony-arw",
+];
+
 /// Zip, and the one format that is a zip with a fixed first member. epub is
 /// worth separating because it goes to its opener rather than its listing.
 /// The packages in [`ZIP_PACKAGES`] have no fixed first member to separate
@@ -354,15 +372,17 @@ pub fn looks_like_text(head: &[u8]) -> bool {
 /// The precedence is the whole point, so it is written out:
 ///
 /// 1. **A signature wins.** Bytes do not lie about what they are, and a
-///    `.txt` holding a JPEG is a JPEG. The one signature that knows less than
-///    the name is zip's. A `.docx`, a `.pptx`, an `.xlsx` and a `.3mf` are
+///    `.txt` holding a JPEG is a JPEG. Two signatures know less than the
+///    name, and zip's is the first. A `.docx`, a `.pptx`, an `.xlsx` and a `.3mf` are
 ///    zips whose members are in whatever order their writer chose — Word puts
 ///    `[Content_Types].xml` first, LibreOffice puts it last, a slicer may do
 ///    either, and a Visio drawing starts the same way as a Word file — so the
 ///    head cannot say which of them a file is, or that it is one at all. The
 ///    name can, and for those four ([`ZIP_PACKAGES`]) it is believed; the
 ///    reader each one goes to opens the package and says so when the name
-///    lied. Every other zip is a zip.
+///    lied. Every other zip is a zip. TIFF's is the second: a camera RAW
+///    named as one ([`TIFF_RAWS`]) keeps its RAW type, because its picture is
+///    the preview inside it rather than the TIFF it is shaped as.
 /// 2. **Otherwise, if it reads as text**, keep the hint when the hint is
 ///    itself textual — that is how `main.rs` stays `text/rust` and gets syntax
 ///    highlighting instead of collapsing to `text/plain`. `.obj`, `.ply` and
@@ -374,6 +394,12 @@ pub fn looks_like_text(head: &[u8]) -> bool {
 pub fn sniff_or_hint(head: &[u8], hint: &'static str) -> &'static str {
     if let Some(mime) = sniff(head) {
         if mime == "application/zip" && ZIP_PACKAGES.contains(&hint) {
+            return hint;
+        }
+        // The other signature that knows less than the name: a CR2, a NEF, a
+        // DNG and the rest are TIFF streams, and only the name says that the
+        // picture to show is the camera's embedded preview (`super::raw`).
+        if mime == "image/tiff" && TIFF_RAWS.contains(&hint) {
             return hint;
         }
         return mime;
@@ -644,6 +670,51 @@ mod tests {
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         png.resize(64, 0);
         assert_eq!(typed(&png, "report.docx"), "image/png");
+    }
+
+    /// A camera RAW is typed as one, by its bytes where they say so and by
+    /// its name where they only say TIFF — and every one of them is a picture.
+    #[test]
+    fn a_camera_raw_is_a_picture_of_its_own_type() {
+        let tiff = fixture(b"II*\x00\x08\x00\x00\x00");
+        assert_eq!(typed(&tiff, "IMG_0001.CR2"), "image/x-canon-cr2");
+        assert_eq!(typed(&tiff, "DSC_0001.NEF"), "image/x-nikon-nef");
+        assert_eq!(typed(&tiff, "scan.tif"), "image/tiff", "a TIFF is a TIFF");
+        assert_eq!(typed(&tiff, "no-extension"), "image/tiff");
+        // A `.cr2` that is really a JPEG is a JPEG.
+        assert_eq!(typed(b"\xff\xd8\xff\xe1", "IMG_0002.CR2"), "image/jpeg");
+
+        // CR3 is ISO-BMFF with Canon's brand, a picture and not a video.
+        let cr3 = fixture(b"\x00\x00\x00\x18ftypcrx ");
+        assert_eq!(sniff(&cr3), Some("image/x-canon-cr3"));
+        // RAF names itself.
+        let raf = fixture(b"FUJIFILMCCD-RAW 0201FF383501");
+        assert_eq!(sniff(&raf), Some("image/x-fuji-raf"));
+        // ORF and RW2 have magics of their own and no signature here; the
+        // name's type stands, since the bytes are binary.
+        let orf = fixture(b"IIRO\x08\x00\x00\x00");
+        assert_eq!(typed(&orf, "P1010001.ORF"), "image/x-olympus-orf");
+
+        for ext in crate::preview::raw::RAW_EXTENSIONS {
+            let mime = crate::fs::mime::hint_for_name(&format!("shot.{ext}"));
+            assert!(mime.starts_with("image/x-"), "{ext}: {mime}");
+            assert_eq!(
+                crate::preview::kind_for_mime(mime, ext),
+                crate::preview::PreviewKind::Image,
+                "{ext}"
+            );
+        }
+        // …so the `image/*` opener rule takes them to the viewer.
+        let config = crate::config::Config::default();
+        let first = config
+            .openers_for(
+                "IMG_0001.CR2",
+                crate::fs::mime::hint_for_name("IMG_0001.CR2"),
+                false,
+            )
+            .first()
+            .map(|o| o.name.clone());
+        assert_eq!(first.as_deref(), Some("delightviewer"));
     }
 
     #[test]

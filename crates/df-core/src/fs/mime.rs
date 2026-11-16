@@ -47,6 +47,18 @@ const EXTENSIONS: &[(&str, &str)] = &[
     ("tif", "image/tiff"),
     ("tiff", "image/tiff"),
     ("webp", "image/webp"),
+    // Camera RAW (`preview::raw`), under the types shared-mime-info gives
+    // them. `image/*` is what gets them a picture, a tile and the viewer.
+    ("arw", "image/x-sony-arw"),
+    ("cr2", "image/x-canon-cr2"),
+    ("cr3", "image/x-canon-cr3"),
+    ("dng", "image/x-adobe-dng"),
+    ("nef", "image/x-nikon-nef"),
+    ("orf", "image/x-olympus-orf"),
+    ("pef", "image/x-pentax-pef"),
+    ("raf", "image/x-fuji-raf"),
+    ("rw2", "image/x-panasonic-rw2"),
+    ("srw", "image/x-samsung-srw"),
     // Video.
     ("avi", "video/x-msvideo"),
     ("m4v", "video/x-m4v"),
