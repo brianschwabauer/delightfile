@@ -63,6 +63,7 @@ use crate::menu::{self, Menu};
 use crate::open::{self, Picker};
 use crate::overlay::{self, FinderGeom, SearchGeom};
 use crate::panel::{self, TaskPanel, TaskRow};
+use crate::photoedit;
 use crate::playback::{Player, Prober, TemporalInfo};
 use crate::preview::Pane as PreviewPane;
 use crate::ripple::Ripples;
@@ -1327,6 +1328,21 @@ fn plural_verb(n: usize) -> &'static str {
         "files are"
     }
 }
+
+/// What the photo-edit commands say about rows that are not files on this
+/// machine — an archive's, a server's, the trash's — which delightviewer,
+/// reading the file itself, cannot be pointed at.
+const PHOTO_EDITS_LOCAL: &str = "Photo edits work on local files";
+
+/// What they say when a target is not a picture, or there is none.
+const PHOTO_EDITS_PICTURES: &str = "Photo edits are for pictures only";
+
+/// The photo-edit commands as the palette and the row menu name them.
+const PHOTO_EDIT_ROWS: [(&str, Command); 3] = [
+    ("Paste look", Command::PasteLook),
+    ("Export edited photos", Command::ExportEdits),
+    ("Clear stored edits", Command::ClearEdits),
+];
 
 /// What printing says where the platform does not print yet
 /// ([`crate::platform::print::SUPPORTED`]).
@@ -5581,6 +5597,112 @@ impl App {
         }
     }
 
+    /// Is every target a picture — its type `image/*` — and is there one?
+    ///
+    /// The type is the row's, found in one pass over the listing, and the
+    /// name's for a target with no row on screen.
+    fn targets_are_pictures(&self) -> bool {
+        let targets = self.targets();
+        if targets.is_empty() {
+            return false;
+        }
+        let wanted: HashSet<&Path> = targets.iter().map(PathBuf::as_path).collect();
+        let rows: HashMap<&Path, &str> = self
+            .tab()
+            .cwd
+            .dir
+            .entries()
+            .iter()
+            .filter(|entry| wanted.contains(entry.path.as_path()))
+            .map(|entry| (entry.path.as_path(), entry.mime))
+            .collect();
+        targets.iter().all(|path| {
+            rows.get(path.as_path())
+                .copied()
+                .unwrap_or_else(|| df_core::fs::mime::hint_for_name(&file_name(path)))
+                .starts_with("image/")
+        })
+    }
+
+    /// `paste-look`, `export-edits` and `clear-edits` over the targets: one
+    /// delightviewer for the whole selection, on a job of its own
+    /// ([`photoedit::run`]) whose bar steps a file at a time and whose slot
+    /// toasts what it came to — "Exported 12 photos, 1 skipped" — or, with a
+    /// file failed, says so as an error. An export's folders are re-read
+    /// when it is over, for a pane the watcher is not watching.
+    fn photo_edit(&mut self, verb: photoedit::Verb, now: Instant) {
+        let search = std::env::var_os("PATH").unwrap_or_default();
+        self.photo_edit_from(verb, &search, now);
+    }
+
+    /// [`App::photo_edit`], with the viewer looked for on `search` — a
+    /// `PATH`, which a test hands in rather than changing the process's own.
+    fn photo_edit_from(&mut self, verb: photoedit::Verb, search: &std::ffi::OsStr, now: Instant) {
+        let paths = self.targets();
+        if paths.is_empty() {
+            self.toasts.notice(PHOTO_EDITS_PICTURES, now);
+            return;
+        }
+        // Found here rather than on the job, so a missing viewer is said now
+        // and no task is put up only to fail.
+        let Some(program) = photoedit::find(search) else {
+            self.toasts.error(photoedit::NOT_INSTALLED, now);
+            return;
+        };
+        let dirs = match verb {
+            photoedit::Verb::Export => Self::affected(&paths, None),
+            photoedit::Verb::PasteLook | photoedit::Verb::Clear => Vec::new(),
+        };
+        // An export bakes photographs, a few at a time, for as long as that
+        // takes; the other two write a small file per picture.
+        let lane = match verb {
+            photoedit::Verb::Export => Lane::Macro,
+            photoedit::Verb::PasteLook | photoedit::Verb::Clear => Lane::Micro,
+        };
+        let name = verb.task_name(paths.len());
+        let slot: Arc<std::sync::Mutex<Option<std::result::Result<RemoteDone, String>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let job_slot = Arc::clone(&slot);
+        let mut work = Some((paths, dirs));
+        let job = FnJob::new(name, lane, move |ctx| {
+            // Taken once: a retry is not a second run over the selection.
+            let Some((paths, dirs)) = work.take() else {
+                return Ok(());
+            };
+            let (result, ended) = match photoedit::run(&program, verb, &paths, ctx) {
+                photoedit::Ended::Done(tally) if tally.failed == 0 => (
+                    Ok(RemoteDone {
+                        message: tally.summary(verb),
+                        dirs,
+                        ..RemoteDone::default()
+                    }),
+                    Ok(()),
+                ),
+                // The tasks panel says what failed too, after the toast has
+                // gone.
+                photoedit::Ended::Done(tally) => {
+                    let message = tally.summary(verb);
+                    (Err(message.clone()), Err(df_core::DfError::Op(message)))
+                }
+                // The slot says nothing for a cancel, as every job's does.
+                photoedit::Ended::Cancelled => (
+                    Err(df_core::DfError::Cancelled.to_string()),
+                    Err(df_core::DfError::Cancelled),
+                ),
+                photoedit::Ended::Failed(message) => {
+                    (Err(message.clone()), Err(df_core::DfError::Op(message)))
+                }
+            };
+            match job_slot.lock() {
+                Ok(mut guard) => *guard = Some(result),
+                Err(poisoned) => *poisoned.into_inner() = Some(result),
+            }
+            ended
+        });
+        let id = self.engine.spawn(job);
+        self.remote_ops.push(PendingRemote { id, slot });
+    }
+
     /// `builtin:print` over `paths`, and `Command::Print` over the targets:
     /// the print card over the files ([`crate::printcard`]), whose answer
     /// sends each to the printer in turn ([`crate::print`]) — after a run
@@ -8041,6 +8163,19 @@ impl App {
                 kind: finder::Kind::Command,
                 choice: Choice::Run(Command::Print),
             });
+        }
+        // The photo edits, which have no keys by default either — unless a
+        // `keymap.toml` gave them some — and are offered only where their
+        // gate would let them run: a palette is a list of things you can do.
+        for (label, command) in PHOTO_EDIT_ROWS {
+            if !seen.contains(&command.id()) && self.refusal(command).is_none() {
+                rows.push(finder::Row {
+                    label: label.to_string(),
+                    detail: String::new(),
+                    kind: finder::Kind::Command,
+                    choice: Choice::Run(command),
+                });
+            }
         }
         // The view toggle, which has no registry row to be found under — see
         // `Choice::ToggleView`.
@@ -11132,6 +11267,21 @@ impl App {
         if command == Command::Tag && !df_core::fs::tags::read_here(self.tab().cwd.path()) {
             return Some("Tags are read on local drives only");
         }
+        // The photo edits are delightviewer's, run over the files themselves:
+        // only files on this machine (a search's hits are), and only
+        // pictures — every target's type `image/*`, a RAW's included.
+        if photoedit::Verb::of(command).is_some() {
+            if self
+                .tab()
+                .virtual_kind()
+                .is_some_and(|kind| !kind.real_rows())
+            {
+                return Some(PHOTO_EDITS_LOCAL);
+            }
+            if !self.targets_are_pictures() {
+                return Some(PHOTO_EDITS_PICTURES);
+            }
+        }
         // Printing goes through CUPS, which only Linux is wired to behind
         // `platform::print` yet…
         if command == Command::Print && !crate::platform::print::SUPPORTED {
@@ -11829,6 +11979,13 @@ impl App {
             // the row under the cursor; the gate above has turned away the
             // places it cannot.
             C::Print => self.print_paths(self.targets(), now),
+            // delightviewer over the selection, as one task; the gate above
+            // has turned away what is not a picture on this machine.
+            C::PasteLook | C::ExportEdits | C::ClearEdits => {
+                if let Some(verb) = photoedit::Verb::of(command) {
+                    self.photo_edit(verb, now);
+                }
+            }
             // The primary button, from the keyboard: exactly what a click on
             // it does, dimmed-and-silent included. Outside a picker there is
             // no button, and `press_pick` does nothing without one.
@@ -14502,6 +14659,14 @@ impl App {
             menu::insert_pin_row(&mut items, self.row_pinned(), pinnable);
             let local = self.row_terminal_refusal().is_none();
             menu::insert_terminal_row(&mut items, local);
+        }
+        // The photo edits, on a picture and only on one — every target a
+        // picture, as their gate asks — and grey where the gate would turn
+        // them away for being somewhere other than this machine's disk.
+        if !facts.trash && self.targets_are_pictures() {
+            menu::insert_photo_rows(&mut items, &self.keymap, |command| {
+                self.refusal(command).is_some()
+            });
         }
         // Grey where the gate would turn it away, rather than live to toast
         // "not here" when clicked — the app menu's rule for its rows.
@@ -21750,6 +21915,10 @@ mod tests {
 
     /// Printing: the gates, the folders left out, the rows, and the run.
     mod printing;
+
+    /// Photo edits: the gate, the palette's and the row menu's rows, and a
+    /// run over a stand-in delightviewer.
+    mod photoedits;
 
     /// `T`: the prompt, the difference a selection gets, `Tab`, `u`, the
     /// dots and the `m t` column.

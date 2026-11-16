@@ -58,6 +58,8 @@ mod open;
 mod overlay;
 mod panel;
 mod permissions;
+/// Photo edits over a selection, done by delightviewer's headless modes.
+mod photoedit;
 /// Everything that differs by operating system, behind one set of names.
 mod platform;
 mod playback;

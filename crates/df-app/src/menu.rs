@@ -923,6 +923,39 @@ pub fn insert_terminal_row(rows: &mut Vec<Item>, enabled: bool) {
     );
 }
 
+/// Put "Photo edits" into a picture row's menu, under "Compress…" with the
+/// row's other ways of making something of it: a list of the three things
+/// delightviewer does over a selection of pictures, each the command itself,
+/// so a row goes through its door and its gate.
+///
+/// No key on the parent, as the app menu's parents have none — it only opens
+/// a list — and on its rows only what the registry advertises: the three
+/// ship unbound, the palette their keyboard's door, and a key a `keymap.toml`
+/// gives one is taught here. Only on a picture, as the extract rows are only
+/// on an archive; grey where `refused` says the gate would turn one away.
+pub fn insert_photo_rows(
+    rows: &mut Vec<Item>,
+    keymap: &Registry,
+    refused: impl Fn(Command) -> bool,
+) {
+    let list = [
+        ("Paste look", Command::PasteLook),
+        ("Export edited photos", Command::ExportEdits),
+        ("Clear stored edits", Command::ClearEdits),
+    ]
+    .into_iter()
+    .map(|(label, command)| command_row(label, command, true, keymap, &refused))
+    .collect();
+    let at = rows
+        .iter()
+        .position(|item| item.action == Action::Run(Command::ArchiveCreate))
+        .map_or(rows.len(), |at| at + 1);
+    rows.insert(
+        at,
+        Item::new("Photo edits", "", Action::Nothing, true).with_submenu(list),
+    );
+}
+
 // ── The menu, while it is up ────────────────────────────────────────────────
 
 /// Which of the two menus this is. They share everything but where they come

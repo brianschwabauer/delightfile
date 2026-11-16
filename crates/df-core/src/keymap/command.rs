@@ -197,6 +197,16 @@ commands! {
     // the app menu's Edit ▸ Print… and the palette are its doors, and a
     // `keymap.toml` line puts it on a key.
     Print => "print",
+    // Photo edits over the selection, or the row under the cursor, done by
+    // delightviewer's headless modes (`df-app`'s `photoedit`): the look copied
+    // in the viewer pasted onto every picture, the edited ones (and the RAWs)
+    // exported as JPEGs beside them, or their stored edits forgotten. Pictures
+    // only, on local files. **Unbound by default**: the palette and the row
+    // menu's Photo edits list are their doors, and a `keymap.toml` line puts
+    // any of them on a key.
+    PasteLook => "paste-look",
+    ExportEdits => "export-edits",
+    ClearEdits => "clear-edits",
     // `C`: the permissions card over the selection, or the row under the
     // cursor — the nine bits as a grid, the octal under it, and for a
     // folder, everything inside it too (`ops::mode`).

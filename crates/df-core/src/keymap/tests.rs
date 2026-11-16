@@ -828,6 +828,36 @@ fn print_is_unbound_and_bindable() {
     );
 }
 
+/// The three photo-edit commands ship on no key, as `print` does, and a
+/// `keymap.toml` line can put each of them on one.
+#[test]
+fn the_photo_edit_commands_are_unbound_and_bindable() {
+    let mut km = Registry::defaults();
+    let commands = [
+        ("paste-look", Command::PasteLook, "ctrl+alt+v"),
+        ("export-edits", Command::ExportEdits, "ctrl+alt+e"),
+        ("clear-edits", Command::ClearEdits, "ctrl+alt+x"),
+    ];
+    for (id, command, _) in commands {
+        assert_eq!(Command::from_id(id), Some(command));
+        assert_eq!(command.id(), id);
+        assert_eq!(km.binding_label(command), None, "{id}");
+        assert!(km.bindings().iter().all(|b| b.command != command), "{id}");
+    }
+    let toml: String = commands
+        .iter()
+        .map(|(id, _, chord)| format!("\"{chord}\" = \"{id}\"\n"))
+        .collect();
+    let warnings = km.apply_overrides(&format!("[files]\n{toml}"), Path::new("keymap.toml"));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    for (_, command, chord) in commands {
+        assert_eq!(
+            press(&km, &files(), WhenFlags::NONE, chord),
+            Dispatch::Match(command)
+        );
+    }
+}
+
 /// A `keymap.toml` written against the old pane-focus model named a `[preview]`
 /// context and the three `parent-*` commands. None of them exists any more
 /// (PLAN §2.1), and a config that mentions them **warns and keeps going** — the
