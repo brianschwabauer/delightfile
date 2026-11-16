@@ -64,6 +64,29 @@
 //! unreachable by construction — which is the property that lets two programs
 //! share the directory without a lock or a manifest.
 //!
+//! ## …but not always upright
+//!
+//! Until delightfile honoured a JPEG's EXIF orientation, the thumbnail it wrote
+//! for a portrait photo was the picture as stored — on its side — and the key
+//! cannot tell that entry from a good one, because the file has not changed.
+//! yazi turns the pixels before it writes (`decoder.orientation()` and
+//! `apply_orientation`, in `yazi-adapter`'s `Image::precache`), and so does
+//! delightfile now, so the stale ones are delightfile's own and can be told by
+//! their shape: for a JPEG whose EXIF turns it a quarter, an entry whose aspect
+//! ratio is the *stored* picture's rather than the turned one's is ignored
+//! ([`on_its_side`]), and the pane's decode, which follows, writes the upright
+//! one over it. (The grid's tiles decode the source instead and write nothing
+//! back, as they never do, so a stale entry lasts until the pane has shown
+//! that file once.) What that adds to a hit: an open and a two-byte read of the
+//! source, which is where anything but a JPEG stops; for a JPEG, a walk of the
+//! segments ahead of its frame header and the front of its EXIF block, never
+//! the picture; and for a quarter-turned JPEG the same walk of the thumbnail
+//! ([`raw::jpeg_head`]).
+//!
+//! A half turn or a mirror leaves the shape alone, so an entry written upside
+//! down before the fix is not caught. Cameras write orientation 3 when held
+//! upside down, which is rare; nothing writes the mirrored ones.
+//!
 //! ## Every failure is a miss
 //!
 //! No cache directory, no source file, a different yazi, a truncated JPEG: all
@@ -74,6 +97,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
+use super::raw::{self, Orientation};
 use super::xxh3::xxh3_128;
 use crate::platform;
 
@@ -185,11 +209,67 @@ pub fn thumb_path(path: &Path, skip: usize) -> Option<PathBuf> {
 /// "Current" needs no check of its own: the key contains the source's size and
 /// timestamps, so a hit *is* a freshness proof. An empty file is treated as a
 /// miss — yazi writes the entry before filling it, and half a JPEG is worse
-/// than none.
+/// than none. So is one [`on_its_side`]: see "…but not always upright" above.
 pub fn cached_thumb(path: &Path) -> Option<PathBuf> {
     let cached = thumb_path(path, STILL_SKIP)?;
     let meta = std::fs::metadata(&cached).ok()?;
-    (meta.is_file() && meta.len() > 0).then_some(cached)
+    if !(meta.is_file() && meta.len() > 0) {
+        return None;
+    }
+    if left_on_its_side(path, &cached) {
+        log::debug!(
+            "cached thumbnail {} of {} is on its side; ignored",
+            cached.display(),
+            path.display()
+        );
+        return None;
+    }
+    Some(cached)
+}
+
+/// Is the thumbnail at `cached` the JPEG at `path` as it is stored, rather
+/// than as its EXIF says it is shown?
+///
+/// Two header reads at most, and only one for every file but a JPEG turned a
+/// quarter: the source's, for its orientation and stored size, and — only
+/// when that orientation swaps the axes — the thumbnail's, for its size.
+/// Anything either read cannot answer is "no", which keeps the entry: the
+/// cache was trusted before this check existed, and a guess is not grounds to
+/// throw a thumbnail away.
+fn left_on_its_side(path: &Path, cached: &Path) -> bool {
+    let Some(source) = raw::jpeg_head(path) else {
+        return false;
+    };
+    if !source.orientation.swaps_axes() {
+        return false;
+    }
+    let Some(thumb) = raw::jpeg_head(cached) else {
+        return false;
+    };
+    on_its_side(
+        (source.width, source.height),
+        source.orientation,
+        thumb.upright(),
+    )
+}
+
+/// Does a thumbnail `thumb` pixels in size show a picture `stored` pixels in
+/// size as it is stored, when `orientation` says it is shown turned?
+///
+/// Only a quarter turn can be told by shape — the thumbnail is then the
+/// stored aspect ratio or its inverse — so every other orientation is "no".
+/// The thumbnail's sides are rounded, so the question is which of the two
+/// shapes it is *closer* to, by cross-multiplying; a square picture is both,
+/// and is "no".
+pub fn on_its_side(stored: (u32, u32), orientation: Orientation, thumb: (u32, u32)) -> bool {
+    if !orientation.swaps_axes() {
+        return false;
+    }
+    let (w, h) = (u64::from(stored.0), u64::from(stored.1));
+    let (tw, th) = (u64::from(thumb.0), u64::from(thumb.1));
+    let as_stored = (tw * h).abs_diff(th * w);
+    let as_turned = (tw * w).abs_diff(th * h);
+    as_stored < as_turned
 }
 
 /// Where delightfile should *write* a thumbnail for `path`, creating the
@@ -309,6 +389,57 @@ mod tests {
         let found = cached_thumb(&path).expect("what store_thumb wrote, cached_thumb finds");
         assert_eq!(found, target);
         let _ = std::fs::remove_file(&target);
+    }
+
+    /// The shape rule on its own: a quarter-turned picture's thumbnail is on
+    /// its side when it has the stored shape, even rounded, and never when it
+    /// has the turned one; no other orientation, and no square, can be told.
+    #[test]
+    fn a_thumbnail_is_on_its_side_when_it_has_the_stored_shape() {
+        let stored = (5184, 3456);
+        for value in [5, 6, 7, 8] {
+            let turned = Orientation::from_exif(value);
+            assert!(on_its_side(stored, turned, (900, 600)), "{value}");
+            assert!(on_its_side(stored, turned, (900, 599)), "{value}, rounded");
+            assert!(!on_its_side(stored, turned, (600, 900)), "{value}");
+            assert!(!on_its_side(stored, turned, (599, 900)), "{value}, rounded");
+            assert!(
+                !on_its_side((400, 400), turned, (300, 300)),
+                "{value}, square"
+            );
+        }
+        for value in [1, 2, 3, 4] {
+            let orientation = Orientation::from_exif(value);
+            assert!(!on_its_side(stored, orientation, (900, 600)), "{value}");
+            assert!(!on_its_side(stored, orientation, (600, 900)), "{value}");
+        }
+    }
+
+    /// The rule where it is applied: a portrait JPEG's entry written as the
+    /// stored landscape is not handed out, the upright one is, and a JPEG
+    /// that is not turned keeps whatever shape of entry it has.
+    #[test]
+    fn a_cached_thumbnail_on_its_side_is_a_miss() {
+        use crate::preview::raw::tests::{jpeg, jpeg_with_orientation};
+        let tree = crate::test_support::TempTree::new("cache-sideways");
+        let cases = [
+            ("portrait.jpg", 6, (60, 40), false),
+            ("portrait-up.jpg", 8, (40, 60), true),
+            ("flat.jpg", 1, (60, 40), true),
+            ("flat-odd.jpg", 1, (40, 60), true),
+            ("upside-down.jpg", 3, (60, 40), true),
+        ];
+        for (name, value, thumb, kept) in cases {
+            let path = tree.file(name, &jpeg_with_orientation(600, 400, 4000, value));
+            let Some(target) = store_thumb(&path, STILL_SKIP) else {
+                eprintln!("skipped: no writable temp dir");
+                return;
+            };
+            std::fs::write(&target, jpeg(thumb.0, thumb.1, 300)).expect("write thumb");
+            let found = cached_thumb(&path);
+            let _ = std::fs::remove_file(&target);
+            assert_eq!(found.is_some(), kept, "{name}");
+        }
     }
 
     /// The scheme against the real thing.

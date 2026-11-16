@@ -88,6 +88,13 @@
 //! still — for the pane, the grid's tiles and the shared cache alike. A RAW
 //! with no such JPEG goes on down the chain above, as it did before, and when
 //! that fails too the pane says so in a sentence rather than in FFmpeg's.
+//!
+//! **Every still is turned the way its EXIF says**, by the same [`upright`]
+//! the RAW's preview goes through: a portrait JPEG off a camera is stored as a
+//! landscape with an orientation tag, and a pane that drew the pixels as
+//! stored showed it lying down. The `image` crate reads the tag itself
+//! ([`orientation_of`]: JPEG, WebP and PNG); FFmpeg's pictures are turned by
+//! their display matrix instead and are left to it.
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -96,7 +103,7 @@ use std::sync::Arc;
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use df_core::fs::Notifier;
-use df_core::preview::{raw, store_thumb, PreviewKind, PreviewToken, STILL_SKIP};
+use df_core::preview::{cached_thumb, raw, store_thumb, PreviewKind, PreviewToken, STILL_SKIP};
 
 /// The largest file the decoders are allowed to open, in bytes: 512 MiB.
 ///
@@ -655,40 +662,53 @@ fn stream_animation(
     match route {
         Route::Ffmpeg => ffmpeg_frames(path, target, ANIM_MAX_FRAMES, room, emit),
         Route::Frames => match image::guess_format(bytes).map_err(|e| e.to_string())? {
+            // A GIF has nowhere to keep an orientation; the other two turn
+            // every frame the way their still was turned, or the loop would
+            // start on its side under an upright first picture.
             image::ImageFormat::Gif => {
                 let decoder =
                     image::codecs::gif::GifDecoder::new(cursor()).map_err(|e| e.to_string())?;
-                Ok(pump(decoder.into_frames(), target, room, emit))
+                Ok(pump(
+                    decoder.into_frames(),
+                    raw::Orientation::Normal,
+                    target,
+                    room,
+                    emit,
+                ))
             }
             image::ImageFormat::WebP => {
-                let decoder =
+                let mut decoder =
                     image::codecs::webp::WebPDecoder::new(cursor()).map_err(|e| e.to_string())?;
                 if !decoder.has_animation() {
                     return Ok(0);
                 }
-                Ok(pump(decoder.into_frames(), target, room, emit))
+                let orientation = orientation_of(&mut decoder);
+                Ok(pump(decoder.into_frames(), orientation, target, room, emit))
             }
             image::ImageFormat::Png => {
-                let decoder =
+                let mut decoder =
                     image::codecs::png::PngDecoder::new(cursor()).map_err(|e| e.to_string())?;
                 if !decoder.is_apng().map_err(|e| e.to_string())? {
                     return Ok(0);
                 }
+                let orientation = orientation_of(&mut decoder);
                 let apng = decoder.apng().map_err(|e| e.to_string())?;
-                Ok(pump(apng.into_frames(), target, room, emit))
+                Ok(pump(apng.into_frames(), orientation, target, room, emit))
             }
             other => Err(format!("{other:?} has no frames")),
         },
     }
 }
 
-/// Drain an [`image::Frames`] into `emit`, scaling each frame to the pane.
+/// Drain an [`image::Frames`] into `emit`, scaling each frame to the pane and
+/// turning it by the file's `orientation` ([`upright`]).
 ///
 /// The frames arrive already composited — the `image` crate's decoders apply a
 /// GIF's disposal method and an APNG's blend op for us — so what goes out is a
 /// full canvas per frame and the pane has nothing to compose.
 fn pump(
     frames: image::Frames<'_>,
+    orientation: raw::Orientation,
     target: (u32, u32),
     room: &mut impl FnMut() -> bool,
     emit: &mut impl FnMut(u32, Rgba) -> bool,
@@ -711,7 +731,11 @@ fn pump(
         // Read before the buffer is taken: `into_buffer` consumes the frame.
         let (numer, denom) = frame.delay().numer_denom_ms();
         let ms = numer.checked_div(denom).unwrap_or(0);
-        let image = scale_dynamic(image::DynamicImage::ImageRgba8(frame.into_buffer()), target);
+        let image = upright(
+            image::DynamicImage::ImageRgba8(frame.into_buffer()),
+            orientation,
+            target,
+        );
         sent += 1;
         if !emit(frame_delay_ms(ms), image) {
             break;
@@ -758,10 +782,6 @@ pub(crate) fn decode_file(path: &Path, target: (u32, u32)) -> Result<Rgba, Strin
 ///
 /// Only the preview is read, never the file whole: a 25 MB CR2's picture is
 /// two of those megabytes, and the grid asks for a screenful at once.
-///
-/// **Fitted before it is turned**, as a portrait video's poster is: the
-/// upright picture's size is fitted to the pane, the stored one is scaled to
-/// that size on its side, and only the small result is turned.
 fn decode_raw(path: &Path, target: (u32, u32)) -> Option<Rgba> {
     if !raw::is_raw_extension(path) {
         return None;
@@ -780,18 +800,54 @@ fn decode_raw(path: &Path, target: (u32, u32)) -> Option<Rgba> {
     let image = image::load_from_memory_with_format(&preview.jpeg, image::ImageFormat::Jpeg)
         .inspect_err(|e| log::debug!("{}: its preview will not decode: {e}", path.display()))
         .ok()?;
-    let orientation = preview.orientation();
+    Some(upright(image, preview.orientation(), target))
+}
+
+/// A decoded still, fitted to `target` and turned the way `orientation` says:
+/// the one place a RAW's preview, a JPEG, a WebP, a PNG and every frame of a
+/// loop are turned, so the pane, the grid and the shared cache all get the
+/// same picture the same way up.
+///
+/// **Fitted before it is turned**, as a portrait video's poster is: the
+/// upright picture's size is fitted to the pane, the stored one is scaled to
+/// that size on its side, and only the small result is turned.
+fn upright(image: image::DynamicImage, orientation: raw::Orientation, target: (u32, u32)) -> Rgba {
     let stored = if orientation.swaps_axes() {
         (target.1, target.0)
     } else {
         target
     };
     let (rotation, mirrored) = orientation.turn();
-    Some(rotate_rgba(
-        scale_dynamic(image, stored),
-        rotation,
-        mirrored,
-    ))
+    rotate_rgba(scale_dynamic(image, stored), rotation, mirrored)
+}
+
+/// The EXIF orientation an `image` decoder found, as [`raw::Orientation`].
+///
+/// The `image` crate reads it for the formats it can: JPEG's `APP1`, WebP's
+/// `EXIF` chunk and PNG's `eXIf` (when it comes before the pixels, where the
+/// spec puts it), out of the header the decoder has parsed anyway. GIF has
+/// nowhere to say one. One the decoder cannot read is upright, as one that is
+/// not there is.
+fn orientation_of(decoder: &mut impl image::ImageDecoder) -> raw::Orientation {
+    decoder
+        .orientation()
+        .map(|o| raw::Orientation::from_exif(u16::from(o.to_exif())))
+        .unwrap_or_default()
+}
+
+/// What [`image::load_from_memory`] does, keeping the orientation the
+/// decoder read on the way: guess the format from the bytes, refuse a picture
+/// bigger than the default limits allow, decode.
+fn decode_with_orientation(
+    bytes: &[u8],
+) -> image::ImageResult<(image::DynamicImage, raw::Orientation)> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()?
+        .into_decoder()?;
+    let orientation = orientation_of(&mut decoder);
+    image::Limits::default().reserve(decoder.total_bytes())?;
+    Ok((image::DynamicImage::from_decoder(decoder)?, orientation))
 }
 
 /// A failed decode's message, unless the file is a camera RAW: then the
@@ -820,10 +876,13 @@ fn read_source(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| e.to_string())
 }
 
-/// The still, out of bytes already read.
+/// The still, out of bytes already read, upright by its own EXIF where the
+/// `image` crate decodes it ([`orientation_of`]). The FFmpeg branch is turned
+/// by the stream's display matrix ([`ffmpeg_frames`]) and by nothing here, so
+/// nothing is turned twice.
 fn decode_bytes(path: &Path, bytes: &[u8], target: (u32, u32)) -> Result<Rgba, String> {
-    match image::load_from_memory(bytes) {
-        Ok(image) => Ok(scale_dynamic(image, target)),
+    match decode_with_orientation(bytes) {
+        Ok((image, orientation)) => Ok(upright(image, orientation, target)),
         Err(first) => {
             // An SVG, where the platform draws one itself (macOS and
             // Windows, whose FFmpeg has no librsvg; on Linux this says
@@ -1193,11 +1252,16 @@ fn is_translucent(pixels: &[u8]) -> bool {
 /// yazi, delightviewer, another delightfile — never sees half a JPEG. Every
 /// failure is silent past a debug line: this is a favour, and a favour that
 /// fails must not become an error the user has to read.
+///
+/// An entry already there is left alone unless the cache will not hand it
+/// out — empty, or a thumbnail delightfile wrote on its side before it
+/// honoured EXIF orientation (`df_core::preview::cache`'s "…but not always
+/// upright") — and then this upright one replaces it.
 fn write_thumb(path: &Path, width: u32, height: u32, pixels: &[u8]) {
     let Some(target) = store_thumb(path, STILL_SKIP) else {
         return;
     };
-    if target.exists() {
+    if target.exists() && cached_thumb(path).is_some() {
         return;
     }
     let (tw, th) = fit(width, height, (THUMB_MAX_SIDE, THUMB_MAX_SIDE));
@@ -1888,6 +1952,381 @@ mod tests {
             );
             assert_eq!(turned.pixels, expected.into_raw(), "{value}");
         }
+    }
+
+    /// A picture `w` wide and `h` tall in four quadrants of four colours, so
+    /// every one of the eight orientations can be read back off it.
+    fn quadrants(w: u32, h: u32) -> image::RgbaImage {
+        image::RgbaImage::from_fn(w, h, |x, y| {
+            image::Rgba(match (x < w / 2, y < h / 2) {
+                (true, true) => [230, 20, 20, 255],
+                (false, true) => [20, 20, 230, 255],
+                (true, false) => [20, 200, 20, 255],
+                (false, false) => [240, 240, 240, 255],
+            })
+        })
+    }
+
+    /// Is `image` [`quadrants`], at its own size: red top left, blue top
+    /// right, green bottom left, white bottom right?
+    fn upright_quadrants(image: &Rgba) -> Result<(), String> {
+        let (w, h) = (image.width, image.height);
+        let probes = [
+            ("top left", w / 4, h / 4, [230, 20, 20]),
+            ("top right", w * 3 / 4, h / 4, [20, 20, 230]),
+            ("bottom left", w / 4, h * 3 / 4, [20, 200, 20]),
+            ("bottom right", w * 3 / 4, h * 3 / 4, [240, 240, 240]),
+        ];
+        for (corner, x, y, want) in probes {
+            let got = pixel(image, x, y);
+            let near = (0..3).all(|c| got[c].abs_diff(want[c]) < 40);
+            if !near {
+                return Err(format!("{corner} is {got:?}, not {want:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The pixels a camera stores for an `upright` picture it tags with EXIF
+    /// orientation `value`: the inverse turn, made with the `image` crate's
+    /// own `apply_orientation` so the fixture does not share code with what
+    /// it tests. Every orientation is its own inverse but the two quarter
+    /// turns, which undo each other.
+    fn stored_for(upright: &image::RgbaImage, value: u8) -> image::DynamicImage {
+        let inverse = match value {
+            6 => 8,
+            8 => 6,
+            other => other,
+        };
+        let mut stored = image::DynamicImage::ImageRgba8(upright.clone());
+        stored.apply_orientation(
+            image::metadata::Orientation::from_exif(inverse).expect("an orientation"),
+        );
+        stored
+    }
+
+    /// An EXIF block — the TIFF stream after `Exif\0\0` — whose IFD0 holds
+    /// one tag, the orientation, big-endian as Canon writes it.
+    fn exif_block(value: u16) -> Vec<u8> {
+        let mut tiff = b"MM\x00\x2a".to_vec();
+        tiff.extend_from_slice(&8u32.to_be_bytes());
+        tiff.extend_from_slice(&1u16.to_be_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_be_bytes());
+        tiff.extend_from_slice(&3u16.to_be_bytes());
+        tiff.extend_from_slice(&1u32.to_be_bytes());
+        tiff.extend_from_slice(&value.to_be_bytes());
+        tiff.extend_from_slice(&[0, 0]);
+        tiff.extend_from_slice(&0u32.to_be_bytes());
+        tiff
+    }
+
+    /// `jpeg` with an `APP1` EXIF segment saying `value` put in after its SOI,
+    /// where a camera puts it.
+    fn with_exif(jpeg: &[u8], value: u16) -> Vec<u8> {
+        let tiff = exif_block(value);
+        let mut app1 = vec![0xff, 0xe1];
+        app1.extend_from_slice(&((2 + 6 + tiff.len()) as u16).to_be_bytes());
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(&tiff);
+        let mut out = jpeg[..2].to_vec();
+        out.extend_from_slice(&app1);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    fn encode_jpeg(image: &image::DynamicImage) -> Vec<u8> {
+        let mut jpeg = Vec::new();
+        image
+            .to_rgb8()
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .expect("encode");
+        jpeg
+    }
+
+    /// **A JPEG is shown the way its EXIF says**, all eight orientations,
+    /// through [`decode_file`] — the call the pane's thumbnail, the grid's
+    /// tiles and the full decode all go through — at the pane's size and at a
+    /// tile's: upright, and fitted as the upright picture.
+    #[test]
+    fn every_exif_orientation_comes_out_upright_at_pane_and_tile_sizes() {
+        let dir = df_core::test_support::TempTree::new("decode-exif");
+        let upright = quadrants(400, 600);
+        let tile = (crate::grid::TILE_WIDTH * 2.0) as u32;
+        let sizes = [
+            ("pane", (450, 300), (200, 300)),
+            ("tile", (tile, tile), fit(400, 600, (tile, tile))),
+            ("roomy", (2000, 2000), (400, 600)),
+        ];
+        for value in 1..=8u8 {
+            let stored = stored_for(&upright, value);
+            let swapped = value >= 5;
+            assert_eq!(
+                (stored.width(), stored.height()),
+                if swapped { (600, 400) } else { (400, 600) },
+                "{value}: the fixture is stored as a camera stores it"
+            );
+            let jpeg = with_exif(&encode_jpeg(&stored), u16::from(value));
+            let path = dir.file(format!("IMG_{value}.JPG"), &jpeg);
+            for (label, target, want) in sizes {
+                let decoded = decode_file(&path, target).expect("decode");
+                assert_eq!(
+                    (decoded.width, decoded.height),
+                    want,
+                    "{value} at the {label}'s size"
+                );
+                if let Err(e) = upright_quadrants(&decoded) {
+                    panic!("{value} at the {label}'s size: {e}");
+                }
+            }
+        }
+    }
+
+    /// A JPEG with no EXIF is the pixels as stored, at the size stored —
+    /// landscape stays landscape — and so is one whose tag says 1.
+    #[test]
+    fn a_jpeg_without_exif_is_left_as_it_is() {
+        let dir = df_core::test_support::TempTree::new("decode-exif-bare");
+        let picture = image::DynamicImage::ImageRgba8(quadrants(600, 400));
+        let bare = dir.file("bare.jpg", &encode_jpeg(&picture));
+        let tagged = dir.file("one.jpg", &with_exif(&encode_jpeg(&picture), 1));
+        for path in [bare, tagged] {
+            let decoded = decode_file(&path, (300, 300)).expect("decode");
+            assert_eq!((decoded.width, decoded.height), (300, 200));
+            upright_quadrants(&decoded).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        }
+    }
+
+    /// The `image` crate reads an orientation out of a PNG's `eXIf` and a
+    /// WebP's `EXIF` chunk too, and those are turned the same way.
+    #[test]
+    fn a_png_or_webps_exif_orientation_is_honoured() {
+        use image::ImageEncoder;
+        let dir = df_core::test_support::TempTree::new("decode-exif-png");
+        let upright = quadrants(40, 60);
+        let stored = stored_for(&upright, 6).to_rgba8();
+        let mut png = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+        encoder
+            .set_exif_metadata(exif_block(6))
+            .expect("PNG takes EXIF");
+        encoder
+            .write_image(&stored, 60, 40, image::ExtendedColorType::Rgba8)
+            .expect("encode");
+        let mut webp = Vec::new();
+        let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut webp);
+        encoder
+            .set_exif_metadata(exif_block(6))
+            .expect("WebP takes EXIF");
+        encoder
+            .write_image(&stored, 60, 40, image::ExtendedColorType::Rgba8)
+            .expect("encode");
+        for (name, bytes) in [("turned.png", png), ("turned.webp", webp)] {
+            let path = dir.file(name, &bytes);
+            let decoded = decode_file(&path, (100, 100)).expect("decode");
+            assert_eq!((decoded.width, decoded.height), (40, 60), "{name}");
+            upright_quadrants(&decoded).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
+
+    /// The worker, with the shared cache holding a thumbnail delightfile
+    /// wrote before it honoured EXIF: the landscape the portrait JPEG is
+    /// stored as. df-core does not hand it out, so the plan stores; the
+    /// pane's picture is upright; and the entry is replaced by an upright one
+    /// rather than left for the next visit, or yazi, to show on its side.
+    #[test]
+    fn a_thumbnail_on_its_side_is_replaced_by_an_upright_one() {
+        let dir = df_core::test_support::TempTree::new("decode-exif-stale");
+        let upright = quadrants(400, 600);
+        let path = dir.file(
+            "IMG_0005.JPG",
+            &with_exif(&encode_jpeg(&stored_for(&upright, 8)), 8),
+        );
+        let Some(entry) = store_thumb(&path, STILL_SKIP) else {
+            eprintln!("skipped: no writable temp dir");
+            return;
+        };
+        // What the old write-back made: the stored pixels, fitted, no EXIF.
+        let sideways =
+            stored_for(&upright, 8).resize_exact(300, 200, image::imageops::FilterType::Triangle);
+        std::fs::write(&entry, encode_jpeg(&sideways)).expect("write the stale entry");
+
+        let cached = cached_thumb(&path);
+        let plan = plan(&PreviewKind::Image, cached.is_some());
+        let (tx, rx) = unbounded();
+        let state = AtomicU64::new(11);
+        run(
+            Job {
+                token: PreviewToken(11),
+                path: path.clone(),
+                target: (200, 200),
+                thumb: cached.clone(),
+                full: plan.full,
+                store: plan.store,
+            },
+            &tx,
+            &state,
+            &df_core::fs::no_notifier(),
+        );
+        let decoded: Vec<Decoded> = rx.try_iter().collect();
+        let rewritten = image::ImageReader::open(&entry)
+            .and_then(|r| r.with_guessed_format())
+            .map(|r| r.into_dimensions());
+        let _ = std::fs::remove_file(&entry);
+
+        assert_eq!(cached, None, "the sideways entry is not handed out");
+        assert!(plan.store, "so the decode writes one back");
+        assert!(
+            decoded.iter().all(|d| d.stage != Stage::Thumb),
+            "nothing sideways was drawn as the placeholder"
+        );
+        let full = decoded
+            .iter()
+            .find(|d| d.stage == Stage::Full)
+            .expect("the full picture");
+        let Ok(Some(image)) = &full.result else {
+            panic!("the JPEG did not decode");
+        };
+        assert_eq!(image.size, [133, 200], "upright, fitted");
+        let Ok(Ok(size)) = rewritten else {
+            panic!("the entry is gone or unreadable");
+        };
+        assert_eq!(size, (133, 200), "the entry is now the upright picture");
+    }
+
+    /// Real JPEGs, no window (`DF_JPEG_DIR`): every `.jpg` in the directory
+    /// decodes through [`decode_file`] at the pane's and a tile's size to the
+    /// fit of the size `exiftool` says it is shown at — its stored size,
+    /// turned when its orientation is 5–8. With `DF_JPEG_OUT`, the first two
+    /// portraits are written there to be looked at. Also times what the
+    /// grid's cache check costs on these files ([`raw::jpeg_head`]).
+    ///
+    /// ```text
+    /// DF_JPEG_DIR=… DF_JPEG_OUT=… \
+    ///     cargo test -p df-app real_jpegs -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "needs DF_JPEG_DIR and exiftool"]
+    fn real_jpegs_decode_upright() {
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+
+        let Some(dir) = std::env::var_os("DF_JPEG_DIR").map(PathBuf::from) else {
+            eprintln!("SKIP: DF_JPEG_DIR is not set");
+            return;
+        };
+        let out = std::env::var_os("DF_JPEG_OUT").map(PathBuf::from);
+        let listed = std::process::Command::new("exiftool")
+            .args(["-n", "-T", "-FileName", "-ImageWidth", "-ImageHeight"])
+            .args(["-Orientation", "-ext", "jpg", "-ext", "jpeg"])
+            .arg(&dir)
+            .output();
+        let Ok(listed) = listed else {
+            eprintln!("SKIP: no exiftool");
+            return;
+        };
+        // name → (stored width, stored height, orientation)
+        let shown: HashMap<String, (u32, u32, u32)> = String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .filter_map(|line| {
+                let fields: Vec<&str> = line.split('\t').collect();
+                let [name, w, h, o] = fields[..] else {
+                    return None;
+                };
+                Some((
+                    name.to_string(),
+                    (w.parse().ok()?, h.parse().ok()?, o.parse().unwrap_or(1)),
+                ))
+            })
+            .collect();
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .expect("DF_JPEG_DIR")
+            .filter_map(|e| Some(e.ok()?.path()))
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg"))
+            })
+            .collect();
+        files.sort();
+        assert!(!files.is_empty(), "no JPEGs in {}", dir.display());
+
+        let pane = (1600, 1600);
+        let tile = (
+            (crate::grid::TILE_WIDTH * 2.0) as u32,
+            (crate::grid::TILE_WIDTH * 2.0) as u32,
+        );
+        let mut head_times = Vec::new();
+        let mut tile_times = Vec::new();
+        let mut portraits = 0usize;
+        for path in &files {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let &(w, h, orientation) = shown
+                .get(&name)
+                .unwrap_or_else(|| panic!("{name}: exiftool said nothing"));
+            let upright = if (5..=8).contains(&orientation) {
+                (h, w)
+            } else {
+                (w, h)
+            };
+
+            let started = Instant::now();
+            let head = raw::jpeg_head(path);
+            head_times.push(started.elapsed());
+            let head = head.unwrap_or_else(|| panic!("{name}: no JPEG header"));
+            assert_eq!((head.width, head.height), (w, h), "{name}: stored size");
+            assert_eq!(head.upright(), upright, "{name}: orientation {orientation}");
+
+            let decoded = decode_file(path, pane).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(
+                (decoded.width, decoded.height),
+                fit(upright.0, upright.1, pane),
+                "{name}: orientation {orientation}"
+            );
+            let started = Instant::now();
+            let tiled = decode_file(path, tile).unwrap_or_else(|e| panic!("{name}: {e}"));
+            tile_times.push(started.elapsed());
+            assert_eq!(
+                (tiled.width, tiled.height),
+                fit(upright.0, upright.1, tile),
+                "{name}: orientation {orientation}"
+            );
+
+            let tall = decoded.height > decoded.width;
+            eprintln!(
+                "{name}: orientation {orientation}, stored {w}×{h}, pane {}×{}",
+                decoded.width, decoded.height
+            );
+            if let (Some(out), true) = (&out, tall && portraits < 2) {
+                portraits += 1;
+                let _ = std::fs::create_dir_all(out);
+                let target = out.join(format!("{name}.upright.jpg"));
+                let rgba =
+                    image::RgbaImage::from_raw(decoded.width, decoded.height, decoded.pixels)
+                        .expect("a whole picture");
+                image::DynamicImage::ImageRgba8(rgba)
+                    .to_rgb8()
+                    .save(&target)
+                    .expect("write");
+                eprintln!("wrote {}", target.display());
+            }
+        }
+        let summary = |label: &str, times: &[Duration]| {
+            let total: Duration = times.iter().sum();
+            let max = times.iter().max().copied().unwrap_or_default();
+            eprintln!(
+                "{label}: {} files, mean {:?}, max {max:?}",
+                times.len(),
+                total / times.len().max(1) as u32,
+            );
+        };
+        summary("read the JPEG header", &head_times);
+        summary("decode for a grid tile", &tile_times);
     }
 
     /// Real RAWs, no window (`DF_RAW_DIR`): every RAW in the directory decodes

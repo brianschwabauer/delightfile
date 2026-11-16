@@ -795,6 +795,119 @@ fn tiff_orientation(tiff: &[u8]) -> Option<Orientation> {
     })
 }
 
+// ── A JPEG on disk, by its header alone ─────────────────────────────────────
+
+/// What the segments ahead of a JPEG's frame header say about its picture:
+/// the size it is stored at, and which way up its EXIF says that goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JpegHead {
+    pub width: u32,
+    pub height: u32,
+    /// [`Orientation::Normal`] for a JPEG with no EXIF block, or one whose
+    /// block has no orientation tag.
+    pub orientation: Orientation,
+}
+
+impl JpegHead {
+    /// The size it is shown at, once turned.
+    pub fn upright(&self) -> (u32, u32) {
+        if self.orientation.swaps_axes() {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        }
+    }
+}
+
+/// How much of an `APP1` segment [`jpeg_head`] reads for the orientation.
+///
+/// The tag sits in IFD0, which every writer puts straight after the TIFF
+/// header, eight bytes in; the rest of the segment is the Exif IFD, the maker
+/// notes and the camera's own thumbnail, up to 64 KB of things this does not
+/// ask about. An IFD0 that starts past this reads as no orientation.
+const EXIF_LOOK: usize = 4096;
+
+/// The [`JpegHead`] of the file at `path`, read from its header and nothing
+/// after it: a few small reads, one per segment ahead of the frame header,
+/// and the front of the EXIF block. `None` for a file that is not a JPEG, and
+/// for one whose header the walk cannot get through to a frame header.
+///
+/// The marker walk is [`exif_orientation`]'s, over the file rather than over
+/// bytes in memory, because this is asked on the grid's path, of files the
+/// grid is not otherwise going to open.
+pub fn jpeg_head(path: &Path) -> Option<JpegHead> {
+    // A FIFO blocks in `open` (see [`preview`]).
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if read_at(&mut file, 0, 2).ok()? != [0xff, 0xd8] {
+        return None;
+    }
+    let mut orientation = None;
+    let mut at = 2u64;
+    for _ in 0..MAX_SEGMENTS {
+        if past_end(at, 4, len) {
+            return None;
+        }
+        let head = read_at(&mut file, at, 4).ok()?;
+        if head[0] != 0xff {
+            return None;
+        }
+        let marker = head[1];
+        match marker {
+            // A fill byte before the marker proper.
+            0xff => {
+                at += 1;
+                continue;
+            }
+            // The markers that stand alone, with no length after them.
+            0x01 | 0xd0..=0xd8 => {
+                at += 2;
+                continue;
+            }
+            // A scan or the end of the image with no frame header first.
+            0xd9 | 0xda => return None,
+            _ => {}
+        }
+        let length = u64::from(u16::from_be_bytes([head[2], head[3]]));
+        if length < 2 {
+            return None;
+        }
+        let body = at + 4;
+        match marker {
+            // Every SOFn: precision, then the height, then the width.
+            0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => {
+                if length < 7 || past_end(body, 5, len) {
+                    return None;
+                }
+                let frame = read_at(&mut file, body, 5).ok()?;
+                let height = u32::from(u16::from_be_bytes([frame[1], frame[2]]));
+                let width = u32::from(u16::from_be_bytes([frame[3], frame[4]]));
+                return (width > 0 && height > 0).then(|| JpegHead {
+                    width,
+                    height,
+                    orientation: orientation.unwrap_or_default(),
+                });
+            }
+            // The first EXIF block is the one, as in [`exif_orientation`].
+            0xe1 if orientation.is_none() => {
+                let look = (length - 2)
+                    .min(EXIF_LOOK as u64)
+                    .min(len.saturating_sub(body));
+                let exif = read_at(&mut file, body, look as usize).ok()?;
+                if let Some(tiff) = exif.strip_prefix(b"Exif\0\0") {
+                    orientation = Some(tiff_orientation(tiff).unwrap_or_default());
+                }
+            }
+            _ => {}
+        }
+        at = at.saturating_add(2 + length);
+    }
+    None
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1301,5 +1414,55 @@ pub(crate) mod tests {
 
         let (_dir, path) = written("shot.pef", &bytes);
         assert_eq!(found(&path).jpeg, picture);
+    }
+
+    /// A JPEG's header, read off the disk: the stored size from its frame
+    /// header and the orientation from its EXIF, all eight of them, and the
+    /// upright size that makes.
+    #[test]
+    fn a_jpegs_head_gives_its_stored_size_and_its_orientation() {
+        let tree = TempTree::new("raw-head");
+        for value in 1..=8u16 {
+            let path = tree.file(
+                format!("{value}.jpg"),
+                &jpeg_with_orientation(60, 40, 2000, value),
+            );
+            let head = jpeg_head(&path).expect("a JPEG");
+            assert_eq!((head.width, head.height), (60, 40), "{value}");
+            assert_eq!(head.orientation, Orientation::from_exif(value), "{value}");
+            let upright = if value >= 5 { (40, 60) } else { (60, 40) };
+            assert_eq!(head.upright(), upright, "{value}");
+        }
+
+        // No EXIF at all is upright as stored.
+        let bare = tree.file("bare.jpg", &jpeg(60, 40, 500));
+        assert_eq!(
+            jpeg_head(&bare),
+            Some(JpegHead {
+                width: 60,
+                height: 40,
+                orientation: Orientation::Normal
+            })
+        );
+
+        // An EXIF block behind a fat segment the walk steps over without
+        // reading — a 60 KB APP2, as an ICC profile is.
+        let mut fat = jpeg_with_orientation(60, 40, 2000, 6);
+        let mut app2 = vec![0xff, 0xe2];
+        app2.extend_from_slice(&60_000u16.to_be_bytes());
+        app2.resize(2 + 60_000, 0x11);
+        fat.splice(2..2, app2);
+        let fat = tree.file("fat.jpg", &fat);
+        let head = jpeg_head(&fat).expect("a JPEG");
+        assert_eq!(head.orientation, Orientation::Rotate90);
+        assert_eq!((head.width, head.height), (60, 40));
+
+        // Not a JPEG, a JPEG cut off before its frame header, and nothing.
+        let png = tree.file("not.jpg", b"\x89PNG\r\n\x1a\n");
+        assert_eq!(jpeg_head(&png), None);
+        let cut = jpeg_with_orientation(60, 40, 2000, 6);
+        let cut = tree.file("cut.jpg", &cut[..40]);
+        assert_eq!(jpeg_head(&cut), None);
+        assert_eq!(jpeg_head(&tree.path().join("missing.jpg")), None);
     }
 }
