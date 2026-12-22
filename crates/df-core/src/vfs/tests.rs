@@ -1015,29 +1015,29 @@ fn replay_service(dir: &TempDir, bytes: &[u8]) -> Option<Service> {
     ))
 }
 
-/// The `sftp_replay` example, where `cargo test` builds it: `examples/`
-/// beside the directory this test binary is in (`deps/`).
+/// The `sftp_replay` example, where `cargo test` builds it: `examples/` in
+/// the profile's directory (`target/debug`). This test binary is somewhere
+/// under that, in `deps/` or, from cargo 1.100, a few levels down in `build/`.
 #[cfg(windows)]
 fn replay_program() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let program = exe
-        .parent()?
-        .parent()?
-        .join("examples")
-        .join("sftp_replay.exe");
-    if program.is_file() {
-        return Some(program);
+        .ancestors()
+        .map(|dir| dir.join("examples").join("sftp_replay.exe"))
+        .find(|program| program.is_file());
+    if program.is_some() {
+        return program;
     }
     // A runner's `cargo test` always builds it, so there a missing one is a
     // broken build, not a reason to skip.
     assert!(
         std::env::var_os("CI").is_none(),
-        "{} was not built",
-        program.display()
+        "no examples/sftp_replay.exe above {}",
+        exe.display()
     );
     eprintln!(
-        "skipping: {} was not built (cargo test builds it; --lib does not)",
-        program.display()
+        "skipping: no examples/sftp_replay.exe above {} (cargo test builds it; --lib does not)",
+        exe.display()
     );
     None
 }
