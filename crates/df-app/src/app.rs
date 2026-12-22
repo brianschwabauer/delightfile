@@ -8195,8 +8195,6 @@ impl App {
                 choice: Choice::Run(binding.command),
             });
         }
-        // The commands a person has actually used, first.
-        finder::by_recency(&mut rows, &self.mru);
         // "Empty trash", which is reachable only while the trash is on screen
         // and therefore has no chord to be found under: a key bound to
         // "destroy everything I have deleted" is a key somebody presses by
@@ -8261,6 +8259,8 @@ impl App {
                 });
             }
         }
+        // Every command is here. What a person has used comes first.
+        finder::in_order(&mut rows, &self.mru);
         // The view toggle, which has no registry row to be found under — see
         // `Choice::ToggleView`.
         rows.push(finder::Row {
@@ -20119,6 +20119,7 @@ impl App {
                 help,
                 *total,
                 filter,
+                pointer.at,
                 &self.hovers,
                 &self.ripples,
             );
@@ -26421,12 +26422,8 @@ mod tests {
         } else {
             "ctrl"
         };
-        let keys = row.keys.to_lowercase();
-        assert!(
-            keys.contains(ctrl) && keys.contains("enter"),
-            "{}",
-            row.keys
-        );
+        let keys = row.keys.join(" ").to_lowercase();
+        assert!(keys.contains(ctrl) && keys.contains("enter"), "{keys}");
     }
 
     // ── The one carried set: `y`, `x`, `b`, `B`, `X` and the tray ──────────

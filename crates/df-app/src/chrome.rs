@@ -3167,12 +3167,15 @@ pub const HELP_ROW: f32 = 20.0;
 /// ragged mess, and the widest chord in the shipped table (`Ctrl+Shift+z`) fits
 /// inside this.
 ///
-/// It is the *legend* that sets the number, though, not the chords: a legend
-/// row spends [`LEGEND_SWATCH`] and its gap on the mark itself before the word
-/// for it starts, and `faint green dot` after that lane is the longest thing
-/// this column ever carries. One column for both, because the meanings and the
-/// descriptions have to start at the same x or the sheet reads as two sheets.
-const HELP_KEYS_COLUMN: f32 = 119.0;
+/// It holds two chords with an `or` between them, which is as many as the
+/// shipped table gives most things; a row with more pushes its own description
+/// along. The legend's marks go in the same column, because the meanings and
+/// the descriptions have to start at the same x or the sheet reads as two
+/// sheets.
+const HELP_KEYS_COLUMN: f32 = 164.0;
+
+/// The air on each side of the `or` between two ways of pressing one thing.
+const HELP_OR_GAP: f32 = 5.0;
 
 /// The legend's swatch column: where the mark itself is drawn, left of the word
 /// for it.
@@ -3282,8 +3285,8 @@ pub fn help_band(rect: egui::Rect, lines: usize) -> Option<egui::Rect> {
 ///
 /// Deliberately plain (`ui-anti-slop`: no gratuitous chrome). This is a
 /// reference sheet — it is read, not admired — so it is a card, a heading per
-/// group, and three columns: what to press, what it does, and the id to write in
-/// `keymap.toml` if you want to change it.
+/// group, and two columns: what to press and what it does. The row being looked
+/// at adds the id to write in `keymap.toml` to change it.
 /// `filter` is what the sheet is narrowed by, drawn in the heading. It used to
 /// be typed into the top row, which this card is painted *over*: the one thing
 /// on screen that was changing under the fingers was the one thing behind the
@@ -3297,6 +3300,7 @@ pub fn help_overlay(
     help: &Help,
     total: usize,
     filter: crate::help::Filter<'_>,
+    pointer: Option<egui::Pos2>,
     hovers: &Hovers<Control>,
     ripples: &Ripples<Control>,
 ) {
@@ -3320,7 +3324,7 @@ pub fn help_overlay(
         palette.text,
     );
     let count = if shown == total {
-        format!("{total} bindings")
+        format!("{total} commands")
     } else {
         format!("{shown} of {total}")
     };
@@ -3422,35 +3426,53 @@ pub fn help_overlay(
                 if index == help.cursor {
                     painter.rect_filled(row, CARD_ROW_RADIUS, palette.surface1);
                 }
-                key_caps(
-                    &painter,
-                    row.left() + PAD_X / 2.0,
-                    row.center().y,
-                    &binding.keys,
-                    key_font(FONT - 1.0),
-                    crate::theme::ink(palette, palette.yellow),
-                    key_cap_fill(palette),
-                );
-                let description_left = row.left() + PAD_X + HELP_KEYS_COLUMN;
-                let id_galley = painter.layout_no_wrap(
-                    binding.id.clone(),
-                    egui::FontId::proportional(FONT - 1.0),
-                    palette.faint,
-                );
-                painter.galley(
-                    egui::pos2(
-                        row.right() - PAD_X - id_galley.size().x,
-                        row.center().y - id_galley.size().y / 2.0,
-                    ),
-                    id_galley.clone(),
-                    palette.faint,
-                );
+                // Every way of pressing it, with a word between them: caps side
+                // by side are keys pressed one after the other.
+                let mut x = row.left() + PAD_X / 2.0;
+                for (n, keys) in binding.keys.iter().enumerate() {
+                    if n > 0 {
+                        let font = egui::FontId::proportional(FONT - 1.0);
+                        painter.text(
+                            egui::pos2(x + HELP_OR_GAP, row.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            "or",
+                            font.clone(),
+                            palette.faint,
+                        );
+                        x += HELP_OR_GAP * 2.0 + text_width(&painter, "or", font);
+                    }
+                    x += key_caps(
+                        &painter,
+                        x,
+                        row.center().y,
+                        keys,
+                        key_font(FONT - 1.0),
+                        crate::theme::ink(palette, palette.yellow),
+                        key_cap_fill(palette),
+                    );
+                }
+                let description_left = (row.left() + PAD_X + HELP_KEYS_COLUMN).max(x + GAP);
+                let mut right = row.right() - PAD_X;
+                let looked_at = index == help.cursor || pointer.is_some_and(|p| row.contains(p));
+                if binding.shows_id(looked_at, query) {
+                    let font = egui::FontId::proportional(FONT - 1.0);
+                    let ink = if index == help.cursor {
+                        palette.subtext0
+                    } else {
+                        palette.faint
+                    };
+                    let id = painter.layout_no_wrap(binding.id.clone(), font, ink);
+                    let size = id.size();
+                    right -= size.x;
+                    painter.galley(egui::pos2(right, row.center().y - size.y / 2.0), id, ink);
+                    right -= GAP;
+                }
                 truncated(
                     &painter,
                     egui::pos2(description_left, row.center().y),
                     &binding.description,
                     palette.subtext0,
-                    (row.right() - PAD_X - id_galley.size().x - GAP - description_left).max(0.0),
+                    (right - description_left).max(0.0),
                 );
             }
             // A legend entry, in a binding's geometry: the mark where the keys
@@ -3652,7 +3674,13 @@ pub enum Icon {
 pub const ICON_BUTTON: f32 = CARD_ROW;
 
 /// Draw `icon` centred on `center`, `size` points across, in `ink`.
-pub fn paint_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, icon: Icon, ink: egui::Color32) {
+pub fn paint_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    size: f32,
+    icon: Icon,
+    ink: egui::Color32,
+) {
     use egui::{pos2, vec2, Shape, Stroke};
     let h = size / 2.0;
     let stroke = Stroke::new((size / 9.0).max(1.2), ink);
@@ -3695,8 +3723,8 @@ pub fn paint_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, icon: 
             let r = h * 0.7;
             let points: Vec<egui::Pos2> = (0..=24)
                 .map(|i| {
-                    let a = -0.25 * std::f32::consts::PI
-                        - i as f32 / 24.0 * 1.5 * std::f32::consts::PI;
+                    let a =
+                        -0.25 * std::f32::consts::PI - i as f32 / 24.0 * 1.5 * std::f32::consts::PI;
                     pos2(center.x + r * a.cos(), center.y + r * a.sin())
                 })
                 .collect();
@@ -3716,7 +3744,13 @@ pub fn paint_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, icon: 
         Icon::Reveal => {
             // A folder's outline with an arrow going in.
             painter.add(Shape::line(
-                vec![at(-0.2, -0.55), at(-0.8, -0.55), at(-0.8, 0.7), at(0.8, 0.7), at(0.8, 0.1)],
+                vec![
+                    at(-0.2, -0.55),
+                    at(-0.8, -0.55),
+                    at(-0.8, 0.7),
+                    at(0.8, 0.7),
+                    at(0.8, 0.1),
+                ],
                 stroke,
             ));
             painter.line_segment([at(-0.15, 0.15), at(0.75, -0.75)], stroke);
@@ -3800,7 +3834,9 @@ const KEY_CAP_LIFT: f32 = 5.0;
 /// it reads on a card, on a highlighted row and on either side of the theme
 /// without a colour of its own (`delightvideo`'s `TEXT` at 9%).
 pub fn key_cap_fill(palette: &crate::theme::Palette) -> egui::Color32 {
-    palette.text.gamma_multiply(if palette.light { 0.08 } else { 0.10 })
+    palette
+        .text
+        .gamma_multiply(if palette.light { 0.08 } else { 0.10 })
 }
 
 /// Where each cap of `keys` goes, its left edge at `left` and centred on `y`:
@@ -5576,6 +5612,7 @@ mod tests {
                 &help,
                 all.len(),
                 filter("", None),
+                None,
                 &Hovers::new(),
                 &Ripples::new(),
             );
@@ -5587,6 +5624,7 @@ mod tests {
                 &help,
                 all.len(),
                 filter("so", Some(1)),
+                None,
                 &Hovers::new(),
                 &Ripples::new(),
             );
@@ -5598,6 +5636,7 @@ mod tests {
                 &help,
                 all.len(),
                 filter("", Some(0)),
+                None,
                 &Hovers::new(),
                 &Ripples::new(),
             );

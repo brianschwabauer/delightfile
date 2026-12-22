@@ -283,23 +283,21 @@ pub fn paint_finder(
             );
         }
 
-        // A glyph saying what kind of thing this is, in the colour that kind
-        // already wears everywhere else in the program.
-        let (glyph, tint) = match row.kind {
-            Kind::Command => ("›", palette.quiet),
-            Kind::Place => ("/", palette.blue),
-            Kind::Tab => ("▣", palette.teal),
-            // `▦` is not in the stock faces; `⊞` is the same idea and is.
-            Kind::View => ("⊞", palette.mauve),
+        // What kind of thing this is, in the color it wears everywhere else in
+        // the program: a folder's name is blue in the panes too. A glyph in
+        // front of each row said the same `›` over and over.
+        let ink = match row.kind {
+            Kind::Command | Kind::View => palette.text,
+            Kind::Place => crate::theme::ink(palette, palette.blue),
+            Kind::Tab => crate::theme::ink(palette, palette.teal),
         };
-        inside.text(
-            egui::pos2(rect.left() + PAD_X, rect.center().y),
-            Align2::LEFT_CENTER,
-            glyph,
-            key_font(FONT),
-            tint,
-        );
 
+        // The cursor's fill is too bright for the faint grey to be read on.
+        let quiet = if on_cursor {
+            palette.subtext0
+        } else {
+            palette.faint
+        };
         // The detail is measured first so the label gets whatever is left and
         // truncates rather than running under the chord.
         let detail_font = if row.kind == Kind::Command {
@@ -333,7 +331,7 @@ pub fn paint_finder(
                     &inside,
                     egui::pos2(cap.center().x - token_width / 2.0, cap.center().y),
                     token,
-                    palette.faint,
+                    quiet,
                     crate::theme::ink(palette, palette.sky),
                     &runs,
                     detail_font.clone(),
@@ -347,7 +345,7 @@ pub fn paint_finder(
                 &inside,
                 egui::pos2(rect.right() - PAD_X - width, rect.center().y),
                 &row.detail,
-                palette.faint,
+                quiet,
                 crate::theme::ink(palette, palette.sky),
                 &hit.detail,
                 detail_font,
@@ -355,12 +353,12 @@ pub fn paint_finder(
             );
             width
         };
-        let label_left = rect.left() + PAD_X + ICON_COLUMN;
+        let label_left = rect.left() + PAD_X;
         spans(
             &inside,
             egui::pos2(label_left, rect.center().y),
             &row.label,
-            palette.text,
+            ink,
             crate::theme::ink(palette, palette.sky),
             &hit.label,
             FontId::proportional(FONT),

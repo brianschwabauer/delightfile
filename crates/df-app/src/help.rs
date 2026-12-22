@@ -11,8 +11,8 @@
 //!
 //! What this module does with those rows is two things, both pure:
 //!
-//! 1. flatten them into printable lines, keeping df-core's ordering —
-//!    most-specific context first, **declaration order** inside a context, which
+//! 1. flatten them into printable lines, keeping df-core's ordering (but for
+//!    the sheet's own keys, which go last) — most-specific context first, **declaration order** inside a context, which
 //!    PLAN §4 asks for explicitly ("`[which]` ordering preserves declaration
 //!    order, not alphabetical"); and
 //! 2. narrow them by the `f` filter field, using the same smart-case matcher the
@@ -33,24 +33,39 @@
 //! cannot be read out of anything. The unit test below is the substitute: it
 //! pins the wording, so a legend that drifts from the painter drifts loudly.
 
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 use std::time::Instant;
 
 use df_core::fs::match_name;
-use df_core::keymap::{Context, ContextStack, Registry, WhenFlags};
+use df_core::keymap::{Command, Context, ContextStack, Registry, WhenFlags};
 
 /// One binding, flattened for printing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelpRow {
     pub context: Context,
-    /// `g g`, `Ctrl+p`, `, m` — what [`Binding::label`] renders.
+    /// `g g`, `Ctrl+p`, `, m` — what [`Binding::label`] renders, once for each
+    /// way of pressing it.
     ///
     /// [`Binding::label`]: df_core::keymap::Binding::label
-    pub keys: String,
+    pub keys: Vec<String>,
     pub description: String,
-    /// The command id, which is also the vocabulary of `keymap.toml` — shown
-    /// dimmed at the end of the row so that reading the help sheet tells you
-    /// what to write in the file (PLAN §3).
+    /// The command id, which is also the vocabulary of `keymap.toml`, so that
+    /// the help sheet tells you what to write in the file (PLAN §3). Shown on
+    /// the row being looked at ([`HelpRow::shows_id`]): a column of a hundred
+    /// and sixty of them was the widest thing on the sheet and the least read.
     pub id: String,
+}
+
+impl HelpRow {
+    /// Whether the row shows its id: the cursor or the pointer is on it, or the
+    /// id is what the filter found, which without it would look like a mistake.
+    pub fn shows_id(&self, looked_at: bool, query: &str) -> bool {
+        looked_at
+            || (!query.is_empty()
+                && match_name(&self.description, query).is_none()
+                && !self.keys.iter().any(|k| match_name(k, query).is_some()))
+    }
 }
 
 /// The mark itself, so the legend can *draw* what it is naming.
@@ -197,18 +212,30 @@ impl HelpLine {
 }
 
 /// Every binding reachable in this context stack, in the order the registry
-/// returns them.
+/// returns them — except the sheet's own keys, which go last. They are the most
+/// specific context while it is open, so they used to fill the top of the page
+/// somebody opened to look up a file command.
+///
+/// Two keys for one command are one row with both on it.
 pub fn all_rows(registry: &Registry, stack: &ContextStack, flags: WhenFlags) -> Vec<HelpRow> {
-    registry
-        .active_bindings(stack, flags)
-        .into_iter()
-        .map(|b| HelpRow {
-            context: b.context,
-            keys: b.label(),
-            description: b.description.clone(),
-            id: b.command.id(),
-        })
-        .collect()
+    let mut rows: Vec<HelpRow> = Vec::new();
+    let mut at: HashMap<(Context, Command), usize> = HashMap::new();
+    for binding in registry.active_bindings(stack, flags) {
+        match at.entry((binding.context, binding.command)) {
+            Entry::Occupied(row) => rows[*row.get()].keys.push(binding.label()),
+            Entry::Vacant(slot) => {
+                slot.insert(rows.len());
+                rows.push(HelpRow {
+                    context: binding.context,
+                    keys: vec![binding.label()],
+                    description: binding.description.clone(),
+                    id: binding.command.id(),
+                });
+            }
+        }
+    }
+    rows.sort_by_key(|row| row.context == Context::Help);
+    rows
 }
 
 /// The lines to draw: `rows` narrowed by `query` and split into groups.
@@ -250,8 +277,9 @@ fn matches(row: &HelpRow, query: &str) -> bool {
     if query.is_empty() {
         return true;
     }
-    [&row.keys, &row.description, &row.id]
-        .into_iter()
+    row.keys
+        .iter()
+        .chain([&row.description, &row.id])
         .any(|field| match_name(field, query).is_some())
 }
 
@@ -436,7 +464,7 @@ mod tests {
     fn row(context: Context, keys: &str, description: &str, id: &str) -> HelpRow {
         HelpRow {
             context,
-            keys: keys.to_string(),
+            keys: vec![keys.to_string()],
             description: description.to_string(),
             id: id.to_string(),
         }
@@ -471,8 +499,8 @@ mod tests {
             "four rows, two headings, and the legend under its own"
         );
         assert_eq!(lines[0], HelpLine::Group("Files"));
-        assert!(matches!(&lines[1], HelpLine::Row(r) if r.keys == "q"));
-        assert!(matches!(&lines[2], HelpLine::Row(r) if r.keys == ", m"));
+        assert!(matches!(&lines[1], HelpLine::Row(r) if r.keys == ["q"]));
+        assert!(matches!(&lines[2], HelpLine::Row(r) if r.keys == [", m"]));
         assert_eq!(lines[4], HelpLine::Group("Global"));
         assert_eq!(lines[6], HelpLine::Group("Marks"));
         assert!(matches!(lines[7], HelpLine::Legend(_)));
@@ -714,8 +742,10 @@ mod tests {
     fn the_sheet_is_read_out_of_the_registry() {
         let registry = Registry::defaults();
         let rows = all_rows(&registry, &ContextStack::browser(), WhenFlags::NONE);
-        assert!(rows.iter().any(|r| r.id == "quit" && r.keys == "q"));
-        assert!(rows.iter().any(|r| r.id == "sort-mtime" && r.keys == ", m"));
+        assert!(rows.iter().any(|r| r.id == "quit" && r.keys == ["q"]));
+        assert!(rows
+            .iter()
+            .any(|r| r.id == "sort-mtime" && r.keys == [", m"]));
         // Most-specific context first: every Files row precedes every Global one.
         let last_files = rows.iter().rposition(|r| r.context == Context::Files);
         let first_global = rows.iter().position(|r| r.context == Context::Global);
@@ -723,5 +753,33 @@ mod tests {
             matches!((last_files, first_global), (Some(a), Some(b)) if a < b),
             "{last_files:?} / {first_global:?}"
         );
+    }
+
+    /// Two keys for one thing are one row, and the sheet's own keys are at the
+    /// end of it, not in front of the ones it was opened for.
+    #[test]
+    fn a_command_has_one_row_and_the_sheets_own_keys_go_last() {
+        let mut stack = ContextStack::browser();
+        stack.push(Context::Help);
+        let rows = all_rows(&Registry::defaults(), &stack, WhenFlags::NONE);
+        assert_eq!(rows[0].context, Context::Files);
+        let first_help = rows.iter().position(|r| r.context == Context::Help);
+        assert!(first_help.is_some_and(|at| rows[at..].iter().all(|r| r.context == Context::Help)));
+
+        let open: Vec<&HelpRow> = rows.iter().filter(|r| r.id == "open").collect();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].keys.len(), 2, "{:?}", open[0].keys);
+        assert!(matches(open[0], &open[0].keys[1]), "found by either key");
+    }
+
+    /// The id is there for the row being read, and for a row nothing else
+    /// explains.
+    #[test]
+    fn an_id_shows_where_it_answers_something() {
+        let sort = row(Context::Files, ", m", "Sort by modified", "sort-mtime");
+        assert!(sort.shows_id(true, ""));
+        assert!(!sort.shows_id(false, ""));
+        assert!(!sort.shows_id(false, "modified"));
+        assert!(sort.shows_id(false, "mtime"));
     }
 }

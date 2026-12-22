@@ -239,25 +239,67 @@ impl Mru {
     pub fn rank_of(&self, id: &str) -> Option<usize> {
         self.ids.iter().position(|held| held == id)
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.ids.is_empty()
-    }
 }
 
-/// Sort `rows` so the recently-used ones come first, keeping everything else in
-/// the order it arrived.
+/// What an untouched palette opens on: the things people come to a list of
+/// commands for. The first of them is what a stray `Enter` runs, so it only
+/// opens a card.
+const FIRST: &[Command] = &[
+    Command::OpenInteractive,
+    Command::SearchName,
+    Command::SearchContent,
+    Command::Rename,
+    Command::Create,
+    Command::Yank,
+    Command::YankCut,
+    Command::Paste,
+    Command::ArchiveCreate,
+    Command::GotoPath,
+    Command::DiskUsage,
+    Command::Undo,
+];
+
+/// Whether a command goes at the end of the list: moving about, which nobody
+/// opens a palette to do, and leaving.
+fn goes_last(command: Command) -> bool {
+    matches!(
+        command,
+        Command::CursorUp
+            | Command::CursorDown
+            | Command::CursorTop
+            | Command::CursorBottom
+            | Command::HalfPageUp
+            | Command::HalfPageDown
+            | Command::PageUp
+            | Command::PageDown
+            | Command::Leave
+            | Command::EnterDirectory
+            | Command::SeekPreviewUp
+            | Command::SeekPreviewDown
+            | Command::TabSwitch(_)
+            | Command::CloseTab
+            | Command::Quit
+            | Command::QuitNoCwdFile
+    )
+}
+
+/// Put the palette's commands in order: what you ran lately, then [`FIRST`],
+/// then the rest as the registry declares them, then what [`goes_last`].
 ///
-/// A stable sort on `(recency, arrival)`, which is the only way to get "your
-/// four favourites, then the shipped order" without inventing a second ordering
-/// for the tail.
-pub fn by_recency(rows: &mut [Row], mru: &Mru) {
-    if mru.is_empty() {
-        return;
-    }
-    rows.sort_by_key(|row| match &row.choice {
-        Choice::Run(command) => mru.rank_of(&command.id()).unwrap_or(usize::MAX),
-        _ => usize::MAX,
+/// The registry's order alone, which is the help sheet's, opened every session
+/// on Quit with the cursor on it.
+pub fn in_order(rows: &mut [Row], mru: &Mru) {
+    rows.sort_by_key(|row| {
+        let Choice::Run(command) = &row.choice else {
+            return (2, 0);
+        };
+        if let Some(rank) = mru.rank_of(&command.id()) {
+            return (0, rank);
+        }
+        if let Some(rank) = FIRST.iter().position(|first| first == command) {
+            return (1, rank);
+        }
+        (if goes_last(*command) { 3 } else { 2 }, 0)
     });
 }
 
@@ -586,6 +628,7 @@ impl Finder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use df_core::keymap::{ContextStack, Registry, WhenFlags};
 
     fn command_row(description: &str, chord: &str, command: Command) -> Row {
         Row {
@@ -659,12 +702,48 @@ mod tests {
         let mut rows = pool();
         let mut mru = Mru::default();
         mru.touch(Command::ToggleHidden.id());
-        by_recency(&mut rows, &mru);
+        in_order(&mut rows, &mru);
         let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(
             labels,
             vec!["Toggle hidden files", "Copy the path", "Command palette"]
         );
+    }
+
+    /// A palette nobody has typed into opens on something worth running, and
+    /// never on Quit; what is only ever done by key is at the end of it.
+    #[test]
+    fn a_fresh_palette_opens_on_the_common_commands() {
+        let row = |command: Command| Row {
+            label: command.id(),
+            detail: String::new(),
+            kind: Kind::Command,
+            choice: Choice::Run(command),
+        };
+        let mut rows: Vec<Row> = Registry::defaults()
+            .active_bindings(&ContextStack::browser(), WhenFlags::NONE)
+            .into_iter()
+            .map(|binding| row(binding.command))
+            .collect();
+        in_order(&mut rows, &Mru::default());
+        let ids: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        let at = |command: Command| ids.iter().position(|id| *id == command.id());
+        assert_eq!(at(Command::OpenInteractive), Some(0));
+        for command in FIRST {
+            assert!(
+                at(*command).is_some_and(|at| at < ROWS + 4),
+                "{} is not up front: {ids:?}",
+                command.id()
+            );
+        }
+        assert!(at(Command::Quit) > at(Command::SortSize));
+        assert!(at(Command::CursorDown) > at(Command::SortSize));
+
+        // Even Quit comes first for somebody who quits from here.
+        let mut mru = Mru::default();
+        mru.touch(Command::Quit.id());
+        in_order(&mut rows, &mru);
+        assert_eq!(rows[0].label, "quit");
     }
 
     fn bookmark(key: &str, path: &str, description: &str) -> Bookmark {
