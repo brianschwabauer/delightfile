@@ -837,7 +837,7 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 for update in self.app.scanner.drain() {
-                    self.app.tabs.active_mut().apply(&update);
+                    self.app.tabs.active_mut().apply(&update, Instant::now());
                 }
                 if self.app.tab().cwd.dir.state() == LoadState::Loaded || Instant::now() > deadline
                 {

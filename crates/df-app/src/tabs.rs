@@ -254,8 +254,8 @@ impl Tabs {
     /// Every tab, not just the active one: a tab opened a moment ago is still
     /// loading in the background, and its batches have to land or switching to
     /// it would show an empty directory that never fills.
-    pub fn apply(&mut self, update: &ScanUpdate) -> bool {
-        self.tabs.iter_mut().any(|tab| tab.apply(update))
+    pub fn apply(&mut self, update: &ScanUpdate, now: Instant) -> bool {
+        self.tabs.iter_mut().any(|tab| tab.apply(update, now))
     }
 }
 

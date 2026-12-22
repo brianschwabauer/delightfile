@@ -98,7 +98,21 @@ pub struct Listing {
     /// When the current scan was asked for, so the pane can tell "still
     /// arriving" from "slow enough to say so" (PLAN §2's first-batch latency).
     pub scan_started: Instant,
+    /// Something changed in here since the last scan was asked for, and
+    /// nothing has read it yet (see [`Listing::changed_on_disk`]).
+    rescan_owed: bool,
+    /// The watcher does not get another scan before this.
+    rest_until: Instant,
 }
+
+/// How long the watcher's rescans rest, as a multiple of what the last scan
+/// took: a folder being written to is re-read for a fifth of the time at most,
+/// whether one read takes a millisecond or a second.
+const RESCAN_REST: u32 = 4;
+
+/// …and never longer than this, so a folder that is slow to read still keeps
+/// up with what happens in it.
+const RESCAN_REST_MAX: Duration = Duration::from_secs(10);
 
 impl Listing {
     pub fn new(
@@ -118,6 +132,8 @@ impl Listing {
             fresh: true,
             scrolled_at: None,
             scan_started: now,
+            rescan_owed: false,
+            rest_until: now,
         }
     }
 
@@ -369,6 +385,47 @@ impl Listing {
     pub fn begin_scan(&mut self, scanner: &Scanner, now: Instant) {
         self.dir.begin_scan(scanner);
         self.scan_started = now;
+        self.rescan_owed = false;
+    }
+
+    /// The watcher says something in here changed.
+    ///
+    /// Read again at once when that is cheap, and otherwise once the scan in
+    /// flight has landed and rested. Starting one per event meant a folder of a
+    /// hundred thousand files being unpacked into was read from the top, twelve
+    /// times a second, by scans that each replaced the one before it — and so
+    /// never showed a whole listing until the unpacking stopped. The last event
+    /// is never lost: it is owed until a scan that began after it has run.
+    pub fn changed_on_disk(&mut self, scanner: &Scanner, now: Instant) {
+        self.rescan_owed = true;
+        self.rescan_if_due(scanner, now);
+    }
+
+    /// Run the scan that is owed, if its time has come.
+    pub fn rescan_if_due(&mut self, scanner: &Scanner, now: Instant) {
+        if self.rescan_due_at().is_some_and(|at| now >= at) {
+            self.begin_scan(scanner, now);
+        }
+    }
+
+    /// When the owed scan may run: one instant, known in advance, for the frame
+    /// loop to sleep on. `None` while one is in flight, whose end wakes the
+    /// loop by itself.
+    pub fn rescan_due_at(&self) -> Option<Instant> {
+        (self.rescan_owed && self.dir.state() != df_core::fs::LoadState::Loading)
+            .then_some(self.rest_until)
+    }
+
+    /// Take one scan update. Returns whether it was for this listing.
+    pub fn apply(&mut self, update: &ScanUpdate, now: Instant) -> bool {
+        if !self.dir.apply(update) {
+            return false;
+        }
+        if matches!(update, ScanUpdate::Done { .. } | ScanUpdate::Failed { .. }) {
+            let took = now.saturating_duration_since(self.scan_started);
+            self.rest_until = now + (took * RESCAN_REST).min(RESCAN_REST_MAX);
+        }
+        true
     }
 }
 
@@ -1153,14 +1210,30 @@ impl Tab {
     /// Route one scan update to whichever pane asked for it. Returns whether
     /// anyone wanted it — an update for a directory this tab has left is
     /// dropped, which is what the scan tokens are for.
-    pub fn apply(&mut self, update: &ScanUpdate) -> bool {
-        if self.cwd.dir.apply(update) {
+    pub fn apply(&mut self, update: &ScanUpdate, now: Instant) -> bool {
+        if self.cwd.apply(update, now) {
             return true;
         }
         match &mut self.parent {
-            Some(parent) => parent.dir.apply(update),
+            Some(parent) => parent.apply(update, now),
             None => false,
         }
+    }
+
+    /// The two panes' owed rescans (see [`Listing::changed_on_disk`]).
+    pub fn rescan_if_due(&mut self, scanner: &Scanner, now: Instant) {
+        self.cwd.rescan_if_due(scanner, now);
+        if let Some(parent) = &mut self.parent {
+            parent.rescan_if_due(scanner, now);
+        }
+    }
+
+    /// When the first of them is due.
+    pub fn rescan_due_at(&self) -> Option<Instant> {
+        std::iter::once(&self.cwd)
+            .chain(self.parent.iter())
+            .filter_map(Listing::rescan_due_at)
+            .min()
     }
 
     /// Put the parent pane's cursor on the directory we are inside, so the
@@ -1791,19 +1864,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tree);
     }
 
+    /// A folder being written to is not read from the top on every event: one
+    /// scan at a time, a rest in proportion to what it cost, and the last event
+    /// always answered.
+    #[test]
+    fn the_watchers_rescans_wait_for_each_other() {
+        let scanner = Scanner::new(1, df_core::fs::no_notifier());
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut l = listing(t0);
+        let done = |l: &Listing| ScanUpdate::Done {
+            token: l.dir.token().expect("a scan is running"),
+            dir: l.path().to_path_buf(),
+            total: 0,
+        };
+
+        l.changed_on_disk(&scanner, t0);
+        let first = l.dir.token();
+        assert!(first.is_some(), "the first event reads at once");
+        // More of them while it runs: the scan is left to finish.
+        l.changed_on_disk(&scanner, t0 + ms(80));
+        l.changed_on_disk(&scanner, t0 + ms(160));
+        assert_eq!(l.dir.token(), first);
+        assert_eq!(l.rescan_due_at(), None);
+
+        // It took 200 ms, so the next one waits four times that.
+        let update = done(&l);
+        assert!(l.apply(&update, t0 + ms(200)));
+        assert_eq!(l.rescan_due_at(), Some(t0 + ms(1000)));
+        l.rescan_if_due(&scanner, t0 + ms(999));
+        assert_eq!(l.dir.token(), first);
+        l.rescan_if_due(&scanner, t0 + ms(1000));
+        assert_ne!(l.dir.token(), first);
+
+        // Nothing changed since, so nothing more is owed.
+        let update = done(&l);
+        assert!(l.apply(&update, t0 + ms(1010)));
+        assert_eq!(l.rescan_due_at(), None);
+
+        // An operation's own rescan does not wait.
+        let before = l.dir.token();
+        l.begin_scan(&scanner, t0 + ms(1011));
+        assert_ne!(l.dir.token(), before);
+    }
+
     /// Drive the scans to completion the way `App::poll_workers` does.
     fn settle(tab: &mut Tab, scanner: &Scanner) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while tab.cwd.dir.state() != df_core::fs::LoadState::Loaded && Instant::now() < deadline {
             for update in scanner.drain() {
-                tab.apply(&update);
+                tab.apply(&update, Instant::now());
             }
             std::thread::sleep(Duration::from_millis(1));
         }
         // One more pass, so the parent column's batches are not left in the
         // channel for the next navigation to pick up.
         for update in scanner.drain() {
-            tab.apply(&update);
+            tab.apply(&update, Instant::now());
         }
     }
 

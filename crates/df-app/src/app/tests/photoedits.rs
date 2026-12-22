@@ -252,7 +252,7 @@ fn a_run_goes_through_one_viewer_and_says_what_it_did() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while app.tab().cwd.dir.position_of("fail.CR2").is_none() && Instant::now() < deadline {
         for update in app.scanner.drain() {
-            app.tabs.active_mut().apply(&update);
+            app.tabs.active_mut().apply(&update, Instant::now());
         }
         std::thread::sleep(Duration::from_millis(2));
     }

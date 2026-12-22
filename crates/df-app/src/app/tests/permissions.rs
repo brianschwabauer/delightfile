@@ -88,7 +88,7 @@ fn land(app: &mut App, done: impl Fn(&App) -> bool) {
     assert!(app.ops.is_empty(), "the job never finished");
     while !done(app) && Instant::now() < deadline {
         for update in app.scanner.drain() {
-            app.tabs.active_mut().apply(&update);
+            app.tabs.active_mut().apply(&update, Instant::now());
         }
         std::thread::sleep(Duration::from_millis(2));
     }

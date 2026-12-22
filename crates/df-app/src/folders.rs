@@ -73,8 +73,7 @@ use df_core::du::{ChildCount, ChildTotal, DuRecord, DuToken, DuUpdate};
 /// and each event says "these numbers are stale". Re-walking on each one meant
 /// a churning directory was walked from scratch forever and never showed a
 /// number at all. Two seconds of quiet is the debounce, and the previous sizes
-/// stay on screen wearing their `~` in the meantime — which is exactly what the
-/// `~` means: still counting, and only going to change.
+/// stay on screen in the meantime.
 pub const RESTALE_QUIET: Duration = Duration::from_secs(2);
 
 /// What one frame owes the folder-size walk.
@@ -125,8 +124,8 @@ pub fn step(wanted: bool, ready: bool, holding: bool, about: bool, due: bool) ->
     }
     if about {
         // A rescan of this very directory. The numbers stay: they are the last
-        // true thing known about it, they are already wearing the `~` that says
-        // they are behind, and `due` will correct them once the churn stops.
+        // true thing known about it, and `due` will correct them once the churn
+        // stops.
         if !ready {
             return Step::Keep;
         }
@@ -264,19 +263,26 @@ impl Folders {
         !self.dir.as_os_str().is_empty() && self.dir == dir
     }
 
-    /// The directory changed under the walk: the numbers on screen are stale,
-    /// and a fresh walk is due once it stops changing.
+    /// The directory changed under the walk: a fresh one is due once it stops
+    /// changing.
     ///
-    /// The sizes are **kept** and put back to `~`. Dropping them would blank
-    /// the column for the whole of a build, which is precisely when somebody is
-    /// watching it; a slightly-behind number that says it is behind is the
-    /// better half of that trade.
+    /// The sizes are kept, and a settled one **stays** settled. What changed is
+    /// a name at this level; the folders beside it weigh what they weighed. All
+    /// of them used to go back to `~` here, so trashing one file put a mark on
+    /// every folder in sight, and took it off again seconds later with the
+    /// same numbers under it. A row the last walk had not finished keeps its
+    /// `~`, which is still true of it.
     pub fn mark_stale(&mut self, now: Instant) {
         self.token = None;
         self.stale_since = Some(now);
-        for size in self.sizes.values_mut() {
-            size.settled = false;
-        }
+    }
+
+    /// Forget every row whose name is no longer in the listing, so a folder
+    /// made later under the same name does not inherit its size.
+    pub fn keep(&mut self, present: impl Fn(&str) -> bool) {
+        self.sizes.retain(|name, _| present(name));
+        self.counts.retain(|name, _| present(name));
+        self.stat_len.retain(|name, _| present(name));
     }
 
     /// Whether the directory has been quiet long enough to be walked again.
@@ -347,6 +353,9 @@ impl Folders {
         let mut changed = false;
         for child in children {
             changed |= self.put(&child.name, child.totals.total_bytes, child.fresh);
+            if let Some(entries) = child.entries {
+                changed |= self.note_empty(&child.name, entries == 0);
+            }
         }
         changed
     }
@@ -358,6 +367,20 @@ impl Folders {
         }
         self.sizes.insert(name.to_string(), size);
         true
+    }
+
+    /// Record whether a folder has anything in it, for its label. Only the zero
+    /// matters: with bytes to show, nobody reads the count.
+    fn note_empty(&mut self, name: &str, empty: bool) -> bool {
+        const NONE: ChildCount = ChildCount {
+            entries: 0,
+            capped: false,
+        };
+        if empty {
+            self.counts.insert(name.to_string(), NONE) != Some(NONE)
+        } else {
+            self.counts.get(name) == Some(&NONE) && self.counts.remove(name).is_some()
+        }
     }
 
     /// Take the cheap `read_dir` pass. Returns whether anything on screen
@@ -395,7 +418,17 @@ impl Folders {
                 bytes: update.total_bytes,
                 settled: update.done,
             };
-            if self.sizes.get(&name) != Some(&size) {
+            if update.done {
+                changed |= self.note_empty(&name, update.entries == 0);
+            }
+            // A second walk's running total climbs from nothing. The size the
+            // first one settled on is the better number until the second has
+            // one of its own.
+            let known = self.sizes.get(&name);
+            if !size.settled && known.is_some_and(|known| known.settled) {
+                continue;
+            }
+            if known != Some(&size) {
                 self.sizes.insert(name, size);
                 changed = true;
             }
@@ -451,7 +484,7 @@ mod tests {
             files: 1,
             dirs: 1,
             done,
-            entries: 0,
+            entries: 1,
         }
     }
 
@@ -572,6 +605,7 @@ mod tests {
 
         let children = vec![
             ChildTotal {
+                entries: None,
                 name: "delightfile".to_string(),
                 totals: DuTotals {
                     total_bytes: 8192,
@@ -580,6 +614,7 @@ mod tests {
                 fresh: true,
             },
             ChildTotal {
+                entries: None,
                 name: "old".to_string(),
                 totals: DuTotals {
                     total_bytes: 1024,
@@ -606,6 +641,7 @@ mod tests {
         f.begin_cached(PathBuf::from("/home/brian/Work"), 0);
         f.seed(&record("delightfile", 1024), true);
         f.seed_children(&[ChildTotal {
+            entries: None,
             name: "delightfile".to_string(),
             totals: DuTotals {
                 total_bytes: 9000,
@@ -647,8 +683,8 @@ mod tests {
         assert!(f.watches(Path::new("/home/brian/Downloads")));
     }
 
-    /// A churning directory keeps its numbers, wearing the `~` that says they
-    /// are behind, and is re-walked only once it has been quiet.
+    /// A churning directory keeps its numbers, and is re-walked only once it
+    /// has been quiet.
     #[test]
     fn a_churning_directory_keeps_its_numbers_and_waits_for_quiet() {
         let t0 = Instant::now();
@@ -659,8 +695,8 @@ mod tests {
         f.mark_stale(t0);
         assert_eq!(
             f.label("photos").as_deref(),
-            Some("~1.0 KB"),
-            "the last number stands, and says it is still counting"
+            Some("1.0 KB"),
+            "what changed was beside this folder, not in it"
         );
         assert!(f.token().is_none());
         assert!(!f.due(t0));
@@ -676,6 +712,46 @@ mod tests {
             !f.due(t0 + RESTALE_QUIET * 10),
             "a restart is not still due"
         );
+    }
+
+    /// A second walk counts up from nothing behind a number that is already
+    /// there, and only its answer replaces it.
+    #[test]
+    fn a_second_walk_does_not_put_the_tilde_back() {
+        let mut f = folders();
+        f.apply(&[
+            update("photos", 1, 4096, true),
+            update("work", 1, 1024, false),
+        ]);
+        f.mark_stale(Instant::now());
+        assert_eq!(
+            f.label("work").as_deref(),
+            Some("~1.0 KB"),
+            "a folder the first walk never finished is still being counted"
+        );
+
+        f.restart(DuToken(2));
+        assert!(!f.apply(&[update("photos", 1, 1024, false)]));
+        assert_eq!(f.label("photos").as_deref(), Some("4.0 KB"));
+        assert!(f.apply(&[update("photos", 1, 8192, true)]));
+        assert_eq!(f.label("photos").as_deref(), Some("8.0 KB"));
+    }
+
+    /// A folder with nothing in it says so. On btrfs it weighs nothing and on
+    /// ext4 it weighs a block, and neither number is worth reading.
+    #[test]
+    fn an_empty_folder_says_empty() {
+        let mut f = folders();
+        let mut done = update("new", 1, 4096, true);
+        done.entries = 0;
+        assert!(f.apply(&[done]));
+        assert_eq!(f.label("new").as_deref(), Some("empty"));
+        // Something landed in it since.
+        assert!(f.apply(&[update("new", 1, 4096, true)]));
+        assert_eq!(f.label("new").as_deref(), Some("4.0 KB"));
+        // And one that is gone leaves nothing for a namesake to inherit.
+        f.keep(|name| name != "new");
+        assert_eq!(f.label("new"), None);
     }
 
     /// The bug [`Step`] exists for, driven in the order the frame loop drives
@@ -696,11 +772,10 @@ mod tests {
         // The frame before: measuring, settled, nothing owed.
         assert_eq!(step(true, true, true, true, false), Step::Keep);
 
-        // `rescan`: the watcher fired, so the sizes go back to `~` and the
-        // listing starts loading again.
+        // `rescan`: the watcher fired, and the listing starts loading again.
         assert!(f.watches(Path::new("/home/brian/Downloads")));
         f.mark_stale(t0);
-        assert_eq!(f.label("photos").as_deref(), Some("~1.0 KB"));
+        assert_eq!(f.label("photos").as_deref(), Some("1.0 KB"));
 
         // The frame after — the one that used to call `stop_folder_sizes`.
         assert_eq!(
@@ -710,7 +785,7 @@ mod tests {
         );
         assert_eq!(
             f.label("photos").as_deref(),
-            Some("~1.0 KB"),
+            Some("1.0 KB"),
             "and the number is still on screen while it reloads"
         );
 

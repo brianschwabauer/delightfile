@@ -800,9 +800,8 @@ fn a_memory_recalls_what_it_was_told_and_forgets_the_oldest_first() {
     assert_eq!(none.recall(Path::new("/dir/a")), None);
 }
 
-/// A rescan the way the scanner delivers one: `Started` drops the old rows,
-/// each batch brings some back, `Done` closes it. `between` runs after the
-/// first batch, while the listing is still partial.
+/// A rescan the way the scanner delivers one: `Started`, batches, `Done`.
+/// `between` runs after the first batch, while the new listing is partial.
 fn rescan_in_two(
     state: &mut DirState,
     token: ScanToken,
@@ -831,12 +830,72 @@ fn rescan_in_two(
     state.apply(&ScanUpdate::Done { token, dir, total });
 }
 
-/// A rescan brings a directory back a batch at a time in `readdir` order,
-/// which on btrfs is creation order — so the folder `a` made a moment ago,
-/// with the cursor put on it, arrives in the *last* batch of the watcher's
-/// rescan, which has already dropped the old rows. The first, partial batch
-/// is not evidence that it is gone, and whatever row stands at the cursor's
-/// position in it is not where the cursor was.
+/// A big folder does not shrink to its first batch and grow back on every file
+/// that lands in it: the old listing stays, whole, until the new one is whole.
+#[test]
+fn a_rescan_shows_the_old_listing_until_the_new_one_is_whole() {
+    let names = |s: &DirState| -> Vec<String> {
+        (0..s.len())
+            .filter_map(|i| s.row(i).map(|e| e.name.clone()))
+            .collect()
+    };
+    let mut state = loaded_state(files(&["a", "b", "c", "d"]));
+    let generation = state.generation();
+    rescan_in_two(
+        &mut state,
+        ScanToken(2),
+        files(&["d", "e"]),
+        files(&["a"]),
+        |state| {
+            assert_eq!(names(state), ["a", "b", "c", "d"]);
+            assert_eq!(state.generation(), generation, "nothing was rebuilt");
+            // What a person does meanwhile works on the rows they can see.
+            state.set_filter("b");
+            assert_eq!(names(state), ["b"]);
+            state.set_filter("");
+        },
+    );
+    assert_eq!(names(&state), ["a", "d", "e"]);
+
+    // A rescan that is replaced part way leaves nothing of itself behind.
+    let dir = PathBuf::from("/fixture");
+    state.token = Some(ScanToken(3));
+    state.apply(&ScanUpdate::Started {
+        token: ScanToken(3),
+        dir: dir.clone(),
+    });
+    state.apply(&ScanUpdate::Batch {
+        token: ScanToken(3),
+        dir: dir.clone(),
+        entries: files(&["ghost"]),
+    });
+    rescan_in_two(
+        &mut state,
+        ScanToken(4),
+        files(&["x"]),
+        files(&["y"]),
+        |s| assert_eq!(names(s), ["a", "d", "e"]),
+    );
+    assert_eq!(names(&state), ["x", "y"]);
+
+    // One that fails says so, rather than leaving rows nobody can open.
+    state.token = Some(ScanToken(5));
+    state.apply(&ScanUpdate::Started {
+        token: ScanToken(5),
+        dir: dir.clone(),
+    });
+    state.apply(&ScanUpdate::Failed {
+        token: ScanToken(5),
+        dir,
+        error: DfError::Unsupported("gone"),
+    });
+    assert_eq!(state.state(), LoadState::Failed);
+    assert!(state.is_empty());
+}
+
+/// On btrfs `readdir` order is creation order, so the folder `a` made a moment
+/// ago, with the cursor put on it, arrives in the *last* batch of the watcher's
+/// rescan. The cursor is still on it when the scan is done.
 #[test]
 fn the_cursor_keeps_its_file_through_a_rescan_that_brings_it_last() {
     let mut entries = vec![dir("alpha"), dir("beta"), dir("gamma")];
@@ -905,6 +964,11 @@ fn the_cursor_stays_on_the_same_file_across_a_reload() {
         dir: PathBuf::from("/fixture"),
         entries: files(&["a.txt", "b.txt", "c.txt", "m.txt", "z.txt"]),
     });
+    state.apply(&ScanUpdate::Done {
+        token,
+        dir: PathBuf::from("/fixture"),
+        total: 5,
+    });
     assert_eq!(state.cursor_entry().map(|e| e.name.as_str()), Some("m.txt"));
     assert_eq!(state.cursor(), 3);
 
@@ -920,6 +984,11 @@ fn the_cursor_stays_on_the_same_file_across_a_reload() {
         token,
         dir: PathBuf::from("/fixture"),
         entries: files(&["a.txt", "b.txt", "c.txt", "z.txt"]),
+    });
+    state.apply(&ScanUpdate::Done {
+        token,
+        dir: PathBuf::from("/fixture"),
+        total: 4,
     });
     assert_eq!(state.cursor(), 3);
     assert_eq!(state.cursor_entry().map(|e| e.name.as_str()), Some("z.txt"));
@@ -1185,7 +1254,7 @@ fn selection_is_by_name_and_survives_a_re_sort() {
 /// paying a full sort per batch (see `STREAM_SORT_LIMIT`).
 #[test]
 fn a_huge_directory_stops_re_sorting_mid_scan() {
-    let mut state = loaded_state(files(&["a.txt"]));
+    let mut state = DirState::new("/fixture", &MgrConfig::default());
     let token = ScanToken(11);
     state.token = Some(token);
     let dir = PathBuf::from("/fixture");

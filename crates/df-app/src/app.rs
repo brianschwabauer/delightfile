@@ -562,6 +562,29 @@ enum Dialog {
 /// notices instead of the file list.
 const CHIP_FADE: Duration = Duration::from_millis(120);
 
+/// A list of paths as a set, for a painter that asks about every row.
+///
+/// Kept between frames and rebuilt when the list changes, so a big yank is not
+/// ten thousand allocations on every frame of a scroll.
+#[derive(Default)]
+struct PathSet {
+    list: Vec<PathBuf>,
+    set: Arc<HashSet<PathBuf>>,
+}
+
+impl PathSet {
+    fn of(&mut self, paths: &[PathBuf]) -> Arc<HashSet<PathBuf>> {
+        // By their bytes: comparing two `Path`s walks their components.
+        let same = self.list.len() == paths.len()
+            && std::iter::zip(&self.list, paths).all(|(a, b)| a.as_os_str() == b.as_os_str());
+        if !same {
+            self.list = paths.to_vec();
+            self.set = Arc::new(paths.iter().cloned().collect());
+        }
+        Arc::clone(&self.set)
+    }
+}
+
 /// What the top row's clipboard chip is drawn from.
 ///
 /// A copy of the names rather than a borrow of [`Clipboard`], because the chip
@@ -1767,6 +1790,9 @@ pub struct App {
         crossbeam_channel::Sender<String>,
         crossbeam_channel::Receiver<String>,
     ),
+    /// The clipboard's and the drag's paths, as the row painter asks for them.
+    clip_set: PathSet,
+    drag_set: PathSet,
     ops: Vec<PendingOp>,
     /// The undo stack (PLAN §5).
     journal: Journal,
@@ -2705,6 +2731,8 @@ impl App {
             nerd: false,
             state,
             state_due: WriteBehind::default(),
+            clip_set: PathSet::default(),
+            drag_set: PathSet::default(),
             launch_failures: crossbeam_channel::unbounded(),
             thumbs: None,
             #[cfg(test)]
@@ -2966,13 +2994,25 @@ impl App {
                 changed = true;
             }
         }
+        let mut relisted = false;
         for update in self.scanner.drain() {
             // Every tab, not only the active one: a tab opened a moment ago is
             // still loading behind the strip.
-            if self.tabs.apply(&update) {
+            if self.tabs.apply(&update, now) {
                 changed = true;
+                relisted |= matches!(update, df_core::fs::ScanUpdate::Done { .. });
             }
         }
+        // The rows of a rescan carry what `stat` said again. Their folder sizes
+        // go back on before a frame is painted, or a list sorted by size would
+        // reshuffle twice for every file that lands in it.
+        if relisted {
+            self.relist_folder_sizes(now);
+        }
+        // A change the watcher reported while a scan was already running, or
+        // resting (see `Listing::changed_on_disk`).
+        let tab = self.tabs.active_mut();
+        tab.rescan_if_due(&self.scanner, now);
         // The parent's marker follows the path, and the row it belongs on may
         // only just have arrived in a batch. Nothing steers that marker by
         // hand any more (PLAN §2.1), so a scan update always gets to place it.
@@ -3120,13 +3160,12 @@ impl App {
         // `mtime`, which says nothing about a file written three levels down
         // (`df_core::du::cache`).
         //
-        // **Marked stale rather than thrown away.** Forgetting the cache and
+        // **Owed a walk rather than thrown away.** Forgetting the cache and
         // stopping the walk on every event meant a directory being written to —
         // a build, an unpack, an `rsync`, which is exactly when somebody is
         // watching the column — cancelled and restarted its walk dozens of
         // times a second and never finished one, showing an em dash throughout.
-        // The numbers stay on screen wearing their `~`, and
-        // [`App::poll_folders`] re-walks once the directory has held still for
+        // The numbers stay on screen, and [`App::poll_folders`] re-walks once the directory has held still for
         // [`crate::folders::RESTALE_QUIET`]. The cache is dropped there too, at
         // the same once-per-quiet-period rate.
         if self.folders.watches(dir) {
@@ -3149,11 +3188,11 @@ impl App {
                 RescanBy::Watcher => tab.hits_changed(dir, now),
             }
         } else if dir == tab.cwd.path() {
-            tab.cwd.begin_scan(scanner, now);
+            source.reread(&mut tab.cwd, scanner, now);
         }
         if let Some(parent) = &mut tab.parent {
             if dir == parent.path() {
-                parent.begin_scan(scanner, now);
+                source.reread(parent, scanner, now);
             }
         }
     }
@@ -12599,6 +12638,26 @@ impl App {
         self.folders = folders;
     }
 
+    /// Put the sizes back into a listing that has just been read again.
+    fn relist_folder_sizes(&mut self, now: Instant) {
+        let (cwd, tab) = (self.cwd(), self.tabs.active_index());
+        if self.folders.is_empty()
+            || !self.folders.is_about(&cwd, tab)
+            || self.tab().cwd.dir.state() != df_core::fs::LoadState::Loaded
+        {
+            return;
+        }
+        // Lent out, as `apply_folder_sizes` lends it.
+        let mut folders = std::mem::take(&mut self.folders);
+        let dir = &self.tab().cwd.dir;
+        let present: HashSet<&str> = dir.entries().iter().map(|e| e.name.as_str()).collect();
+        folders.keep(|name| present.contains(name));
+        self.folders = folders;
+        // One reorder with the numbers in place, not one a moment later.
+        self.folders_sorted = None;
+        self.apply_folder_sizes(now);
+    }
+
     /// `m u`, and the palette's "Show disk usage": the mode goes on, or off.
     fn toggle_usage(&mut self, now: Instant) {
         if self.usage.is_some() {
@@ -12640,6 +12699,7 @@ impl App {
                         files: 0,
                         dirs: 0,
                     },
+                    entries: None,
                     fresh: false,
                 });
             }
@@ -18964,11 +19024,9 @@ impl App {
         // The rows in the hand are dimmed while they are in it — the same
         // treatment a cut row gets, and for the same reason: it is on its way
         // out of this listing.
-        let drag_paths: HashSet<PathBuf> = self
-            .drag
-            .as_ref()
-            .map(|drag| drag.paths.iter().cloned().collect())
-            .unwrap_or_default();
+        let drag_paths = self
+            .drag_set
+            .of(self.drag.as_ref().map_or(&[], |drag| &drag.paths));
 
         // What the pointer is over, minus the row it has been parked off (see
         // [`crate::hover::Parking`]). **Rows only.** A chip, a menu item or a
@@ -19473,7 +19531,7 @@ impl App {
         }
         // What the clipboard is holding, as a set the row painter can ask in
         // constant time.
-        let clip_paths: HashSet<PathBuf> = self.clipboard.paths.iter().cloned().collect();
+        let clip_paths = self.clip_set.of(&self.clipboard.paths);
 
         // ── The FLIP's "Last" (PLAN §2, §8) ─────────────────────────────────
         // Where every item the pane is about to draw *is*. Captured before the
@@ -20530,7 +20588,7 @@ impl App {
         let state = self.state_due.deadline(now);
         // …and the folder-size re-walk's. A directory that churned and then
         // went quiet is owed a fresh walk at a known instant, and without it
-        // here the `~` on those rows stays until something unrelated woke the
+        // here its numbers stay behind until something unrelated wakes the
         // window — which on an idle desktop is nothing at all.
         let folders = self
             .folders
@@ -20577,6 +20635,10 @@ impl App {
             state,
             folders,
             hits,
+            // …and a rescan the watcher is owed.
+            self.tab()
+                .rescan_due_at()
+                .map(|at| at.saturating_duration_since(now)),
             clipboard,
             wl_copy,
             // …and the trash's clock. Nothing before the first frame; after
@@ -21581,13 +21643,6 @@ fn extract_focus<'a>(dests: impl IntoIterator<Item = &'a Path>, into: &Path) -> 
         .collect()
 }
 
-/// Whether undoing `record` puts a name back that the cursor should go to.
-///
-/// A rename's undo brings the old name back, and a trash's undo brings the
-/// file back: both are a row reappearing, and the cursor belongs on it. The
-/// rest take something *away* — the copies a paste made, a created file, a
-/// link — or move it somewhere else entirely, and there is no row left to land
-/// on.
 /// Who asked for a directory to be re-read ([`App::rescan_from`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RescanBy {
@@ -21598,6 +21653,24 @@ enum RescanBy {
     Watcher,
 }
 
+impl RescanBy {
+    /// Read `listing` again: at once for an operation, whose result somebody
+    /// is waiting to see, and at the pace the folder allows for the watcher.
+    fn reread(self, listing: &mut crate::tab::Listing, scanner: &Scanner, now: Instant) {
+        match self {
+            RescanBy::Operation => listing.begin_scan(scanner, now),
+            RescanBy::Watcher => listing.changed_on_disk(scanner, now),
+        }
+    }
+}
+
+/// Whether undoing `record` puts a name back that the cursor should go to.
+///
+/// A rename's undo brings the old name back, and a trash's undo brings the
+/// file back: both are a row reappearing, and the cursor belongs on it. The
+/// rest take something *away* — the copies a paste made, a created file, a
+/// link — or move it somewhere else entirely, and there is no row left to land
+/// on.
 fn undo_restores(record: &OpRecord) -> bool {
     matches!(
         record,
@@ -22472,7 +22545,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while tab.cwd.dir.state() != LoadState::Loaded && Instant::now() < deadline {
             for update in scanner.drain() {
-                tab.apply(&update);
+                tab.apply(&update, Instant::now());
             }
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -22494,7 +22567,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while tab.cwd.dir.state() != LoadState::Loaded && Instant::now() < deadline {
             for update in scanner.drain() {
-                tab.apply(&update);
+                tab.apply(&update, Instant::now());
             }
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -22510,7 +22583,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while tab.cwd.dir.state() != LoadState::Loaded && Instant::now() < deadline {
             for update in scanner.drain() {
-                tab.apply(&update);
+                tab.apply(&update, Instant::now());
             }
             std::thread::sleep(Duration::from_millis(2));
         }

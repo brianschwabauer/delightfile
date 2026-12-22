@@ -126,6 +126,18 @@ pub enum LoadState {
 pub struct DirState {
     path: PathBuf,
     entries: Vec<Entry>,
+    /// Whether `entries` is a whole listing, rather than the part of one that
+    /// has arrived so far. What decides if a new scan replaces it at once or
+    /// waits until it is whole too (see `staged`).
+    complete: bool,
+    /// The rows of a **re**scan, collected here until the last of them is in.
+    ///
+    /// A first scan paints as it arrives, because some rows beat none. A
+    /// rescan has a whole listing on screen already, and dropping that for the
+    /// first few hundred rows of the new one made a big folder shrink and grow
+    /// back on every file that landed in it. So the old rows stay, and the new
+    /// listing takes their place in one step.
+    staged: Option<Vec<Entry>>,
     /// Indices into `entries`, in draw order, after sort + type filter +
     /// hidden + filter.
     view: Vec<usize>,
@@ -182,6 +194,8 @@ impl DirState {
         DirState {
             path: path.into(),
             entries: Vec::new(),
+            complete: false,
+            staged: None,
             view: Vec::new(),
             spans: Vec::new(),
             cursor: 0,
@@ -674,14 +688,15 @@ impl DirState {
 
     /// Ask for a (re)scan and start ignoring the previous one.
     ///
-    /// The entries stay on screen until the new scan's first batch replaces
-    /// them: a rescan must not blink the pane empty, or every file that lands
-    /// during a copy would make the list flash.
+    /// A whole listing stays on screen until the new scan has all of its rows:
+    /// a rescan must not blink the pane empty, or shrink it to the first batch,
+    /// or every file that lands during a copy would make the list flash.
     pub fn begin_scan(&mut self, scanner: &Scanner) -> ScanToken {
         let token = scanner.scan(self.path.clone());
         self.token = Some(token);
         self.state = LoadState::Loading;
         self.error = None;
+        self.staged = None;
         token
     }
 
@@ -699,13 +714,21 @@ impl DirState {
         }
         match update {
             ScanUpdate::Started { .. } => {
-                // The point at which the old listing is dropped: late enough
-                // that the pane never blinks, early enough that the first batch
-                // is not appended to the previous contents.
-                self.entries.clear();
+                if self.complete && !self.entries.is_empty() {
+                    self.staged = Some(Vec::with_capacity(self.entries.len()));
+                } else {
+                    // Nothing on screen worth keeping: this one streams.
+                    self.staged = None;
+                    self.complete = false;
+                    self.entries.clear();
+                }
                 self.state = LoadState::Loading;
             }
             ScanUpdate::Batch { entries, .. } => {
+                if let Some(staged) = &mut self.staged {
+                    staged.extend(entries.iter().cloned());
+                    return true;
+                }
                 self.entries.extend(entries.iter().cloned());
                 // Re-sorting on every batch is quadratic in the batch count,
                 // which is fine for the directories a person looks at and
@@ -715,6 +738,10 @@ impl DirState {
                 }
             }
             ScanUpdate::Done { .. } => {
+                if let Some(staged) = self.staged.take() {
+                    self.entries = staged;
+                }
+                self.complete = true;
                 self.state = LoadState::Loaded;
                 self.rebuild();
                 // Everything the directory has is here, so a name still being
@@ -729,7 +756,7 @@ impl DirState {
                 self.selected.retain(|name| present.contains(name));
             }
             ScanUpdate::Failed { error, .. } => {
-                self.entries.clear();
+                self.drop_rows();
                 self.state = LoadState::Failed;
                 self.error = Some(error.to_string());
                 // A directory that could not be read has no row to aim at, now
@@ -740,6 +767,13 @@ impl DirState {
             }
         }
         true
+    }
+
+    /// Drop every row, and whatever a rescan had collected to replace them.
+    fn drop_rows(&mut self) {
+        self.entries.clear();
+        self.complete = false;
+        self.staged = None;
     }
 
     /// Fill this listing from rows a caller already has, rather than from a
@@ -759,6 +793,8 @@ impl DirState {
     /// rows that did not come from a filesystem.
     pub fn set_entries(&mut self, entries: Vec<Entry>) {
         self.entries = entries;
+        self.complete = true;
+        self.staged = None;
         self.state = LoadState::Loaded;
         self.error = None;
         self.token = None;
@@ -777,7 +813,7 @@ impl DirState {
     /// this listing used to be waiting on is dropped rather than overwriting
     /// rows that did not come from a filesystem.
     pub fn begin_external(&mut self) {
-        self.entries.clear();
+        self.drop_rows();
         self.state = LoadState::Loading;
         self.error = None;
         self.token = None;
@@ -798,6 +834,7 @@ impl DirState {
 
     /// Every row of an external listing has arrived.
     pub fn finish_external(&mut self) {
+        self.complete = true;
         self.state = LoadState::Loaded;
         self.rebuild();
         // Same rule as a finished scan: a selection can only contain rows that
@@ -809,7 +846,7 @@ impl DirState {
     /// An external listing could not be produced. The message is the one the
     /// pane shows in place of rows, so it has to be a sentence.
     pub fn fail_external(&mut self, error: impl Into<String>) {
-        self.entries.clear();
+        self.drop_rows();
         self.state = LoadState::Failed;
         self.error = Some(error.into());
         // Same rule as a failed scan: there is no row to aim at any more.
@@ -897,13 +934,15 @@ impl DirState {
         match scan_blocking(&self.path) {
             Ok(entries) => {
                 self.entries = entries;
+                self.complete = true;
+                self.staged = None;
                 self.state = LoadState::Loaded;
                 self.error = None;
                 self.rebuild();
                 Ok(())
             }
             Err(e) => {
-                self.entries.clear();
+                self.drop_rows();
                 self.state = LoadState::Failed;
                 self.error = Some(e.to_string());
                 self.rebuild();
@@ -922,16 +961,13 @@ impl DirState {
     /// is deleted, the sensible place to be is where it was.
     ///
     /// **Only a listing that has finished arriving can say the file is gone.**
-    /// A rescan drops the old rows at its start and brings them back a batch at
-    /// a time in `readdir` order, which has nothing to do with the sort — and
-    /// on btrfs is creation order, so the file made a moment ago (the folder
-    /// `a` just created, the paste that just landed, the download that just
-    /// finished, each with the cursor put on it) comes back in the *last*
-    /// batch of the rescan the watcher runs for that very change. Deciding at
-    /// the first batch took whichever row stood at the cursor's position in
-    /// the partial listing and remembered *its* name, which moved the cursor
-    /// to an unrelated file for good, and the view with it. So while the scan
-    /// is still running, a name that has not arrived is kept, and the cursor
+    /// A listing that streams arrives a batch at a time in `readdir` order,
+    /// which has nothing to do with the sort — and on btrfs is creation order,
+    /// so the newest file, which is so often the one the cursor was aimed at,
+    /// comes in the *last* batch. Deciding at the first batch took whichever row
+    /// stood at the cursor's position in the partial listing and remembered
+    /// *its* name, which moved the cursor to an unrelated file for good, and
+    /// the view with it. So while the scan is still running, a name that has not arrived is kept, and the cursor
     /// waits on a legal row for it (see [`DirState::missing_at`]).
     fn rebuild(&mut self) {
         let mut order = sort_order(&self.entries, &self.sort);

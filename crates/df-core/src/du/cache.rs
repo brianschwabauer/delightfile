@@ -158,6 +158,10 @@ pub struct ChildTotal {
     pub totals: DuTotals,
     /// Whether the record it came from is inside the TTL.
     pub fresh: bool,
+    /// Names its own `read_dir` returned, when it has a record of its own.
+    /// [`DuTotals::files`] cannot say this: it leaves out symlinks, and a
+    /// folder of nothing else is not an empty one.
+    pub entries: Option<u64>,
 }
 
 /// One directory's remembered totals.
@@ -461,6 +465,10 @@ impl DuCache {
             .map(|(name, (at, totals))| ChildTotal {
                 name: name.to_string(),
                 totals,
+                entries: self
+                    .records
+                    .get(&dir.join(name))
+                    .and_then(|(record, _, _)| record.stamp.entries),
                 fresh: now.saturating_duration_since(at) <= self.ttl,
             })
             .collect();

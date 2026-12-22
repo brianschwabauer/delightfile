@@ -183,7 +183,7 @@ fn links_in_a_selection_are_skipped_and_counted() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while app.tab().cwd.dir.position_of("link").is_none() && Instant::now() < deadline {
         for update in app.scanner.drain() {
-            app.tabs.active_mut().apply(&update);
+            app.tabs.active_mut().apply(&update, Instant::now());
         }
         std::thread::sleep(Duration::from_millis(2));
     }

@@ -68,6 +68,9 @@ fn time_text(time: Option<SystemTime>) -> String {
 /// not be read, and for a timestamp the C library would not convert.
 const UNKNOWN_SIZE: &str = "—";
 
+/// What a folder with nothing in it says instead of a size.
+const EMPTY_FOLDER: &str = "empty";
+
 fn size_text(entry: &Entry) -> String {
     if entry.is_dir() {
         return UNKNOWN_SIZE.to_string();
@@ -79,8 +82,10 @@ fn size_text(entry: &Entry) -> String {
 /// so far (PLAN §7.3). `None` means "nothing yet", and the caller draws its em
 /// dash.
 ///
-/// Three answers, best first:
+/// Four answers, best first:
 ///
+/// - `empty`, for a folder with nothing in it: not `0 B`, which is what a size
+///   says about a file, and not the block some filesystems charge for it;
 /// - a settled size — `4.2 MB`, the real recursive total;
 /// - a running size — `~4.2 MB`, where the tilde means *still counting, and it
 ///   will only go up*. The mark is on the **left** because that is where the
@@ -97,6 +102,9 @@ pub fn folder_size_text(
     size: Option<crate::folders::Size>,
     count: Option<df_core::du::ChildCount>,
 ) -> Option<String> {
+    if count.is_some_and(|count| count.entries == 0 && !count.capped) {
+        return Some(EMPTY_FOLDER.to_string());
+    }
     if let Some(size) = size {
         let bytes = human_size(size.bytes);
         return Some(if size.settled {
@@ -381,10 +389,10 @@ mod tests {
             folder_size_text(None, count(12)).as_deref(),
             Some("12 items")
         );
-        // A count is a count, not a size: singular reads as English and an
+        // A count is a count, not a size: singular reads as English, and an
         // empty folder says so rather than showing a dash.
         assert_eq!(folder_size_text(None, count(1)).as_deref(), Some("1 item"));
-        assert_eq!(folder_size_text(None, count(0)).as_deref(), Some("0 items"));
+        assert_eq!(folder_size_text(None, count(0)).as_deref(), Some("empty"));
         // A count that stopped at the cap says so rather than claiming to be
         // the answer.
         assert_eq!(
@@ -401,9 +409,13 @@ mod tests {
             folder_size_text(settled(1536), count(12)).as_deref(),
             Some("1.5 KB")
         );
-        // A settled empty directory is `0 B`, which is true — the dash was
-        // only ever "we do not know".
+        // No bytes and no count is still `0 B`, which is all that is known.
+        // With the count, the folder is empty whatever its own block costs.
         assert_eq!(folder_size_text(settled(0), None).as_deref(), Some("0 B"));
+        assert_eq!(
+            folder_size_text(settled(4096), count(0)).as_deref(),
+            Some("empty")
+        );
     }
 
     /// The rounding corner: a shade under the next unit must not print a

@@ -378,6 +378,7 @@ mod tests {
     /// One child as the cache remembers it.
     fn child(name: &str, bytes: u64, fresh: bool) -> ChildTotal {
         ChildTotal {
+            entries: None,
             name: name.to_string(),
             totals: df_core::du::DuTotals {
                 total_bytes: bytes,
