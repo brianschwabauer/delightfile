@@ -79,6 +79,19 @@ pub const UNFOLD_BACK: f32 = 24.0;
 /// A pane folding, opening, or every pane going back home.
 pub const FOLD: Duration = Duration::from_millis(200);
 
+/// The width the panes have between them under which a side pane is stowed, by
+/// [`Side::slot`]: the parent first, which says the least, and the preview once
+/// the list would be too narrow for a name beside it.
+///
+/// Minimums keep each pane from breaking, and that was not enough: at 520
+/// points all three were on screen, each at its minimum or near it, and no
+/// file name in the list was whole.
+pub const STOW_BELOW: [f32; 2] = [620.0, 440.0];
+
+/// How much wider than that before it comes back, so a window being resized
+/// across the line does not flap.
+pub const STOW_SLACK: f32 = 24.0;
+
 /// How long before the button came up the last move may have been and still
 /// count towards the speed a divider is let go at. Longer ago, the hand had
 /// stopped: a divider held still and then let go settles from rest.
@@ -309,6 +322,15 @@ pub struct Dividers {
     /// or the pane opens again.
     fold_from: [Option<f32>; 2],
     drag: Option<Drag>,
+    /// The side panes folded because the window is narrow and for no other
+    /// reason ([`Dividers::fit`]). `panes` has them folded; what goes in the
+    /// state file does not ([`Dividers::for_state`]).
+    stowed: [bool; 2],
+    /// The side panes somebody opened in a window this narrow, which stay open
+    /// until it has been wide again.
+    kept: [bool; 2],
+    /// The window has been measured once.
+    fitted: bool,
 }
 
 impl Dividers {
@@ -328,7 +350,63 @@ impl Dividers {
             springs: [None; 2],
             fold_from: [None; 2],
             drag: None,
+            stowed: [false; 2],
+            kept: [false; 2],
+            fitted: false,
         }
+    }
+
+    /// Stow the side panes a window `usable` points wide has no room for, and
+    /// bring them back when it has ([`STOW_BELOW`]). Asked every frame.
+    ///
+    /// A side somebody folded stays folded, a side somebody opened here stays
+    /// open, and none of this reaches the state file: the next window is as
+    /// wide as it is, and shows what fits it. A window that opens narrow opens
+    /// with them stowed, rather than folding them as it appears.
+    pub fn fit(&mut self, usable: f32, now: Instant) {
+        if self.drag.is_some() {
+            return;
+        }
+        for side in [Side::Parent, Side::Preview] {
+            let k = side.slot();
+            let at = STOW_BELOW[k];
+            if usable >= at + STOW_SLACK {
+                self.kept[k] = false;
+                if self.stowed[k] {
+                    self.stowed[k] = false;
+                    self.panes.expand(side, &self.home);
+                    self.fold(side, false, now);
+                }
+            } else if usable < at && !self.kept[k] && !self.panes.collapsed(side) {
+                self.stowed[k] = true;
+                self.panes.collapse(side);
+                self.fold(side, true, now);
+                if !self.fitted {
+                    self.open[k] = Tween::new(0.0, 0.0, Duration::ZERO, Easing::Linear, now);
+                }
+            }
+        }
+        self.fitted = true;
+    }
+
+    /// The widths as the state file is to have them: without the folds that
+    /// are only this window's.
+    fn for_state(&self) -> Panes {
+        let mut panes = self.panes;
+        for side in [Side::Parent, Side::Preview] {
+            if self.stowed[side.slot()] {
+                panes.expand(side, &self.home);
+            }
+        }
+        panes
+    }
+
+    /// Somebody folded `side` or opened it. Either way it is not the window's
+    /// doing any more.
+    fn decided(&mut self, side: Side) {
+        let k = side.slot();
+        self.stowed[k] = false;
+        self.kept[k] = !self.panes.collapsed(side);
     }
 
     /// How open the parent and the preview are at `now`.
@@ -582,7 +660,11 @@ impl Dividers {
         self.let_go(&drag, drag.speed(now), now);
         let panes = drag.live.validated().unwrap_or(drag.at_press);
         self.panes = panes;
-        (panes != drag.at_press).then_some(panes)
+        if panes == drag.at_press {
+            return None;
+        }
+        self.decided(drag.which.side());
+        Some(self.for_state())
     }
 
     /// `Esc` with a divider in the hand: everything goes back to where the
@@ -616,8 +698,9 @@ impl Dividers {
         } else {
             self.panes.expand(side, &self.home);
         }
+        self.decided(side);
         self.fold(side, folding, now);
-        Some(self.panes)
+        Some(self.for_state())
     }
 
     /// Every pane back to home, sliding there: the config's ratio, with both
@@ -632,11 +715,17 @@ impl Dividers {
             self.let_go(&drag, 0.0, now);
         }
         self.panes = self.home;
+        // What the window has no room for stays stowed.
+        for side in [Side::Parent, Side::Preview] {
+            if self.stowed[side.slot()] {
+                self.panes.collapse(side);
+            }
+        }
         self.slide = Some((from, Tween::new(0.0, 1.0, FOLD, Easing::OutQuint, now)));
         for side in [Side::Parent, Side::Preview] {
-            self.fold(side, self.home.collapsed(side), now);
+            self.fold(side, self.panes.collapsed(side), now);
         }
-        self.panes
+        self.for_state()
     }
 
     /// The stretch or lag a drag was drawn with, handed to the spring as the
@@ -1151,6 +1240,60 @@ mod tests {
         assert_eq!(settled.open, [1.0, 1.0]);
         assert!(sums_to_one(settled.fractions));
         assert!((settled.fractions[0] - 0.125).abs() < 1e-6);
+    }
+
+    /// A narrow window gives the list its room, one side at a time, and what
+    /// it folds is its own business: the state file never hears of it.
+    #[test]
+    fn a_narrow_window_stows_the_side_panes() {
+        let now = Instant::now();
+        let home = Panes::from_ratio([1, 4, 3]);
+        let later = now + FOLD;
+        let mut d = Dividers::new(home, home, now);
+        d.fit(1200.0, now);
+        assert_eq!(d.split(now).collapsed, [false, false]);
+        d.fit(STOW_BELOW[0] - 1.0, now);
+        assert_eq!(d.split(later).collapsed, [true, false]);
+        assert!(
+            d.split(now).open[0] > 0.9,
+            "it folds, it does not blink out"
+        );
+        assert_eq!(d.split(later).open, [0.0, 1.0]);
+        d.fit(STOW_BELOW[1] - 1.0, later);
+        assert_eq!(d.split(later).collapsed, [true, true]);
+        // Inside the slack nothing comes back, and past it everything does.
+        d.fit(STOW_BELOW[1] + STOW_SLACK / 2.0, later);
+        assert_eq!(d.split(later).collapsed, [true, true]);
+        d.fit(1200.0, later);
+        assert_eq!(d.split(later).collapsed, [false, false]);
+        assert!(sums_to_one(d.split(later + FOLD).fractions));
+        assert!((d.panes.ratio[0] - home.ratio[0]).abs() < 1e-6);
+
+        // Opened by hand while narrow, it stays, and is saved as open.
+        d.fit(500.0, later);
+        let saved = d.toggle(Side::Parent, later).expect("nothing is held");
+        assert!(!saved.parent_collapsed);
+        d.fit(500.0, later);
+        assert!(!d.collapsed(Side::Parent));
+        // Folding the preview there is a choice, and the only one saved.
+        d.toggle(Side::Parent, later);
+        let saved = d.toggle(Side::Preview, later).expect("nothing is held");
+        assert!(saved.preview_collapsed);
+        d.fit(1200.0, later);
+        assert!(
+            d.collapsed(Side::Preview),
+            "a window does not undo a choice"
+        );
+
+        // A stowed pane is not written down as folded by saving something else.
+        let mut d = Dividers::new(home, home, now);
+        d.fit(500.0, now);
+        assert_eq!(d.split(now).open[0], 0.0, "it opens stowed");
+        let saved = d.toggle(Side::Preview, now).expect("nothing is held");
+        assert!(!saved.parent_collapsed && saved.preview_collapsed);
+        let saved = d.reset(now);
+        assert!(!saved.parent_collapsed && !saved.preview_collapsed);
+        assert_eq!(d.split(now + FOLD).collapsed, [true, false]);
     }
 
     /// A toggle folds and opens a side pane in the list's width, animated —

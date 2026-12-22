@@ -17725,6 +17725,9 @@ impl App {
         // the pre-keystroke geometry would leave the strip a frame behind the
         // key that asked for it, on a frame nothing would follow.
         self.sync_path_lines(&painter, area, band);
+        // The window's own width decides which side panes there is room for,
+        // before anything is measured by them.
+        self.dividers.fit(ui::usable_width(area), now);
         let layout = ui::layout(
             area,
             &self.split(now),

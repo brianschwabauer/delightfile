@@ -792,6 +792,12 @@ impl Layout {
     }
 }
 
+/// The width the panes have between them in `area`: less the margins and both
+/// gaps ([`Layout::usable`]).
+pub fn usable_width(area: egui::Rect) -> f32 {
+    (area.width() - GAP * 4.0).max(0.0)
+}
+
 /// Split the window into miller columns at `split` (PLAN §2), with the tab
 /// strip and the top row above them.
 ///
@@ -919,7 +925,7 @@ pub fn layout(
         egui::pos2(outer.left(), top),
         egui::pos2(outer.right(), outer.bottom().max(top)),
     );
-    let usable = (inner.width() - GAP * 2.0).max(0.0);
+    let usable = usable_width(area);
     let widths = pane_widths(usable, split);
     let open = split.open.map(|o| o.clamp(0.0, 1.0));
 
