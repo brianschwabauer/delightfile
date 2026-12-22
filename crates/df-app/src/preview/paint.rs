@@ -1469,6 +1469,12 @@ fn directory_body(
     scroll: usize,
     alpha: f32,
 ) -> usize {
+    // Nothing to list, so nothing for a summary to sit under: said where every
+    // other pane with nothing in it says so.
+    if entries.is_empty() && !truncated {
+        quiet(paint, content, &summarise(entries, truncated), alpha);
+        return 0;
+    }
     // The summary keeps the bottom row for itself, so a listing never runs
     // under it.
     let summary_height = LINE + 4.0;

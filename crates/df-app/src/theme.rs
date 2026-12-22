@@ -609,6 +609,23 @@ pub fn louder(palette: &Palette) -> egui::Color32 {
     }
 }
 
+/// [`Palette::quiet`] for text on `fill`: itself wherever it can be read, and
+/// where it cannot, the first louder grey that can.
+///
+/// Quiet is measured against the pane. The cursor's fill is several steps
+/// brighter, and there mocha's came to 1.8:1: the size of the one row being
+/// looked at was the one that could not be read. A hovered row keeps quiet as
+/// it is (3.4:1), so the number does not change color under a passing pointer.
+pub fn quiet_on(palette: &Palette, fill: egui::Color32) -> egui::Color32 {
+    if contrast(palette.quiet, fill) >= FAINT_CONTRAST {
+        return palette.quiet;
+    }
+    [palette.subtext0, palette.subtext1]
+        .into_iter()
+        .find(|ink| contrast(*ink, fill) >= 3.5)
+        .unwrap_or(palette.text)
+}
+
 /// A one-point rule: a card's edge, a menu's separators, the hairline between
 /// two quiet tabs.
 ///
@@ -762,6 +779,11 @@ mod tests {
         assert_eq!(louder(&l), l.subtext1);
         let at = |a, b| (contrast(a, b) * 100.0).round() / 100.0;
         assert_eq!(at(Palette::default().quiet, Palette::default().base), 4.44);
+        for p in [&Palette::default(), &l] {
+            assert_eq!(quiet_on(p, p.base), p.quiet, "the pane's own grey");
+            let cursor = cursor_fill(p);
+            assert!(contrast(quiet_on(p, cursor), cursor) >= 3.5, "{cursor:?}");
+        }
         assert_eq!(at(l.quiet, l.base), 4.37);
 
         // A light ground dark enough that faint is already `subtext1`

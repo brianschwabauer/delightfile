@@ -328,10 +328,14 @@ pub fn rows(facts: &Facts) -> Vec<Row> {
     if let Some(git) = &facts.git {
         rows.push(Row::text("Git", git.clone()));
     }
-    rows.push(Row {
-        label: "SHA-256",
-        value: Value::Checksum,
-    });
+    // A checksum is of a file's bytes. A folder has none, and the row could
+    // only ever have answered with an error.
+    if facts.len.is_some() {
+        rows.push(Row {
+            label: "SHA-256",
+            value: Value::Checksum,
+        });
+    }
     rows
 }
 
@@ -822,9 +826,6 @@ pub struct Geometry {
     /// The band the rows' bar is pointed at by, while the rows are taller
     /// than the body ([`crate::scrollbar::band`]).
     pub band: Option<egui::Rect>,
-    /// Whether the file has permission bits to show ([`Facts::posix`]): the
-    /// title's octal is the card's only when it has.
-    pub posix: bool,
 }
 
 impl Geometry {
@@ -994,7 +995,6 @@ pub fn geometry(area: egui::Rect, bar_top: f32, spot: &Spot) -> Geometry {
         bits,
         action,
         close: Some(chrome::close_button_rect(card)),
-        posix: spot.facts.posix,
     }
 }
 
@@ -1090,27 +1090,8 @@ pub fn paint(
         egui::FontId::proportional(FONT + 2.0),
         palette.text,
     );
-    // The octal, up in the title row as well as beside the chips: it is the
-    // thing a person came to read off, and it should be findable without
-    // walking the card. Left of the `×`, which has the corner.
-    let octal_right = match geometry.close {
-        Some(close) => {
-            chrome::close_button(paint, close, hovers, ripples);
-            close.left() - crate::ui::GAP
-        }
-        None => geometry.card.right() - CARD_PAD,
-    };
-    if geometry.posix {
-        painter.text(
-            egui::pos2(
-                octal_right,
-                geometry.card.top() + CARD_PAD + chrome::CARD_ROW / 2.0,
-            ),
-            egui::Align2::RIGHT_CENTER,
-            octal(spot.facts.mode),
-            egui::FontId::monospace(FONT),
-            palette.quiet,
-        );
+    if let Some(close) = geometry.close {
+        chrome::close_button(paint, close, hovers, ripples);
     }
 
     for (index, rect) in geometry.rows.iter().enumerate() {
@@ -1157,7 +1138,11 @@ pub fn paint(
             &inside,
             egui::pos2(rect.left() + PAD_X, rect.center().y),
             row.label,
-            palette.quiet,
+            if on_cursor {
+                crate::theme::quiet_on(palette, palette.surface1)
+            } else {
+                palette.quiet
+            },
             (label_end - crate::ui::GAP - rect.left() - PAD_X).max(0.0),
         );
         match &row.value {
@@ -1318,18 +1303,12 @@ fn permissions(
         painter.text(
             egui::pos2(last.right() + TRIAD_GAP, last.center().y),
             egui::Align2::LEFT_CENTER,
-            format!("{}  {}", octal(spot.facts.mode), rwx(spot.facts.mode)),
+            // The number alone. The chips already are the nine letters.
+            octal(spot.facts.mode),
             egui::FontId::monospace(FONT),
             crate::theme::louder(palette),
         );
     }
-}
-
-/// The nine characters, as `ls` writes them.
-pub fn rwx(mode: u32) -> String {
-    BITS.iter()
-        .map(|(bit, letter, _)| if mode & bit != 0 { *letter } else { '-' })
-        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1655,10 +1634,6 @@ mod tests {
     #[test]
     fn toggling_a_bit_moves_exactly_that_bit() {
         assert_eq!(octal(0o644), "0644");
-        assert_eq!(rwx(0o644), "rw-r--r--");
-        assert_eq!(rwx(0o755), "rwxr-xr-x");
-        assert_eq!(rwx(0), "---------");
-        assert_eq!(rwx(0o777), "rwxrwxrwx");
 
         // Chip 2 is the owner's execute bit.
         assert_eq!(toggle(0o644, 2), 0o744);
