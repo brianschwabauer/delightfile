@@ -62,7 +62,9 @@ const CONNECT_WAIT: Duration = Duration::from_secs(10);
 const VOLUMES: &str = "/Volumes";
 
 /// No mount asks questions in a terminal here: Finder asks in its own dialog.
-pub const TERMINAL_MOUNT: Option<&str> = None;
+pub fn terminal_mount() -> Option<String> {
+    None
+}
 
 /// What a connect says when nothing new appeared under `/Volumes` in
 /// [`CONNECT_WAIT`]: Finder was handed the address, and whether it connected

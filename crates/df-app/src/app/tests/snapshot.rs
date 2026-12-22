@@ -13,7 +13,9 @@
 //! ```
 //!
 //! `TMPDIR` matters: the thumbnail cache lives under it (yazi's layout), and a
-//! picture in the listing or the preview writes there.
+//! picture in the listing or the preview writes there. `XDG_CONFIG_HOME` is read:
+//! a `delightfile.toml` in it is the way to try an opener without starting a real
+//! program.
 //!
 //! Without `DF_SNAPSHOT_ROOT` the app opens on a seeded folder of its own
 //! (folders, text, a picture made on the spot), removed afterwards.
@@ -380,7 +382,12 @@ fn snapshot() {
         }
     };
     let state = scratch.join("state").join("state");
-    let mut app = App::for_test(Config::default(), root, state);
+    // The openers above all: `key o` on the defaults starts a real editor on
+    // the desktop somebody is working at.
+    // A rule that failed to parse would leave them in place, so it stops here.
+    let loaded = df_core::config::load();
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    let mut app = App::for_test(loaded.config, root, state);
     settle(app.tabs.active_mut(), &app.scanner);
     let mut driver = Driver::new(app, out);
     driver.frames(3);

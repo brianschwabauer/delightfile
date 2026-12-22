@@ -8,10 +8,10 @@
 //! signals delightfile's group and not the editor's, and quitting delightfile
 //! sends nothing to either. Nothing forks in between, so the child is
 //! delightfile's own until it exits, and a zombie after that unless somebody
-//! collects it; [`release`] hands it to a thread that does.
+//! collects it, which [`crate::open::watch`] does.
 
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command};
+use std::process::Command;
 
 pub use crate::platform::unix::open::*;
 
@@ -23,20 +23,6 @@ pub fn detached_argv(argv: Vec<String>) -> Vec<String> {
 /// Start the child as the leader of a process group of its own.
 pub fn detach(command: &mut Command) {
     command.process_group(0);
-}
-
-/// Collect the child when it exits, on a thread of its own, so that an
-/// editor closed an hour later leaves no zombie behind while delightfile
-/// runs on.
-pub fn release(mut child: Child) {
-    let spawned = std::thread::Builder::new()
-        .name("opener-reaper".to_string())
-        .spawn(move || {
-            let _ = child.wait();
-        });
-    if let Err(error) = spawned {
-        log::warn!("could not start a thread to collect a launched program: {error}");
-    }
 }
 
 #[cfg(test)]
@@ -67,6 +53,7 @@ mod tests {
             r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; sleep 1"#,
             std::slice::from_ref(&note),
             &dir,
+            Box::new(|_| {}),
         )
         .expect("spawned");
 

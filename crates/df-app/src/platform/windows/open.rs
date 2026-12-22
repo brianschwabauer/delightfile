@@ -51,6 +51,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::open::Failed;
 use windows_sys::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
@@ -82,16 +83,19 @@ fn opener(command: &str, paths: &[PathBuf], cwd: &Path) -> io::Result<Command> {
 
 /// Start an opener and do not wait for it: its own process group, no
 /// standard streams.
-pub fn spawn_detached(command: &str, paths: &[PathBuf], cwd: &Path) -> io::Result<()> {
+pub fn spawn_detached(
+    command: &str,
+    paths: &[PathBuf],
+    cwd: &Path,
+    failed: Failed,
+) -> io::Result<()> {
     let mut command = opener(command, paths, cwd)?;
     command
         .creation_flags(CREATE_NEW_PROCESS_GROUP)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // Nothing waits for it: a Windows process leaves no zombie, and the
-    // handle is closed when `Child` is dropped.
-    command.spawn()?;
+    crate::open::watch(command.spawn()?, failed);
     Ok(())
 }
 
@@ -139,14 +143,14 @@ fn typed(line: &str, paths: &[PathBuf], cwd: &Path) -> Command {
 }
 
 /// Start a typed `;` line and do not wait for it.
-pub fn spawn_typed(line: &str, paths: &[PathBuf], cwd: &Path) -> io::Result<()> {
+pub fn spawn_typed(line: &str, paths: &[PathBuf], cwd: &Path, failed: Failed) -> io::Result<()> {
     typed(line, paths, cwd)
         .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()?;
-    Ok(())
+        .spawn()
+        .map(|child| crate::open::watch(child, failed))
 }
 
 /// Run a typed `:` line to completion, on a task worker.

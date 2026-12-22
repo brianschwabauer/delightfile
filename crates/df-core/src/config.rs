@@ -5,7 +5,7 @@
 //! **Defaults ARE Brian's current yazi config.** A fresh install is day-one
 //! home: ratio `[1,4,3]`, dir-first case-insensitive alphabetical sort, the
 //! size linemode, hidden files off, `scrolloff = 5`, 10/10 task workers, the
-//! nine goto bookmarks, the opener rules from `yazi.toml`, and the nineteen
+//! goto bookmarks, the opener rules from `yazi.toml`, and the nineteen
 //! custom directory icons from `theme.toml` (PLAN §3 says twenty; the file has
 //! nineteen, and the file wins). So the constants below are not
 //! "sensible defaults" chosen in the abstract — they are a transcription, and
@@ -180,143 +180,14 @@ pub const DEFAULT_IMAGE_QUALITY: u8 = 80;
 /// The `g` chord's bookmarks, in which-key order: key, path, description.
 /// `~` is expanded at use time so `$HOME` can move.
 ///
-/// This and the two opener tables below are Linux's; a fresh install reads
-/// its platform's through [`crate::platform::defaults`], where macOS and
-/// Windows have all three of their own.
+/// This and the rules below are Linux's; a fresh install reads its platform's
+/// through [`crate::platform::defaults`], where macOS and Windows have their
+/// own, and where Linux leaves out a folder that is not there.
 pub const DEFAULT_BOOKMARKS: &[(&str, &str, &str)] = &[
     ("h", "~", "Go home"),
     ("c", "~/.config", "Go to ~/.config"),
     ("d", "~/Downloads", "Go to ~/Downloads"),
     ("w", "~/Work", "Go to ~/Work"),
-    ("s", "/mnt/schwabserverroot", "Go to the server"),
-    ("p", "/mnt/schwabserverroot/plex", "Go to plex"),
-    (
-        "a",
-        "/mnt/schwabserverroot/files/Projects",
-        "Go to the archive",
-    ),
-    ("1", "sftp://showandtour1", "Go to showandtour1"),
-    ("2", "sftp://showandtour2", "Go to showandtour2"),
-];
-
-/// Openers a rule can name: id, command, blocking, description.
-///
-/// The `setsid uwsm-app --` prefix is how a launched program is detached from
-/// delightfile's own process group and handed to the compositor's scope — kill
-/// the file manager and the editor you opened from it stays up. `block = true`
-/// means delightfile waits, which only bulk-rename wants.
-///
-/// **`edit` is a terminal, not a wait.** yazi runs `$EDITOR` blocking because
-/// yazi *is* a terminal: it hands its own tty to the editor and takes it back.
-/// delightfile is a window with no tty to hand over, so a blocking `nvim` had
-/// nowhere to draw and did nothing at all. It gets a terminal of its own
-/// instead — `$TERMINAL`, ghostty when unset — launched the way everything
-/// else here is.
-///
-/// `builtin:` is not a shell command: it names a job delightfile does itself.
-/// The three `builtin:extract…` openers fill the gap PLAN §6 calls out — yazi
-/// shells out to a plugin for this, and archives get no extract rule at all in
-/// the config being ported, which is the one thing the rules were missing.
-/// `extract` makes a folder named after the archive, `extract-here` spills it
-/// into the directory it is in, and `extract-merged` puts several archives into
-/// one folder (the picker only offers it when several are selected).
-///
-/// `print` is the fourth: the print card, then CUPS, over a PDF of the
-/// file — the file itself when it is one, a page delightfile writes for a
-/// picture, and LibreOffice's rendering of anything else. It is Linux's
-/// alone, because Linux's is the only platform that prints yet; the macOS
-/// and Windows tables do not name it.
-pub const DEFAULT_OPENERS: &[(&str, &str, bool, &str)] = &[
-    (
-        "edit",
-        r#"setsid uwsm-app -- "${TERMINAL:-ghostty}" -e "${EDITOR:-vi}" "$@" >/dev/null 2>&1"#,
-        false,
-        "Edit in $EDITOR",
-    ),
-    (
-        "zed",
-        r#"setsid uwsm-app -- zeditor "$@" >/dev/null 2>&1"#,
-        false,
-        "Open in Zed",
-    ),
-    (
-        "zed-workspace",
-        r#"setsid uwsm-app -- zeditor "$1" >/dev/null 2>&1"#,
-        false,
-        "Open as a Zed workspace",
-    ),
-    (
-        "terminal-here",
-        r#"setsid uwsm-app -- "${TERMINAL:-ghostty}" --working-directory="$1" >/dev/null 2>&1"#,
-        false,
-        "Open a terminal here",
-    ),
-    // The file's counterpart to `terminal-here`: a shell in the directory the
-    // file is in, which is where you want one after looking at a file.
-    (
-        "terminal-at",
-        r#"setsid uwsm-app -- "${TERMINAL:-ghostty}" --working-directory="$(dirname "$1")" >/dev/null 2>&1"#,
-        false,
-        "Terminal here",
-    ),
-    (
-        "open-in-chrome",
-        r#"setsid uwsm-app -- google-chrome-stable "$@" >/dev/null 2>&1"#,
-        false,
-        "Open in Chrome",
-    ),
-    (
-        "delightviewer",
-        r#"setsid uwsm-app -- delightviewer --autoplay "$1" >/dev/null 2>&1"#,
-        false,
-        "Open",
-    ),
-    (
-        "delightviewer-edit",
-        r#"setsid uwsm-app -- delightviewer --edit "$1" >/dev/null 2>&1"#,
-        false,
-        "Edit",
-    ),
-    (
-        "edit-image",
-        r#"setsid uwsm-app -- pinta "$@" >/dev/null 2>&1"#,
-        false,
-        "Edit in Pinta",
-    ),
-    (
-        "set-wallpaper",
-        r#"system-cmd-wallpaper-set "$1""#,
-        false,
-        "Set as wallpaper",
-    ),
-    (
-        "optimize-avif",
-        r#"system-cmd-image-optimize-yazi "$@""#,
-        false,
-        "Optimize to AVIF",
-    ),
-    (
-        "bulk-rename",
-        r#"zeditor --new --wait "$@""#,
-        true,
-        "Bulk rename in Zed",
-    ),
-    ("open", r#"xdg-open "$1""#, false, "Open"),
-    ("play", r#"mpv --force-window "$@""#, false, "Play in mpv"),
-    ("extract", "builtin:extract", false, "Extract to folder"),
-    (
-        "extract-here",
-        "builtin:extract-here",
-        false,
-        "Extract here",
-    ),
-    (
-        "extract-merged",
-        "builtin:extract-merged",
-        false,
-        "Extract all into one folder",
-    ),
-    ("print", "builtin:print", false, "Print…"),
 ];
 
 /// Opener rules, matched top-down. Transcribed from `yazi.toml`'s
@@ -334,7 +205,8 @@ pub const DEFAULT_OPENERS: &[(&str, &str, bool, &str)] = &[
 ///   instead — or the last but `print`, below — bar bulk-rename's and the
 ///   archives' (`extract`, then `open`). A rule that `reveal` was the only
 ///   alternative in gets `open`, so `O` still offers the system default.
-/// - **`edit` runs in a terminal** (see [`DEFAULT_OPENERS`]).
+/// - **`edit` runs in a terminal** (see `platform/linux/defaults.rs`, which
+///   also decides what each name here comes down to on this machine).
 ///
 /// And one row yazi had no use for: **`print`**, last in every rule for a
 /// file a page can be made of — a PDF, a picture, text and source, and the
@@ -349,7 +221,7 @@ pub const DEFAULT_OPENERS: &[(&str, &str, bool, &str)] = &[
 /// nothing. A `.gcode` is `text/plain` to every detector on the machine, which
 /// would open a 40 MB toolpath in a text editor.
 pub const DEFAULT_RULES: &[(&str, &str, &[&str])] = &[
-    ("glob", "bulk-rename.txt", &["bulk-rename"]),
+    ("glob", "bulk-rename.txt", &["bulk-rename", "open"]),
     (
         "glob",
         "*.{stl,obj,ply,3mf}",
@@ -998,6 +870,18 @@ impl Opener {
     }
 }
 
+/// A platform's opener table as the config holds it.
+fn shipped(rows: Vec<(&'static str, String, bool, &'static str)>) -> Vec<Opener> {
+    rows.into_iter()
+        .map(|(name, command, block, description)| Opener {
+            name: name.to_string(),
+            command,
+            block,
+            description: description.to_string(),
+        })
+        .collect()
+}
+
 /// What a rule matches on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Matcher {
@@ -1054,15 +938,7 @@ impl Default for Config {
             tasks: TasksConfig::default(),
             preview: PreviewConfig::default(),
             goto: default_bookmarks(),
-            openers: crate::platform::defaults::openers()
-                .into_iter()
-                .map(|(name, command, block, description)| Opener {
-                    name: name.to_string(),
-                    command,
-                    block,
-                    description: description.to_string(),
-                })
-                .collect(),
+            openers: shipped(crate::platform::defaults::openers()),
             rules: crate::platform::defaults::RULES
                 .iter()
                 .map(|(kind, pattern, openers)| OpenRule {
@@ -1080,6 +956,16 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The shipped config with another machine's opener table. For tests of
+    /// the rules, which would otherwise be tests of what is installed where
+    /// they run.
+    pub fn with_openers(rows: Vec<(&'static str, String, bool, &'static str)>) -> Config {
+        Config {
+            openers: shipped(rows),
+            ..Config::default()
+        }
+    }
+
     pub fn opener(&self, name: &str) -> Option<&Opener> {
         self.openers.iter().find(|o| o.name == name)
     }
@@ -1103,7 +989,13 @@ impl Config {
                 Matcher::Name(pattern) => pattern.matches(&dir_name),
             };
             if hit {
-                return rule.openers.iter().filter_map(|n| self.opener(n)).collect();
+                let mut openers: Vec<&Opener> = Vec::new();
+                for opener in rule.openers.iter().filter_map(|n| self.opener(n)) {
+                    if !openers.iter().any(|o| o.command == opener.command) {
+                        openers.push(opener);
+                    }
+                }
+                return openers;
             }
         }
         Vec::new()
@@ -2295,26 +2187,25 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn default_bookmarks_are_the_goto_table() {
+        // A folder this home does not have is left out, `~` never is.
+        let home = crate::platform::dirs::home().expect("a home");
+        let expected: Vec<(&str, &str)> = DEFAULT_BOOKMARKS
+            .iter()
+            .filter(|(_, path, _)| home.join(path.trim_start_matches(['~', '/'])).is_dir())
+            .map(|(key, path, _)| (*key, *path))
+            .collect();
         let c = Config::default();
-        let pairs: Vec<(&str, &str)> = c
+        let shipped: Vec<(&str, &str)> = c
             .goto
             .iter()
             .map(|b| (b.key.as_str(), b.path.as_str()))
             .collect();
-        assert_eq!(
-            pairs,
-            vec![
-                ("h", "~"),
-                ("c", "~/.config"),
-                ("d", "~/Downloads"),
-                ("w", "~/Work"),
-                ("s", "/mnt/schwabserverroot"),
-                ("p", "/mnt/schwabserverroot/plex"),
-                ("a", "/mnt/schwabserverroot/files/Projects"),
-                ("1", "sftp://showandtour1"),
-                ("2", "sftp://showandtour2"),
-            ]
-        );
+        assert_eq!(shipped, expected);
+        assert_eq!(shipped[0], ("h", "~"));
+        // Nobody else's machine has our servers on it.
+        for (_, path, _) in DEFAULT_BOOKMARKS {
+            assert!(path.starts_with('~'), "{path}");
+        }
     }
 
     #[test]
@@ -2338,7 +2229,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn opener_rules_match_by_mime_and_by_glob() {
-        let c = Config::default();
+        let c = Config::with_openers(crate::platform::defaults::openers_with_everything());
         let names =
             |v: Vec<&Opener>| -> Vec<String> { v.into_iter().map(|o| o.name.clone()).collect() };
         // Mime.
@@ -2485,10 +2376,10 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn edit_opens_a_terminal_and_nothing_reveals() {
-        let c = Config::default();
+        let c = Config::with_openers(crate::platform::defaults::openers_with_everything());
         let edit = c.opener("edit").expect("edit");
         assert!(!edit.block, "a blocking editor from a window has no tty");
-        assert!(edit.command.contains("${TERMINAL:-ghostty}"));
+        assert!(edit.command.starts_with("uwsm-app -- ghostty -e "));
         assert!(edit.command.contains("${EDITOR:-vi}"));
         assert_eq!(edit.description, "Edit in $EDITOR");
 

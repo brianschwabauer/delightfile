@@ -73,8 +73,9 @@ Factual basis: `appendix-inventory-df-core.md` §2 `config`, `state`, `zoxide`,
 
 ## 2. Openers and rules (`platform::defaults`, M2.17 / W4.3)
 
-Linux: `DEFAULT_OPENERS` and `DEFAULT_RULES` at `crates/df-core/src/config.rs:192–375`,
-unchanged.
+Linux: `openers()` in `crates/df-core/src/platform/linux/defaults.rs`, each row the first of
+its programs on `PATH` (since 2026-12-21; `DEFAULT_OPENERS` before that), and
+`DEFAULT_RULES` in `crates/df-core/src/config.rs`.
 
 ### 2.1 macOS openers (shell strings, run by `$SHELL -c` with `$1`/`$@` positional)
 

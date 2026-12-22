@@ -138,8 +138,11 @@ pub fn devices_from(objects: &[(String, Interfaces)]) -> Vec<Device> {
 /// where it can ask them. `$1` is the address, handed over as an *argument* by
 /// [`crate::open::spawn_detached`] and never spliced into this line: a URL is
 /// text somebody typed.
-pub const TERMINAL_MOUNT: Option<&str> =
-    Some(r#"setsid uwsm-app -- "${TERMINAL:-ghostty}" -e gio mount "$1""#);
+///
+/// `None` on a machine with no terminal to ask in.
+pub fn terminal_mount() -> Option<String> {
+    df_core::platform::defaults::in_terminal(r#"gio mount "$1""#)
+}
 
 /// What a connect that came back with no share to go to says in place of
 /// "Connected to": nothing, since `gio mount` has said it is done by then and

@@ -1,15 +1,16 @@
 //! Running a snippet on Linux and macOS: `$SHELL -c '<snippet>' delightfile
 //! <path>…`, the mechanism `crate::open`'s essay describes, moved here
 //! unchanged. How a child is detached from the window is each target's own:
-//! `setsid --fork` in front of the argv on Linux
+//! `setsid` in front of the argv on Linux
 //! ([`crate::platform::open::detached_argv`]), a process group of its own on
-//! macOS ([`crate::platform::open::detach`]), and on macOS a thread that
-//! collects the child when it exits ([`crate::platform::open::release`]).
+//! macOS ([`crate::platform::open::detach`]). Either way the child is
+//! delightfile's until it exits, and [`crate::open::watch`] collects it then.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::platform::open::{detach, detached_argv, release};
+use crate::open::Failed;
+use crate::platform::open::{detach, detached_argv};
 
 /// `$0` for every snippet delightfile runs.
 const ARGV0: &str = "delightfile";
@@ -21,6 +22,20 @@ pub fn shell_program() -> String {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "/bin/sh".to_string())
+}
+
+/// The shell an opener's command is for: the user's, unless it is one that does
+/// not read `"$1"` and `"$@"`. fish spells them `$argv`, and csh and nushell
+/// something else again, so under those every opener would open nothing; `sh`
+/// reads them everywhere. A typed line is still the user's own shell's.
+fn opener_shell(shell: String) -> String {
+    const POSIX: [&str; 8] = ["sh", "bash", "zsh", "dash", "ash", "ksh", "mksh", "busybox"];
+    let name = Path::new(&shell).file_name().and_then(|n| n.to_str());
+    if name.is_some_and(|name| POSIX.contains(&name)) {
+        shell
+    } else {
+        "/bin/sh".to_string()
+    }
 }
 
 /// The full argv for running `snippet` over `paths`.
@@ -46,11 +61,25 @@ fn command_from(argv: &[String], cwd: &Path) -> Option<Command> {
     Some(command)
 }
 
-/// Start `snippet` and do not wait for it (`;`, and every non-blocking opener).
-pub fn spawn_detached(snippet: &str, paths: &[PathBuf], cwd: &Path) -> std::io::Result<()> {
-    let plain = shell_argv(&shell_program(), snippet, paths);
-    let argv = detached_argv(plain.clone());
-    let detached = argv.len() != plain.len();
+/// Start an opener's `snippet` and do not wait for it. `failed` is told when it
+/// ends badly soon after ([`crate::open::watch`]).
+pub fn spawn_detached(
+    snippet: &str,
+    paths: &[PathBuf],
+    cwd: &Path,
+    failed: Failed,
+) -> std::io::Result<()> {
+    start(&opener_shell(shell_program()), snippet, paths, cwd, failed)
+}
+
+fn start(
+    shell: &str,
+    snippet: &str,
+    paths: &[PathBuf],
+    cwd: &Path,
+    failed: Failed,
+) -> std::io::Result<()> {
+    let argv = detached_argv(shell_argv(shell, snippet, paths));
     let mut command =
         command_from(&argv, cwd).ok_or_else(|| std::io::Error::other("empty command"))?;
     command
@@ -58,21 +87,18 @@ pub fn spawn_detached(snippet: &str, paths: &[PathBuf], cwd: &Path) -> std::io::
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     detach(&mut command);
-    let mut child = command.spawn()?;
-    if detached {
-        // `setsid --fork` is gone the instant it has forked, so this reaps a
-        // process that has already exited rather than waiting on the editor.
-        let _ = child.wait();
-    } else {
-        release(child);
-    }
+    crate::open::watch(command.spawn()?, failed);
     Ok(())
 }
 
-/// Run `snippet` to completion (`:`, and `block = true` openers). Called on a
-/// task worker, never on the UI thread.
+/// Run a `block = true` opener's `snippet` to completion. Called on a task
+/// worker, never on the UI thread.
 pub fn run_blocking(snippet: &str, paths: &[PathBuf], cwd: &Path) -> std::io::Result<i32> {
-    let argv = shell_argv(&shell_program(), snippet, paths);
+    finish(&opener_shell(shell_program()), snippet, paths, cwd)
+}
+
+fn finish(shell: &str, snippet: &str, paths: &[PathBuf], cwd: &Path) -> std::io::Result<i32> {
+    let argv = shell_argv(shell, snippet, paths);
     let mut command =
         command_from(&argv, cwd).ok_or_else(|| std::io::Error::other("empty command"))?;
     let status = command.status()?;
@@ -80,14 +106,19 @@ pub fn run_blocking(snippet: &str, paths: &[PathBuf], cwd: &Path) -> std::io::Re
     Ok(df_core::platform::process::exit_code(&status))
 }
 
-/// A typed `;` line: a shell snippet, exactly as an opener is here.
-pub fn spawn_typed(line: &str, paths: &[PathBuf], cwd: &Path) -> std::io::Result<()> {
-    spawn_detached(line, paths, cwd)
+/// A typed `;` line: a snippet as an opener is, in the user's own shell.
+pub fn spawn_typed(
+    line: &str,
+    paths: &[PathBuf],
+    cwd: &Path,
+    failed: Failed,
+) -> std::io::Result<()> {
+    start(&shell_program(), line, paths, cwd, failed)
 }
 
-/// A typed `:` line: a shell snippet, exactly as a blocking opener is here.
+/// A typed `:` line: a snippet as a blocking opener is, in the user's own shell.
 pub fn run_typed(line: &str, paths: &[PathBuf], cwd: &Path) -> std::io::Result<i32> {
-    run_blocking(line, paths, cwd)
+    finish(&shell_program(), line, paths, cwd)
 }
 
 /// `builtin:shell-open`, which no opener table here names: unsupported, and
@@ -115,6 +146,16 @@ pub fn install_verb(_path: &Path, _done: &dyn Fn() -> bool) -> std::io::Result<b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_opener_is_never_given_to_a_shell_that_cannot_read_it() {
+        let shell = |s: &str| opener_shell(s.to_string());
+        assert_eq!(shell("/usr/bin/zsh"), "/usr/bin/zsh");
+        assert_eq!(shell("/bin/bash"), "/bin/bash");
+        assert_eq!(shell("/usr/bin/fish"), "/bin/sh");
+        assert_eq!(shell("/usr/bin/nu"), "/bin/sh");
+        assert_eq!(shell("tcsh"), "/bin/sh");
+    }
 
     /// The contract every opener rule in the shipped config depends on: the
     /// snippet is `-c`'s argument, `$0` is delightfile, and the paths start at

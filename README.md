@@ -430,10 +430,14 @@ Hold a prefix key and a which-key card lists what follows it.
 ## Configuration
 
 `~/.config/delightfile/delightfile.toml`, `keymap.toml` and `theme.toml`. All three are
-optional. The defaults are a port of my yazi config, so they carry its opener rules (with
-delightfile's own edits), the same `[1, 4, 3]` column ratio, catppuccin-mocha, and the
-nineteen custom directory icons. The one thing yazi never had is a light side, and that
-follows the desktop.
+optional. The defaults are a port of my yazi config: its opener rules (with delightfile's
+own edits), the same `[1, 4, 3]` column ratio, catppuccin-mocha, and the nineteen custom
+directory icons. The one thing yazi never had is a light side, and that follows the
+desktop.
+
+On Linux each opener runs the first of its programs that is installed (Zed, then whatever
+`xdg-open` picks; `$TERMINAL`, then the terminals it knows), and one with none of them is
+not offered. An opener whose program fails to start says so in a toast.
 
 Printing is one of those openers, `print`, last in `O` for PDFs, pictures, office
 documents (Word, PowerPoint, Excel, OpenDocument, RTF), text, markdown and code. It puts

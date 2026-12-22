@@ -42,16 +42,63 @@ pub enum Line {
     Typed,
 }
 
+/// Told the exit code of a launched program that ended badly, on the thread
+/// that saw it.
+pub type Failed = Box<dyn FnOnce(i32) + Send>;
+
+/// How soon after starting a program has to end for its failure to be the
+/// launch's: long enough for `xdg-open` to look for a program and give up, too
+/// short for anyone to have used what opened and closed it.
+const LAUNCH: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// See `child` to its end on a thread of its own: collected when it exits, so
+/// an editor closed an hour from now leaves no zombie behind, and `failed` told
+/// if it was over within [`LAUNCH`] and said so with its exit code.
+///
+/// Nobody is watching a launched program's output, so without this an opener
+/// whose program is missing is a key that does nothing.
+pub fn watch(mut child: std::process::Child, failed: Failed) {
+    let started = std::time::Instant::now();
+    let spawned = std::thread::Builder::new()
+        .name("opener-watch".to_string())
+        .spawn(move || {
+            let Ok(status) = child.wait() else {
+                return;
+            };
+            if !status.success() && started.elapsed() < LAUNCH {
+                failed(df_core::platform::process::exit_code(&status));
+            }
+        });
+    if let Err(e) = spawned {
+        log::warn!("could not start a thread to watch a launched program: {e}");
+    }
+}
+
+/// What a toast says of a launch that ended badly: `label` is the opener's name
+/// for itself, or the typed line.
+pub fn failure_text(label: &str, command: &str, code: i32) -> String {
+    // xdg-open's own: 3, no way to open it; 4, the way there was did not work.
+    if command.starts_with("xdg-open ") && matches!(code, 3 | 4) {
+        return "No program is set to open this kind of file".to_string();
+    }
+    match code {
+        // The shell's own: found but not runnable, and not found.
+        126 | 127 => format!("{label}: the program is not installed"),
+        code => format!("{label}: exit {code}"),
+    }
+}
+
 /// Start `line` over `paths` from `cwd`, and do not wait for it.
 pub fn spawn(
     line: Line,
     text: &str,
     paths: &[PathBuf],
     cwd: &std::path::Path,
+    failed: Failed,
 ) -> std::io::Result<()> {
     match line {
-        Line::Opener => spawn_detached(text, paths, cwd),
-        Line::Typed => spawn_typed(text, paths, cwd),
+        Line::Opener => spawn_detached(text, paths, cwd, failed),
+        Line::Typed => spawn_typed(text, paths, cwd, failed),
     }
 }
 
@@ -549,12 +596,21 @@ pub fn paint_picker(
 mod tests {
     use super::*;
 
+    /// The shipped config, on Linux with every program its openers could use,
+    /// so what is tested is the table and not this machine.
+    fn shipped() -> Config {
+        #[cfg(target_os = "linux")]
+        return Config::with_openers(df_core::platform::defaults::openers_with_everything());
+        #[cfg(not(target_os = "linux"))]
+        Config::default()
+    }
+
     /// "Open terminal here" is the folder's own opener, whose `$1` is the
     /// folder — not the file's, which would open in the folder's parent — and
     /// a config without it has nothing to find rather than something else.
     #[test]
     fn the_terminal_opener_is_the_one_a_folder_row_offers() {
-        let config = Config::default();
+        let config = shipped();
         let choice = named(&config, TERMINAL_OPENER).expect("shipped");
         assert_eq!(choice.name, "terminal-here");
         assert!(!choice.block, "a terminal must not hold the window");
@@ -584,7 +640,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn opener_rules_pick_by_glob_then_mime() {
-        let config = Config::default();
+        let config = Config::with_openers(df_core::platform::defaults::openers_with_everything());
         let names = |name: &str, mime: &str, is_dir: bool| -> Vec<String> {
             config
                 .openers_for(name, mime, is_dir)
@@ -634,7 +690,7 @@ mod tests {
         // runs in a terminal of its own now, detached like every other launch.
         let edit = config.opener("edit").expect("edit");
         assert!(!edit.block, "edit must not block: {}", edit.command);
-        assert!(edit.command.starts_with("setsid uwsm-app -- "));
+        assert!(edit.command.starts_with("uwsm-app -- ghostty -e "));
         // …and nothing reveals: from a file manager, that opened another one.
         assert!(config.opener("reveal").is_none());
         assert!(
@@ -793,7 +849,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn printable_files_end_in_print_and_folders_do_not() {
-        let config = Config::default();
+        let config = shipped();
         for name in ["paper.pdf", "cat.png", "letter.docx", "notes.md"] {
             let choices = choices_for(&config, &file(name));
             let last = choices.last().expect(name);

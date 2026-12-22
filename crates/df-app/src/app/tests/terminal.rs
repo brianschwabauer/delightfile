@@ -105,7 +105,7 @@ fn without_the_opener_the_key_says_which_one_is_missing() {
     ctrl_t(&mut app, &ctx);
     assert_eq!(
         toast_text(&app),
-        Some("No terminal-here opener in delightfile.toml")
+        Some("No terminal found. Set $TERMINAL, or [opener.terminal-here] in delightfile.toml")
     );
 }
 

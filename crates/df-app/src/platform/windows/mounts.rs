@@ -64,7 +64,9 @@ const CONNECT_WAIT: Duration = Duration::from_secs(10);
 
 /// No mount asks questions in a terminal here: Explorer asks in its own
 /// dialog.
-pub const TERMINAL_MOUNT: Option<&str> = None;
+pub fn terminal_mount() -> Option<String> {
+    None
+}
 
 /// What a connect says when the share did not answer in [`CONNECT_WAIT`]:
 /// Explorer was handed it, and whether it connected is behind Explorer's

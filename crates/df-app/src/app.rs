@@ -1761,6 +1761,12 @@ pub struct App {
     /// replaces the channel every time it is called, so a second call would
     /// silently orphan the first receiver.
     task_events: crossbeam_channel::Receiver<TaskEvent>,
+    /// What launched programs that ended badly have to say
+    /// ([`App::launch_failure`]).
+    launch_failures: (
+        crossbeam_channel::Sender<String>,
+        crossbeam_channel::Receiver<String>,
+    ),
     ops: Vec<PendingOp>,
     /// The undo stack (PLAN §5).
     journal: Journal,
@@ -2696,6 +2702,7 @@ impl App {
             nerd: false,
             state,
             state_due: WriteBehind::default(),
+            launch_failures: crossbeam_channel::unbounded(),
             thumbs: None,
             columns: 1,
             pane_step: ui::ROW_HEIGHT,
@@ -2941,6 +2948,10 @@ impl App {
         // committed.
         if landed_here {
             self.visual = None;
+        }
+        while let Ok(message) = self.launch_failures.1.try_recv() {
+            self.toasts.error(message, now);
+            changed = true;
         }
         if let Some(thumbs) = &mut self.thumbs {
             if thumbs.poll(ctx.as_ref()) {
@@ -6929,9 +6940,22 @@ impl App {
             );
             return;
         }
-        if let Err(e) = open::spawn_detached(&choice.command, &paths, &cwd) {
+        let failed = self.launch_failure(&choice.description, &choice.command);
+        if let Err(e) = open::spawn_detached(&choice.command, &paths, &cwd, failed) {
             self.toasts.error(format!("{}: {e}", choice.name), now);
         }
+    }
+
+    /// What a launch tells when its program ends badly: the toast's words, sent
+    /// to [`App::poll_workers`] and the window woken to show them.
+    fn launch_failure(&self, label: &str, command: &str) -> open::Failed {
+        let failures = self.launch_failures.0.clone();
+        let waker = self.waker.named("launch");
+        let (label, command) = (label.to_string(), command.to_string());
+        Box::new(move |code| {
+            let _ = failures.send(open::failure_text(&label, &command, code));
+            waker.wake();
+        })
     }
 
     /// `Ctrl+t`, and "Open terminal here" in the folder menu, the app menu's
@@ -6954,7 +6978,10 @@ impl App {
         match open::named(&self.config, open::TERMINAL_OPENER) {
             Some(choice) => self.launch_in(&choice, vec![dir], cwd, now),
             None => self.toasts.notice(
-                format!("No {} opener in delightfile.toml", open::TERMINAL_OPENER),
+                format!(
+                    "No terminal found. Set $TERMINAL, or [opener.{}] in delightfile.toml",
+                    open::TERMINAL_OPENER
+                ),
                 now,
             ),
         }
@@ -6983,7 +7010,8 @@ impl App {
         now: Instant,
     ) {
         if !block {
-            match open::spawn(line, snippet, &paths, &cwd) {
+            let failed = self.launch_failure(&open::short(snippet), snippet);
+            match open::spawn(line, snippet, &paths, &cwd, failed) {
                 Ok(()) => self
                     .toasts
                     .notice(format!("{} — started", open::short(snippet)), now),
@@ -8812,15 +8840,16 @@ impl App {
                 // A platform with no such terminal has no connect that asks
                 // for one either; were one to, this says so rather than
                 // leaving the question unanswered in silence.
-                let Some(terminal) = crate::platform::mounts::TERMINAL_MOUNT else {
+                let Some(terminal) = crate::platform::mounts::terminal_mount() else {
                     self.toasts.error(
-                        "A terminal for the server's questions is not available on this platform",
+                        "The server has questions and there is no terminal here to ask them in",
                         now,
                     );
                     return;
                 };
                 let cwd = self.child_cwd();
-                match open::spawn_detached(terminal, &[PathBuf::from(url)], &cwd) {
+                let failed = self.launch_failure("The terminal", &terminal);
+                match open::spawn_detached(&terminal, &[PathBuf::from(url)], &cwd, failed) {
                     Ok(()) => self
                         .toasts
                         .notice("Enter your credentials in the terminal", now),
