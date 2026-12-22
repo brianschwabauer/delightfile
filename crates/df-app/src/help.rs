@@ -742,7 +742,10 @@ mod tests {
     fn the_sheet_is_read_out_of_the_registry() {
         let registry = Registry::defaults();
         let rows = all_rows(&registry, &ContextStack::browser(), WhenFlags::NONE);
-        assert!(rows.iter().any(|r| r.id == "quit" && r.keys == ["q"]));
+        // A Mac has Cmd+Q for it as well, on the same row.
+        assert!(rows
+            .iter()
+            .any(|r| r.id == "quit" && r.keys.iter().any(|k| k == "q")));
         assert!(rows
             .iter()
             .any(|r| r.id == "sort-mtime" && r.keys == [", m"]));
