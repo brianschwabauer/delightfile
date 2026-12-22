@@ -205,7 +205,10 @@ impl App {
             .as_ref()
             .and_then(|snapshot| snapshot.live_of(&entry.path))
             .unwrap_or_else(|| entry.path.clone());
-        let folder = live.parent().map(Path::to_path_buf).unwrap_or_else(|| live.clone());
+        let folder = live
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| live.clone());
         let Some(found) = self.snapshots_of(&folder, now) else {
             return;
         };
@@ -331,7 +334,9 @@ fn facts(dir: bool, size: u64, modified: Option<SystemTime>) -> String {
 
 /// The nearest folder at or above `copy` that exists, stopping at `root`.
 fn nearest_folder(copy: Option<&Path>, root: &Path) -> PathBuf {
-    let mut at = copy.map(Path::to_path_buf).unwrap_or_else(|| root.to_path_buf());
+    let mut at = copy
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| root.to_path_buf());
     while !at.is_dir() && at != root {
         match at.parent() {
             Some(parent) if parent.starts_with(root) => at = parent.to_path_buf(),
@@ -377,7 +382,10 @@ mod tests {
         let root = tree.dir("snap");
         tree.dir("snap/home/brian");
         let wanted = root.join("home/brian/Work/new");
-        assert_eq!(nearest_folder(Some(&wanted), &root), root.join("home/brian"));
+        assert_eq!(
+            nearest_folder(Some(&wanted), &root),
+            root.join("home/brian")
+        );
         assert_eq!(nearest_folder(None, &root), root);
         let _ = Snapshot {
             source: SnapSource::Snapper,

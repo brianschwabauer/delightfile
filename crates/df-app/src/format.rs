@@ -289,7 +289,12 @@ mod tests {
         let day = Duration::from_secs(86_400);
         assert!(when(now - day, now).starts_with("Yesterday "));
         let three = when(now - day * 3, now);
-        assert!(["Mon ", "Tue ", "Wed ", "Thu ", "Fri ", "Sat ", "Sun "].iter().any(|d| three.starts_with(d)), "{three}");
+        assert!(
+            ["Mon ", "Tue ", "Wed ", "Thu ", "Fri ", "Sat ", "Sun "]
+                .iter()
+                .any(|d| three.starts_with(d)),
+            "{three}"
+        );
         assert_eq!(three.split(' ').count(), 2, "{three}");
         // Weeks back: the date is spelled out.
         let old = when(now - day * 30, now);

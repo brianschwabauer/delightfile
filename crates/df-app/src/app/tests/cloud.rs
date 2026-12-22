@@ -416,7 +416,11 @@ fn a_paste_between_two_folders_of_one_server_asks_that_server() {
                 .iter()
                 .any(|task| task.name == "Check sftp://box/srv/out"),
             "{mode:?}: {:?}",
-            app.engine.snapshot().iter().map(|t| t.name.clone()).collect::<Vec<_>>()
+            app.engine
+                .snapshot()
+                .iter()
+                .map(|t| t.name.clone())
+                .collect::<Vec<_>>()
         );
     }
 }

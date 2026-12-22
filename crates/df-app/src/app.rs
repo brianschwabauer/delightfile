@@ -89,6 +89,9 @@ mod places;
 /// `print`: the print card — opening it, its keys and clicks, and the run of
 /// print jobs it starts.
 mod printing;
+/// Earlier versions, from the snapshots the machine keeps (`g S`, `g V`, `r`
+/// in a snapshot): `plans/snapshots/`.
+mod snapshots;
 /// `alt+p`: the sync card, the comparison it waits on, and the syncs it starts.
 mod syncing;
 /// `T`: the `Tags:` prompt, its completion, and what `Enter` writes.
@@ -96,9 +99,6 @@ mod tags;
 /// The trash's weight (its chip, the Empty trash card) and its clock
 /// (`[mgr] trash_keep_days`).
 mod trash;
-/// Earlier versions, from the snapshots the machine keeps (`g S`, `g V`, `r`
-/// in a snapshot): `plans/snapshots/`.
-mod snapshots;
 
 /// Opening size, in logical pixels. Wide enough for the `[1, 4, 3]` miller
 /// columns (PLAN §2) to each be usable at once — the middle column is the one
@@ -809,7 +809,12 @@ impl OverlayGeom {
                         .position(|(_, button)| button.contains(pos))
                         .map(|slot| Control::RowButton(i, slot))
                 })
-                .or_else(|| rects.iter().position(|r| r.contains(pos)).map(Control::PanelRow)),
+                .or_else(|| {
+                    rects
+                        .iter()
+                        .position(|r| r.contains(pos))
+                        .map(Control::PanelRow)
+                }),
             OverlayGeom::Picker(_, rows, _) => rows
                 .iter()
                 .position(|r| r.contains(pos))
@@ -825,7 +830,11 @@ impl OverlayGeom {
                         .filter(|stop| stop.contains(pos))
                         .map(|_| Control::CardButton(0))
                 })
-                .or_else(|| geometry.reveal_at(pos).map(|row| Control::RowButton(row, 0)))
+                .or_else(|| {
+                    geometry
+                        .reveal_at(pos)
+                        .map(|row| Control::RowButton(row, 0))
+                })
                 .or_else(|| geometry.row_at(pos).map(Control::PanelRow)),
             // The heading's refresh, a row's eject or unpin, then the rows.
             OverlayGeom::Mounts(geometry) => geometry
@@ -12856,9 +12865,7 @@ impl App {
             // Read from the journal every frame, as the task panel's rows are
             // read from the engine: the card keeps a cursor, not the journal.
             let rows = history::rows(&self.journal);
-            return Some(OverlayGeom::History(history::geometry(
-                area, bar_top, rows,
-            )));
+            return Some(OverlayGeom::History(history::geometry(area, bar_top, rows)));
         }
         if let Some(card) = &self.mounts {
             return Some(OverlayGeom::Mounts(crate::mounts::geometry(area, card)));
@@ -12997,7 +13004,9 @@ impl App {
                     let Some(item) = card.visible_items().get(offset).copied() else {
                         return;
                     };
-                    let Some(key) = crate::mounts::row_buttons(card, item).get(slot).map(|b| b.key)
+                    let Some(key) = crate::mounts::row_buttons(card, item)
+                        .get(slot)
+                        .map(|b| b.key)
                     else {
                         return;
                     };
@@ -13012,7 +13021,9 @@ impl App {
         if self.search.is_some() {
             match control {
                 Control::RowButton(offset, _) => {
-                    let Some(search) = &mut self.search else { return };
+                    let Some(search) = &mut self.search else {
+                        return;
+                    };
                     // A row of the panel with no hit on it has no folder.
                     if search.first + offset >= search.hits.len() {
                         return;
@@ -18198,9 +18209,7 @@ impl App {
                     return Some((Control::Close, p));
                 }
                 let bar = Control::Bar(Bar::Card(crate::scrollbar::Surface::Help));
-                return help_band
-                    .filter(|band| band.contains(p))
-                    .map(|_| (bar, p));
+                return help_band.filter(|band| band.contains(p)).map(|_| (bar, p));
             }
             // The rename card floats over the row it renames and over part of
             // its neighbours, and what it covers is not clickable through it.
@@ -20101,7 +20110,9 @@ impl App {
                 if !matches!(control, Control::RowButton(..) | Control::CardButton(_)) {
                     continue;
                 }
-                if let (Some(rect), Some(line)) = (overlay.rect_of(control), self.button_tip(control)) {
+                if let (Some(rect), Some(line)) =
+                    (overlay.rect_of(control), self.button_tip(control))
+                {
                     chrome::tip(&paint, area, rect, &[line], 1, warm);
                 }
             }

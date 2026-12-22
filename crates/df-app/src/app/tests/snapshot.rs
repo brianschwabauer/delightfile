@@ -222,7 +222,8 @@ impl Driver {
             self.renderer.free_texture(id);
         }
         let Some(name) = save else {
-            self.queue.submit(user.into_iter().chain([encoder.finish()]));
+            self.queue
+                .submit(user.into_iter().chain([encoder.finish()]));
             return;
         };
         let row = (w * 4).div_ceil(256) * 256;
@@ -248,7 +249,8 @@ impl Driver {
                 depth_or_array_layers: 1,
             },
         );
-        self.queue.submit(user.into_iter().chain([encoder.finish()]));
+        self.queue
+            .submit(user.into_iter().chain([encoder.finish()]));
         let slice = buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, |r| r.expect("map the readback"));
         self.device
@@ -354,17 +356,18 @@ fn seed(root: &Path) {
     let picture = image::RgbImage::from_fn(640, 400, |x, y| {
         image::Rgb([(x * 255 / 640) as u8, (y * 255 / 400) as u8, 160])
     });
-    picture.save(root.join("gradient.png")).expect("seed picture");
+    picture
+        .save(root.join("gradient.png"))
+        .expect("seed picture");
 }
 
 #[test]
 #[ignore = "a dev tool: writes screenshots; see the module's docs"]
 fn snapshot() {
     let out = PathBuf::from(std::env::var("DF_SNAPSHOT_DIR").expect("DF_SNAPSHOT_DIR"));
-    let script = std::fs::read_to_string(
-        std::env::var("DF_SNAPSHOT_SCRIPT").expect("DF_SNAPSHOT_SCRIPT"),
-    )
-    .expect("read the script");
+    let script =
+        std::fs::read_to_string(std::env::var("DF_SNAPSHOT_SCRIPT").expect("DF_SNAPSHOT_SCRIPT"))
+            .expect("read the script");
     std::fs::create_dir_all(&out).expect("make the shots folder");
     let scratch = std::env::temp_dir().join(format!("df-snapshot-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);

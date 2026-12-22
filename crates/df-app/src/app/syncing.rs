@@ -1170,10 +1170,16 @@ mod tests {
         let (_tree, mut app) = yanked("sync-app-switches");
         app.run(Command::PasteSync, 10, Instant::now());
         compared(&mut app);
-        assert_eq!(card(&app).status(), "Update · verify copied · by size and date");
+        assert_eq!(
+            card(&app).status(),
+            "Update · verify copied · by size and date"
+        );
         for index in 0..crate::sync::SWITCH_KEYS.len() {
             app.card_button(crate::ui::Control::CardButton(index), 10, Instant::now());
         }
-        assert_eq!(card(&app).status(), "Mirror · verify everything · by contents");
+        assert_eq!(
+            card(&app).status(),
+            "Mirror · verify everything · by contents"
+        );
     }
 }

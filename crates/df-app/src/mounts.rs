@@ -2096,7 +2096,13 @@ pub fn paint(
                         .map_or(rect.right(), |b| b.left());
                     egui::Rect::from_min_max(rect.min, egui::pos2(first - 2.0, rect.max.y))
                 };
-                paint_face(&clipped, room, &face(card, item, palette), palette, paint.nerd);
+                paint_face(
+                    &clipped,
+                    room,
+                    &face(card, item, palette),
+                    palette,
+                    paint.nerd,
+                );
                 for (slot, button) in buttons.iter().enumerate() {
                     if let Some(at) = geometry.button_rect(row - 1, slot) {
                         crate::chrome::icon_button(
@@ -2849,7 +2855,10 @@ pub(crate) mod tests {
             let chip = row_layout(rect, true, 40.0, Some(30.0))
                 .chip
                 .expect("a key, so a chip");
-            assert!(g.body.expand(0.01).contains_rect(chip), "the chip is cut in {height}");
+            assert!(
+                g.body.expand(0.01).contains_rect(chip),
+                "the chip is cut in {height}"
+            );
             assert!(chip.bottom() <= line.top(), "the count is over the chip");
             assert!(rect.bottom() <= line.top() + 0.01, "the count is in a row");
             assert_eq!(g.row_at(line.center()), None, "the line is not a row");

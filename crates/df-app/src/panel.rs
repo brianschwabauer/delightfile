@@ -532,10 +532,7 @@ pub fn paint(
             words,
         );
         let chip_rect = egui::Rect::from_min_size(
-            egui::pos2(
-                chip_right - chip.size().x - 12.0,
-                rect.top() + 6.0,
-            ),
+            egui::pos2(chip_right - chip.size().x - 12.0, rect.top() + 6.0),
             egui::vec2(chip.size().x + 12.0, chip.size().y + 4.0),
         );
         inside.rect_filled(chip_rect, 4, mix(palette.crust, tone, 0.18));
