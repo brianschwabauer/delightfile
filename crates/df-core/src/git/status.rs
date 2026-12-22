@@ -262,6 +262,102 @@ pub enum StatusError {
     Io(#[from] std::io::Error),
 }
 
+/// A `git` in `root` that the repository cannot make run a command.
+///
+/// `.git/config` is read before anything else git does, and several of its keys
+/// are *command lines*: a directory that arrived in an archive, on a stick, or
+/// out of a download can carry `core.fsmonitor = sh -c ...` and git runs it on a
+/// plain `status`. In this program that means walking the cursor into a
+/// directory is enough — no click, no opener. `safe.directory` does not help,
+/// because a file the user just extracted is owned by the user. `-c` is applied
+/// after the repository's own config, so these win.
+///
+/// The two variables close the way through the network code: a repository that
+/// says it is a partial clone makes git *fetch* an object it finds missing, over
+/// whatever transport its config names, and `ext::` is a transport that is a
+/// command. A listing never needs the network. `GIT_NO_LAZY_FETCH` says so to a
+/// git that knows it (2.44); the empty-handed `GIT_ALLOW_PROTOCOL` says so to
+/// every other, and outranks the repository's `protocol.*.allow`.
+fn guarded(root: &Path) -> Command {
+    let mut command = Command::new("git");
+    crate::platform::process::quiet(&mut command)
+        .arg("-c")
+        .arg("core.fsmonitor=")
+        .arg("-c")
+        .arg(format!(
+            "core.hooksPath={}",
+            crate::platform::process::NULL_DEVICE
+        ))
+        .arg("-c")
+        .arg("core.pager=cat")
+        .arg("-c")
+        .arg("core.sshCommand=")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "none")
+        .current_dir(root)
+        .stdin(Stdio::null());
+    command
+}
+
+fn spawn_error(e: std::io::Error) -> StatusError {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        StatusError::NoGit
+    } else {
+        StatusError::Io(e)
+    }
+}
+
+/// The most bytes read of the filter key names. A real config has three or six
+/// of them; one that passes this is refused, never half-guarded.
+const MAX_FILTER_BYTES: u64 = 64 * 1024;
+
+/// Every `filter.<driver>.<key>` the config defines, so [`status_blocking`] can
+/// turn each one off.
+///
+/// `git status` compares a file whose stat data moved by hashing it, and hashes
+/// what the file's *clean filter* makes of it: a command, named by
+/// `.gitattributes` and defined in `.git/config`. An archive's files all have
+/// moved stat data, so an extracted repository's filters would run on sight.
+///
+/// The user's own drivers go off with the rest, `git-lfs` among them. That one
+/// reads command lines of its own out of the repository's config, so it is no
+/// safer to run; the cost is that an LFS file touched but not changed shows as
+/// modified until a `git status` in a terminal refreshes the index.
+///
+/// Reading config runs nothing, which is what makes asking first safe.
+fn filter_keys(root: &Path) -> Result<Vec<String>, StatusError> {
+    let mut child = guarded(root)
+        .args(["config", "-z", "--name-only", "--get-regexp", "^filter\\."])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(spawn_error)?;
+    let mut out = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        stdout.take(MAX_FILTER_BYTES).read_to_end(&mut out)?;
+    }
+    let done = child.wait()?;
+    let refuse = |why: &str| Err(StatusError::Failed(why.to_string()));
+    // 1 is "no such key", the usual answer.
+    if !done.success() && done.code() != Some(1) {
+        return refuse("its filter settings could not be read");
+    }
+    if out.len() as u64 >= MAX_FILTER_BYTES {
+        return refuse("it defines too many filters");
+    }
+    let mut keys = Vec::new();
+    for key in out.split(|b| *b == 0).filter(|k| !k.is_empty()) {
+        // A name that is not text could not be handed back exactly.
+        let Ok(key) = std::str::from_utf8(key) else {
+            return refuse("a filter name is not text");
+        };
+        if !keys.iter().any(|k| k == key) {
+            keys.push(key.to_string());
+        }
+    }
+    Ok(keys)
+}
+
 /// Run `git status` in `root` and parse it. Blocks; only [`super::cache::Git`]'s
 /// worker thread and tests should call it.
 ///
@@ -277,45 +373,54 @@ pub enum StatusError {
 ///   index lock out from under a `git commit` the user is running in a terminal.
 ///   This is the flag that makes background polling safe, and it is the one that
 ///   would be easiest to forget.
+///
+/// The repository is untrusted content (see [`guarded`]); two more flags are
+/// there for that rather than for the listing:
+///
+/// - `--ignore-submodules=dirty` — for a submodule git starts a *second*
+///   `git status` inside it, and the submodule's own config defines filter
+///   drivers this one never saw and so never turned off. With this flag a
+///   submodule still shows when its commit moved, and edits inside it show when
+///   it is the folder being browsed.
+/// - the filter drivers, all turned off (see [`filter_keys`]).
 pub fn status_blocking(root: &Path) -> Result<StatusData, StatusError> {
-    let mut child = crate::platform::process::quiet(&mut Command::new("git"))
-        // The repository is untrusted content. `.git/config` is read before
-        // anything else git does, and several of its keys are *command lines*:
-        // a directory that arrived in an archive, on a stick, or out of a
-        // download can carry `core.fsmonitor = sh -c ...` and git runs it on a
-        // plain `status`. In this program that means walking the cursor into a
-        // directory is enough — no click, no opener. `safe.directory` does not
-        // help, because a file the user just extracted is owned by the user.
-        // `-c` is applied after the repository's own config, so these win.
-        .arg("-c")
-        .arg("core.fsmonitor=")
-        .arg("-c")
-        .arg(format!(
-            "core.hooksPath={}",
-            crate::platform::process::NULL_DEVICE
-        ))
-        .arg("-c")
-        .arg("core.pager=cat")
-        .arg("-c")
-        .arg("core.sshCommand=")
+    let filters = filter_keys(root)?;
+    let mut command = guarded(root);
+    // As environment rather than `-c key=value`: `-c` splits at the first `=`,
+    // and a driver may be *named* `x=y`, which would send the override to a
+    // key nobody reads and leave the command in place.
+    let given = std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(0);
+    for (i, key) in filters.iter().enumerate() {
+        let n = given + i;
+        // `required` is a yes or no; everything else under `filter.` is a
+        // command, and an empty one is no filter.
+        let value = if key.ends_with(".required") {
+            "false"
+        } else {
+            ""
+        };
+        command
+            .env(format!("GIT_CONFIG_KEY_{n}"), key)
+            .env(format!("GIT_CONFIG_VALUE_{n}"), value);
+    }
+    if !filters.is_empty() {
+        command.env("GIT_CONFIG_COUNT", (given + filters.len()).to_string());
+    }
+    let mut child = command
         .arg("--no-optional-locks")
         .arg("status")
         .arg("--porcelain=v2")
         .arg("-z")
         .arg("--ignored=matching")
         .arg("--branch")
-        .current_dir(root)
-        .stdin(Stdio::null())
+        .arg("--ignore-submodules=dirty")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                StatusError::NoGit
-            } else {
-                StatusError::Io(e)
-            }
-        })?;
+        .map_err(spawn_error)?;
 
     let mut out = Vec::new();
     let mut hit_cap = false;

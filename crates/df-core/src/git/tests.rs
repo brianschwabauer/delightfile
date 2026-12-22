@@ -776,3 +776,144 @@ fn a_repository_config_cannot_run_a_command_of_its_own() {
         "the repository's own config ran a command"
     );
 }
+
+/// A path as a shell word inside a quoted git config value: a backslash escapes
+/// there, and a Windows path is made of them.
+fn config_word(path: &Path) -> String {
+    path.display().to_string().replace('\\', "\\\\")
+}
+
+/// Append to a repository's own config, as an archive would carry it.
+fn plant(repo: &Path, text: &str) {
+    let config = repo.join(".git/config");
+    let mut all = std::fs::read_to_string(&config).unwrap();
+    all.push_str(text);
+    std::fs::write(&config, all).unwrap();
+}
+
+/// `git status` runs a file's clean filter to compare it, and the filter is a
+/// command out of the repository's config. A driver named with an `=` is here
+/// because `-c` would split the override in the wrong place.
+#[test]
+fn a_repository_cannot_run_a_filter_of_its_own() {
+    if !git_installed() {
+        eprintln!("skipping: git is not installed");
+        return;
+    }
+    for (driver, key) in [("evil", "clean"), ("evil", "process"), ("a=b.c", "clean")] {
+        let t = TempTree::new("git-hostile-filter");
+        let repo = t.dir("dropped");
+        git_in(&repo, &["init", "-q", "-b", "trunk"]);
+        std::fs::write(repo.join("a.txt"), b"hello\n").unwrap();
+        git_in(&repo, &["add", "a.txt"]);
+        git_in(&repo, &["commit", "-qm", "one"]);
+
+        let marker = t.path().join("EXECUTED");
+        plant(
+            &repo,
+            &format!(
+                "[filter \"{driver}\"]\n\t{key} = \"touch {}; cat\"\n\trequired = true\n",
+                config_word(&marker)
+            ),
+        );
+        std::fs::write(
+            repo.join(".git/info/attributes"),
+            format!("* filter={driver}\n"),
+        )
+        .unwrap();
+        // The same length and other bytes, so git has to read it to know.
+        std::fs::write(repo.join("a.txt"), b"HELLO\n").unwrap();
+
+        let data = status_blocking(&repo).expect("git status");
+        assert_eq!(
+            data.status_for(&repo.join("a.txt")),
+            Some(FileStatus::Modified)
+        );
+        assert!(
+            !marker.exists(),
+            "the repository's {driver}.{key} filter ran"
+        );
+    }
+}
+
+/// git runs a second `git status` inside a submodule, whose own config defines
+/// filters the outer repository's does not name.
+#[test]
+fn a_submodule_cannot_run_a_command_of_its_own() {
+    if !git_installed() {
+        eprintln!("skipping: git is not installed");
+        return;
+    }
+    let t = TempTree::new("git-hostile-submodule");
+    let repo = t.dir("dropped");
+    git_in(&repo, &["init", "-q", "-b", "trunk"]);
+    let inner = repo.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    git_in(&inner, &["init", "-q", "-b", "trunk"]);
+    std::fs::write(inner.join("a.txt"), b"hello\n").unwrap();
+    git_in(&inner, &["add", "a.txt"]);
+    git_in(&inner, &["commit", "-qm", "inner"]);
+    std::fs::write(
+        repo.join(".gitmodules"),
+        "[submodule \"inner\"]\n\tpath = inner\n\turl = ./inner\n\tignore = none\n",
+    )
+    .unwrap();
+    git_in(&repo, &["add", "-A"]);
+    git_in(&repo, &["commit", "-qm", "outer"]);
+
+    let marker = t.path().join("EXECUTED");
+    plant(
+        &inner,
+        &format!(
+            "[filter \"evil\"]\n\tclean = \"touch {}; cat\"\n",
+            config_word(&marker)
+        ),
+    );
+    std::fs::write(inner.join(".git/info/attributes"), "* filter=evil\n").unwrap();
+    std::fs::write(inner.join("a.txt"), b"HELLO\n").unwrap();
+
+    status_blocking(&repo).expect("git status");
+    assert!(!marker.exists(), "the submodule's config ran a command");
+
+    // A submodule whose commit moved is still reported.
+    git_in(&inner, &["config", "--unset", "filter.evil.clean"]);
+    git_in(&inner, &["commit", "-qam", "inner again"]);
+    let data = status_blocking(&repo).expect("git status");
+    assert_eq!(data.status_for(&inner), Some(FileStatus::Modified));
+}
+
+/// A repository that calls itself a partial clone has git fetch what it finds
+/// missing, over a transport its config names, and one transport is a command.
+#[test]
+fn a_repository_cannot_make_a_listing_fetch() {
+    if !git_installed() {
+        eprintln!("skipping: git is not installed");
+        return;
+    }
+    let t = TempTree::new("git-hostile-promisor");
+    let repo = t.dir("dropped");
+    git_in(&repo, &["init", "-q", "-b", "trunk"]);
+    std::fs::create_dir_all(repo.join("sub")).unwrap();
+    std::fs::write(repo.join("sub/a.txt"), b"hello\n").unwrap();
+    git_in(&repo, &["add", "-A"]);
+    git_in(&repo, &["commit", "-qm", "one"]);
+    let marker = t.path().join("EXECUTED");
+    plant(
+        &repo,
+        &format!(
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tpartialClone = o\n\
+             [protocol \"ext\"]\n\tallow = always\n[remote \"o\"]\n\tpromisor = true\n\
+             \turl = \"ext::touch {}\"\n",
+            config_word(&marker)
+        ),
+    );
+    // Lose every object but the commit's name, so the listing has to ask.
+    let objects = repo.join(".git/objects");
+    for dir in std::fs::read_dir(&objects).unwrap().flatten() {
+        if dir.file_name().len() == 2 {
+            std::fs::remove_dir_all(dir.path()).unwrap();
+        }
+    }
+    let _ = status_blocking(&repo);
+    assert!(!marker.exists(), "the listing went to the network");
+}
