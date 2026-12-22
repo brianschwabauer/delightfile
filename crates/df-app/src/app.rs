@@ -27876,6 +27876,16 @@ mod tests {
     fn the_which_key_rows_are_where_they_are_painted() {
         let ctx = egui::Context::default();
         let mut app = Fixture::new("which-rows", &["a.txt", "b.txt"]);
+        // Places of its own: the shipped ones are only the folders this
+        // machine's home has, and a bare home's fit in one column.
+        let places: Vec<_> = ["h", "c", "d", "w"]
+            .iter()
+            .map(|key| df_core::config::Bookmark::row(key, "~", "Go home"))
+            .collect();
+        let warnings = app
+            .keymap
+            .apply_bookmarks(&places, Path::new("delightfile.toml"));
+        assert!(warnings.is_empty(), "{warnings:?}");
         run_frame(&mut app, &ctx, Vec::new());
         hesitate_on(&mut app, &ctx, "g");
         let rows = app.which_rows.clone();
