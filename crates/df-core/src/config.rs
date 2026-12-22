@@ -2586,13 +2586,14 @@ mod tests {
         assert!(!c.openers_for("cat.png", "image/png", false).is_empty());
     }
 
-    /// Linux's and macOS's tables open a text file in Zed first (05 D5.3);
-    /// Windows' opens every file in its default app first, as a double-click
-    /// in Explorer does (W4.41, tested beside it in `platform::defaults`).
+    /// Linux's table opens a text file in Zed first, on a machine that has it.
+    /// macOS' does too (05 D5.3), and Windows' opens every file in its default
+    /// app first, as a double-click in Explorer does (W4.41); both are tested
+    /// beside their tables in `platform::defaults`.
     #[test]
-    #[cfg(unix)]
-    fn a_text_file_opens_in_zed_first_everywhere() {
-        let c = Config::default();
+    #[cfg(target_os = "linux")]
+    fn a_text_file_opens_in_zed_first() {
+        let c = Config::with_openers(crate::platform::defaults::openers_with_everything());
         let first = c
             .openers_for("x.txt", "text/plain", false)
             .first()

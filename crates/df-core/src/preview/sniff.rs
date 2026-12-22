@@ -704,17 +704,17 @@ mod tests {
                 "{ext}"
             );
         }
-        // …so the `image/*` opener rule takes them to the viewer.
+        // …so the `image/*` opener rule takes them where a PNG goes, whatever
+        // this platform and this machine open one in.
         let config = crate::config::Config::default();
-        let first = config
-            .openers_for(
+        assert_eq!(
+            config.openers_for(
                 "IMG_0001.CR2",
                 crate::fs::mime::hint_for_name("IMG_0001.CR2"),
                 false,
-            )
-            .first()
-            .map(|o| o.name.clone());
-        assert_eq!(first.as_deref(), Some("delightviewer"));
+            ),
+            config.openers_for("cat.png", "image/png", false)
+        );
     }
 
     #[test]
