@@ -24,6 +24,8 @@
 //! - [`cache`] — the yazi-compatible thumbnail cache the two programs share,
 //!   so opening a file in delightviewer from delightfile shows the frame that
 //!   was already on screen.
+//! - [`shared`] — the desktop's own thumbnail cache, where the pictures that
+//!   are expensive to make outlive a reboot.
 //! - [`raw`] — the JPEG a camera RAW carries of itself, found without
 //!   reading the sensor data, for df-app to decode as the RAW's picture.
 //!
@@ -50,6 +52,7 @@ pub mod cache;
 pub mod job;
 pub mod kind;
 pub mod raw;
+pub mod shared;
 pub mod sniff;
 pub mod syntax;
 mod xxh3;

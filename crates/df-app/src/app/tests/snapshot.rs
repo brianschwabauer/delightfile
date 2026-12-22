@@ -70,6 +70,7 @@ impl Driver {
         let mut app = app;
         // As `App::resumed` does, before the first frame.
         app.nerd = crate::icons::install(&ctx);
+        app.snapshot_ctx = Some(ctx.clone());
         Driver {
             device,
             queue,

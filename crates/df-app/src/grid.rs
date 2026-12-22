@@ -26,11 +26,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use df_core::fs::Notifier;
+use df_core::preview::shared;
 
-use crate::preview::decode::{decode_file, Rgba};
+use crate::preview::decode::{decode_file, scale_to, video_poster, Rgba};
 use crate::ui::{ROW_INSET, ROW_RADIUS};
 
 /// The width a tile wants, in logical points.
@@ -220,7 +222,9 @@ impl Metrics {
     pub fn thumb_rect(&self, tile: egui::Rect) -> egui::Rect {
         egui::Rect::from_min_max(
             tile.min + egui::vec2(TILE_PAD, TILE_PAD),
-            egui::pos2(tile.max.x - TILE_PAD, tile.max.y - TILE_LABEL),
+            // The same air under it as beside it, or a tall page stands on
+            // its own name.
+            egui::pos2(tile.max.x - TILE_PAD, tile.max.y - TILE_LABEL - TILE_PAD),
         )
     }
 
@@ -397,16 +401,38 @@ pub fn wanted(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Want {
     pub path: PathBuf,
-    /// Whether the file itself may be decoded when the shared cache has no
-    /// thumbnail for it.
-    ///
-    /// True only for still images. A video, a PDF or a font *has* a cached
-    /// thumbnail when yazi or delightviewer has looked at it, and that is the
-    /// one the grid uses — but decoding forty videos to fill a screen of tiles
-    /// is not a thing a file manager may do while you scroll, so without a
-    /// cache entry those get an icon tile and stay cheap.
-    pub decode_source: bool,
+    pub source: Source,
 }
+
+/// What may be made from the file itself when no cache has a thumbnail of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// Nothing: a font, a song or a text file keeps its icon.
+    Nothing,
+    /// A still image, decoded straight away.
+    Still,
+    /// A video's frame or a PDF's first page: worth having and slow to make.
+    ///
+    /// Decoding forty videos is not a thing a file manager may do while you
+    /// scroll, so these wait until the view has stood still for [`SETTLE`] and
+    /// every quick tile is done, and are then made one at a time. The result is
+    /// kept in the desktop's thumbnail cache ([`shared`]), so it is made once.
+    Slow(Slow),
+}
+
+/// The kinds of file whose picture is slow to make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slow {
+    Video,
+    Pdf,
+}
+
+/// How long the same tiles have to be asked for before a slow one is started.
+///
+/// A quarter of a second: longer than the pause between two notches of a
+/// wheel, shorter than it takes to look at a screen and wonder where the
+/// pictures are.
+const SETTLE: Duration = Duration::from_millis(250);
 
 /// A finished tile.
 struct Done {
@@ -420,10 +446,68 @@ struct Shared {
     /// to on every view change, which is how a tile scrolled past is cancelled:
     /// it simply stops being in the list a worker pops from.
     queue: VecDeque<Want>,
+    /// The slow ones no cache had, replaced with the queue. A worker looks here
+    /// only when the queue is empty and [`Shared::slow_from`] has passed.
+    slow: VecDeque<Want>,
+    /// Slow tiles already looked for in the caches, so a view that asks again
+    /// every frame does not look again every frame.
+    uncached: HashSet<PathBuf>,
+    /// When the view will have stood still long enough for a slow tile.
+    slow_from: Instant,
+    /// Whether a worker is on a slow tile now. One at a time, so the other
+    /// worker is always free for what the next scroll brings.
+    slow_running: bool,
     /// What a worker is decoding right now, so a re-request does not queue a
     /// second copy of it.
     inflight: HashSet<PathBuf>,
     stop: bool,
+}
+
+impl Shared {
+    fn new() -> Shared {
+        Shared {
+            queue: VecDeque::new(),
+            slow: VecDeque::new(),
+            uncached: HashSet::new(),
+            slow_from: Instant::now(),
+            slow_running: false,
+            inflight: HashSet::new(),
+            stop: false,
+        }
+    }
+
+    /// The next thing for a worker to do at `now`.
+    fn next(&mut self, now: Instant) -> Next {
+        if let Some(want) = self.queue.pop_front() {
+            self.inflight.insert(want.path.clone());
+            return Next::Quick(want);
+        }
+        if self.slow_running || self.slow.is_empty() {
+            return Next::Wait(None);
+        }
+        if now < self.slow_from {
+            return Next::Wait(Some(self.slow_from - now));
+        }
+        match self.slow.pop_front() {
+            Some(want) => {
+                self.slow_running = true;
+                self.inflight.insert(want.path.clone());
+                Next::Slow(want)
+            }
+            None => Next::Wait(None),
+        }
+    }
+}
+
+/// What [`Shared::next`] has for a worker.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// Look in the caches, and decode a still.
+    Quick(Want),
+    /// Make the picture.
+    Slow(Want),
+    /// Nothing yet: until woken, or for this long.
+    Wait(Option<Duration>),
 }
 
 /// The tile decoder pool.
@@ -439,20 +523,15 @@ pub struct Thumbs {
     cache: HashMap<PathBuf, Option<egui::TextureHandle>>,
     /// Least-recently-wanted first, for the eviction at [`CACHE_TILES`].
     order: VecDeque<PathBuf>,
+    /// What the last frame asked for, to know when the view last moved.
+    asked: Vec<Want>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Thumbs {
     /// Start the pool. `notify` is rung once per finished tile.
     pub fn start(notify: Notifier) -> Thumbs {
-        let shared = Arc::new((
-            Mutex::new(Shared {
-                queue: VecDeque::new(),
-                inflight: HashSet::new(),
-                stop: false,
-            }),
-            Condvar::new(),
-        ));
+        let shared = Arc::new((Mutex::new(Shared::new()), Condvar::new()));
         let (tx, results) = unbounded::<Done>();
         let mut workers = Vec::with_capacity(THUMB_WORKERS);
         for n in 0..THUMB_WORKERS {
@@ -478,6 +557,7 @@ impl Thumbs {
             results,
             cache: HashMap::new(),
             order: VecDeque::new(),
+            asked: Vec::new(),
             workers,
         }
     }
@@ -507,14 +587,20 @@ impl Thumbs {
         else {
             return;
         };
-        shared.queue = wants
+        if self.asked != wants {
+            self.asked = wants.to_vec();
+            shared.slow_from = Instant::now() + SETTLE;
+        }
+        let (slow, queue) = wants
             .iter()
             .filter(|want| {
                 !self.cache.contains_key(&want.path) && !shared.inflight.contains(&want.path)
             })
             .cloned()
-            .collect();
-        if !shared.queue.is_empty() {
+            .partition(|want| shared.uncached.contains(&want.path));
+        shared.queue = queue;
+        shared.slow = slow;
+        if !shared.queue.is_empty() || !shared.slow.is_empty() {
             condvar.notify_all();
         }
     }
@@ -574,7 +660,7 @@ impl Drop for Thumbs {
 /// One worker: wait for a tile, decode it, ring the bell.
 fn worker(shared: Arc<(Mutex<Shared>, Condvar)>, out: Sender<Done>, notify: Notifier) {
     loop {
-        let want = {
+        let (want, slow) = {
             let Ok(mut held) = shared.0.lock() else {
                 return;
             };
@@ -582,20 +668,44 @@ fn worker(shared: Arc<(Mutex<Shared>, Condvar)>, out: Sender<Done>, notify: Noti
                 if held.stop {
                     return;
                 }
-                if let Some(want) = held.queue.pop_front() {
-                    held.inflight.insert(want.path.clone());
-                    break want;
-                }
-                let Ok(next) = shared.1.wait(held) else {
+                let next = match held.next(Instant::now()) {
+                    Next::Quick(want) => break (want, false),
+                    Next::Slow(want) => break (want, true),
+                    Next::Wait(None) => shared.1.wait(held).ok(),
+                    Next::Wait(Some(time)) => {
+                        shared.1.wait_timeout(held, time).ok().map(|(held, _)| held)
+                    }
+                };
+                let Some(next) = next else {
                     return;
                 };
                 held = next;
             }
         };
-        let image = tile_image(&want);
+        let made = match (slow, want.source) {
+            (true, Source::Slow(kind)) => Made::Tile(slow_tile(&want.path, kind)),
+            _ => quick_tile(&want),
+        };
         if let Ok(mut held) = shared.0.lock() {
             held.inflight.remove(&want.path);
+            if slow {
+                held.slow_running = false;
+                held.uncached.remove(&want.path);
+            }
+            if matches!(made, Made::Later) {
+                held.uncached.insert(want.path.clone());
+                held.slow.push_back(want);
+                shared.1.notify_all();
+                continue;
+            }
+            if slow {
+                // The other worker may be waiting for its turn at the next one.
+                shared.1.notify_all();
+            }
         }
+        let Made::Tile(image) = made else {
+            continue;
+        };
         if out
             .send(Done {
                 path: want.path,
@@ -617,23 +727,81 @@ fn worker(shared: Arc<(Mutex<Shared>, Condvar)>, out: Sender<Done>, notify: Noti
 /// 2× display.
 const TILE_TEXTURE: u32 = (TILE_WIDTH * 2.0) as u32;
 
-/// Decode one tile. `None` when there is nothing to draw, which is a perfectly
-/// ordinary answer — a text file has no thumbnail and gets its icon.
-fn tile_image(want: &Want) -> Option<Rgba> {
+/// What a first look at a tile came to.
+enum Made {
+    /// The answer. `None` when there is nothing to draw, which is a perfectly
+    /// ordinary one — a text file has no thumbnail and gets its icon.
+    Tile(Option<Rgba>),
+    /// No cache has it and making it is slow: for when the view has settled.
+    Later,
+}
+
+/// A tile from a cache, or from a still image's own file.
+fn quick_tile(want: &Want) -> Made {
     let target = (TILE_TEXTURE, TILE_TEXTURE);
     // The shared yazi cache first, always: it is a 600-pixel JPEG and it is the
     // whole reason delightfile and delightviewer hand each other the same frame
     // (PLAN §6).
     if let Some(thumb) = df_core::preview::cached_thumb(&want.path) {
         if let Ok(image) = decode_file(&thumb, target) {
-            return Some(image);
+            return Made::Tile(Some(image));
         }
         // A cache entry that will not decode is a miss, not an error.
     }
-    if !want.decode_source {
-        return None;
+    match want.source {
+        Source::Nothing => Made::Tile(None),
+        Source::Still => Made::Tile(decode_file(&want.path, target).ok()),
+        Source::Slow(_) => {
+            let kept =
+                shared::shared_thumb(&want.path).and_then(|thumb| decode_file(&thumb, target).ok());
+            match kept {
+                Some(image) => Made::Tile(Some(image)),
+                None => Made::Later,
+            }
+        }
     }
-    decode_file(&want.path, target).ok()
+}
+
+/// Make a video's or a PDF's picture, and keep it for next time.
+fn slow_tile(path: &Path, kind: Slow) -> Option<Rgba> {
+    // Before the picture is made: see `store_shared_thumb`. It also turns away
+    // whatever is not a plain file here, before FFmpeg reads a path as a URL.
+    let modified = shared::modified_secs(path)?;
+    let side = (shared::WRITE_SIDE, shared::WRITE_SIDE);
+    let made = match kind {
+        Slow::Video => video_poster(path, side),
+        Slow::Pdf => pdf_poster(path, side),
+    };
+    let image = match made {
+        Ok(image) => image,
+        Err(e) => {
+            log::debug!("{}: no thumbnail: {e}", path.display());
+            return None;
+        }
+    };
+    let mut png = Vec::new();
+    let kept = image::ImageEncoder::write_image(
+        image::codecs::png::PngEncoder::new(&mut png),
+        &image.pixels,
+        image.width,
+        image.height,
+        image::ExtendedColorType::Rgba8,
+    )
+    .map_err(|e| e.to_string())
+    .and_then(|()| shared::store_shared_thumb(path, modified, &png).map_err(|e| e.to_string()));
+    if let Err(e) = kept {
+        log::debug!("{}: thumbnail not kept: {e}", path.display());
+    }
+    Some(scale_to(image, (TILE_TEXTURE, TILE_TEXTURE)))
+}
+
+/// A PDF's first page. An error where there is no pdfium to draw it, which
+/// leaves the icon.
+fn pdf_poster(path: &Path, side: (u32, u32)) -> Result<Rgba, String> {
+    let doc = crate::preview::doc::pdf::Doc::open(path)?;
+    let (w, h) = doc.page_size(0).ok_or("no pages")?;
+    let k = (side.0 as f32 / w.max(1.0)).min(side.1 as f32 / h.max(1.0));
+    doc.render(0, (w * k).round() as u32, (h * k).round() as u32)
 }
 
 /// Upload one decoded tile as a texture.
@@ -1163,6 +1331,41 @@ const LABEL_FONT: f32 = 12.5;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn slow_want(name: &str) -> Want {
+        Want {
+            path: PathBuf::from(name),
+            source: Source::Slow(Slow::Video),
+        }
+    }
+
+    /// A slow tile waits for the view to settle and for every quick one, and
+    /// only one is ever being made.
+    #[test]
+    fn slow_tiles_wait_their_turn() {
+        let now = Instant::now();
+        let mut shared = Shared::new();
+        shared.slow_from = now + SETTLE;
+        shared.slow = [slow_want("a.mp4"), slow_want("b.mp4")].into();
+        assert_eq!(shared.next(now), Next::Wait(Some(SETTLE)));
+
+        let still = Want {
+            path: PathBuf::from("c.jpg"),
+            source: Source::Still,
+        };
+        shared.queue.push_back(still.clone());
+        let later = now + SETTLE;
+        assert_eq!(shared.next(later), Next::Quick(still));
+        assert_eq!(shared.next(later), Next::Slow(slow_want("a.mp4")));
+        assert_eq!(
+            shared.next(later),
+            Next::Wait(None),
+            "the second waits for the first"
+        );
+        shared.slow_running = false;
+        assert_eq!(shared.next(later), Next::Slow(slow_want("b.mp4")));
+        assert!(shared.inflight.contains(Path::new("b.mp4")));
+    }
     use crate::mouse::Corner;
 
     /// The columns divide the width exactly, never leaving a ragged strip, and

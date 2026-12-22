@@ -150,6 +150,31 @@ impl KeyHasher {
     }
 }
 
+/// The directory both programs name: `$TMPDIR/yazi-$UID`.
+fn shared_dir() -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "{CACHE_DIR_PREFIX}{}",
+        platform::user::cache_suffix()
+    ))
+}
+
+/// `dir`, made if need be, and only when it is this user's and nobody else's.
+///
+/// `/tmp` is everybody's: the name is a guessable one, so another user on the
+/// machine can make the directory first and be handed a small copy of every
+/// picture this one looks at, or fill it with files for this one to decode. So
+/// a directory someone else owns, or a link, is no cache at all, and one of
+/// ours that others may read is closed to them ([`platform::socket::private_dir`]).
+fn ours(dir: PathBuf) -> Option<PathBuf> {
+    match platform::socket::private_dir(&dir, platform::user::uid()) {
+        Ok(()) => Some(dir),
+        Err(e) => {
+            log::debug!("thumbnail cache dir {} unusable: {e}", dir.display());
+            None
+        }
+    }
+}
+
 /// The shared cache directory, if it exists.
 ///
 /// `preview.cache_dir` defaults to yazi's temp directory, `$TMPDIR/yazi-$UID`.
@@ -159,12 +184,8 @@ impl KeyHasher {
 /// a *reader* must not conjure the thing it is looking in; [`store_thumb`] is
 /// the call that creates it.
 pub fn cache_dir() -> Option<PathBuf> {
-    let mut dir = std::env::temp_dir();
-    dir.push(format!(
-        "{CACHE_DIR_PREFIX}{}",
-        platform::user::cache_suffix()
-    ));
-    dir.is_dir().then_some(dir)
+    let dir = shared_dir();
+    dir.is_dir().then(|| ours(dir)).flatten()
 }
 
 /// The cache file name yazi would write for `path` at `skip`, given `path`'s
@@ -284,15 +305,7 @@ pub fn on_its_side(stored: (u32, u32), orientation: Orientation, thumb: (u32, u3
 /// over the target, so a reader never sees a partial file. `None` if the
 /// directory cannot be made or `path` cannot be stat'd.
 pub fn store_thumb(path: &Path, skip: usize) -> Option<PathBuf> {
-    let mut dir = std::env::temp_dir();
-    dir.push(format!(
-        "{CACHE_DIR_PREFIX}{}",
-        platform::user::cache_suffix()
-    ));
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        log::debug!("thumbnail cache dir {} unusable: {e}", dir.display());
-        return None;
-    }
+    let dir = ours(shared_dir())?;
     let meta = std::fs::metadata(path).ok()?;
     Some(dir.join(cache_key(path, &meta, skip)))
 }
@@ -389,6 +402,28 @@ mod tests {
         let found = cached_thumb(&path).expect("what store_thumb wrote, cached_thumb finds");
         assert_eq!(found, target);
         let _ = std::fs::remove_file(&target);
+    }
+
+    /// `/tmp` is shared, so the directory is closed to everyone else, and one
+    /// that is really a link to somewhere is not used.
+    #[cfg(unix)]
+    #[test]
+    fn the_directory_is_private_or_not_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = crate::test_support::TempTree::new("cache-private");
+        let mode = |dir: &Path| std::fs::metadata(dir).expect("stat").permissions().mode() & 0o777;
+        let fresh = tree.path().join("yazi-fresh");
+        assert_eq!(ours(fresh.clone()).as_deref(), Some(&*fresh));
+        assert_eq!(mode(&fresh), 0o700);
+
+        let open = tree.dir("yazi-open");
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(ours(open.clone()).is_some());
+        assert_eq!(mode(&open), 0o700);
+
+        let link = tree.path().join("yazi-link");
+        std::os::unix::fs::symlink(&open, &link).expect("symlink");
+        assert_eq!(ours(link), None);
     }
 
     /// The shape rule on its own: a quarter-turned picture's thumbnail is on

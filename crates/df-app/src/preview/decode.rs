@@ -978,6 +978,111 @@ fn scale_dynamic(image: image::DynamicImage, target: (u32, u32)) -> Rgba {
     }
 }
 
+/// A picture already decoded, brought down to fit `target`.
+pub fn scale_to(image: Rgba, target: (u32, u32)) -> Rgba {
+    let (width, height) = (image.width, image.height);
+    if fit(width, height, target) == (width, height) {
+        return image;
+    }
+    match image::RgbaImage::from_raw(width, height, image.pixels) {
+        Some(pixels) => scale_dynamic(image::DynamicImage::ImageRgba8(pixels), target),
+        None => Rgba {
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+        },
+    }
+}
+
+/// How far into a video its thumbnail is taken from: a tenth of the way, which
+/// is what the desktop's own thumbnailers do and is past the black and the
+/// titles most films open on.
+const POSTER_AT: i64 = 10;
+
+/// The most packets read for one poster. A keyframe is a handful of packets
+/// behind a seek; a file that has not given up a frame by then is broken, and
+/// is not read to its end to be sure.
+const POSTER_PACKETS: usize = 2_000;
+
+/// One frame of the video at `path`, upright and fitted to `target`.
+///
+/// Seeks to the keyframe at [`POSTER_AT`] and decodes that one frame. A file
+/// that cannot be sought into gives its first.
+pub fn video_poster(path: &Path, target: (u32, u32)) -> Result<Rgba, String> {
+    use dv_media::ffmpeg;
+    use ffmpeg::software::scaling::{Context as Scaler, Flags as ScaleFlags};
+    use ffmpeg::util::frame::video::Video as VideoFrame;
+
+    ffmpeg::init().map_err(|e| format!("ffmpeg init: {e}"))?;
+    let mut input = ffmpeg::format::input(&path).map_err(|e| e.to_string())?;
+    let at = input.duration() / POSTER_AT;
+    if at > 0 {
+        // The keyframe at or before the point, so nothing is decoded only to
+        // be thrown away.
+        if let Err(e) = input.seek(at, ..at.saturating_add(1)) {
+            log::debug!("{}: poster from the start: {e}", path.display());
+        }
+    }
+    let stream = input
+        .streams()
+        .best(ffmpeg::media::Type::Video)
+        .ok_or("no video stream")?;
+    let index = stream.index();
+    let (rotation, mirrored) = dv_media::display_orientation(&stream);
+    let mut decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
+        .and_then(|context| context.decoder().video())
+        .map_err(|e| e.to_string())?;
+
+    let mut frame = VideoFrame::empty();
+    let mut got = false;
+    for (packet_stream, packet) in input.packets().take(POSTER_PACKETS) {
+        if packet_stream.index() != index {
+            continue;
+        }
+        // A packet the decoder will not take (the tail of a group the seek
+        // landed in) is not the end of the file.
+        if decoder.send_packet(&packet).is_ok() && decoder.receive_frame(&mut frame).is_ok() {
+            got = true;
+            break;
+        }
+    }
+    if !got {
+        got = decoder.send_eof().is_ok() && decoder.receive_frame(&mut frame).is_ok();
+    }
+    if !got {
+        return Err("decoded no frames".to_string());
+    }
+
+    let (w, h) = (frame.width().max(1), frame.height().max(1));
+    // Fitted upright, then asked of swscale in the coded orientation, as
+    // `ffmpeg_frames` does.
+    let quarter = matches!(rotation % 360, 90 | 270);
+    let (ow, oh) = if quarter { (h, w) } else { (w, h) };
+    let (ow, oh) = fit(ow, oh, target);
+    let (tw, th) = if quarter { (oh, ow) } else { (ow, oh) };
+    let mut scaler = Scaler::get(
+        frame.format(),
+        w,
+        h,
+        ffmpeg::format::Pixel::RGBA,
+        tw,
+        th,
+        ScaleFlags::BICUBIC,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut rgba = VideoFrame::empty();
+    scaler.run(&frame, &mut rgba).map_err(|e| e.to_string())?;
+    Ok(rotate_rgba(
+        Rgba {
+            width: tw,
+            height: th,
+            pixels: pack(rgba.data(0), rgba.stride(0), tw, th),
+        },
+        rotation,
+        mirrored,
+    ))
+}
+
 /// One frame out of anything ffmpeg can open, scaled by swscale.
 ///
 /// Ported from delightviewer's `dlv-doc/src/still.rs`, minus its float/HDR tone

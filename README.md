@@ -46,7 +46,8 @@ Where things live, per platform
 |---|---|---|---|
 | `delightfile.toml`, `keymap.toml`, `theme.toml`, `vfs.toml` | `$XDG_CONFIG_HOME/delightfile`, else `~/.config/delightfile` | the same | `%APPDATA%\delightfile` |
 | The state file (tabs, panes, pins) | `$XDG_STATE_HOME/delightfile/state`, else `~/.local/state/delightfile/state` | the same | `%LOCALAPPDATA%\delightfile\state` |
-| Thumbnails (shared with yazi) | `$TMPDIR/yazi-<uid>`, else `/tmp/yazi-<uid>` | `$TMPDIR/yazi-<uid>` | `%TEMP%\yazi-0` |
+| Thumbnails (shared with yazi) | `$TMPDIR/yazi-<uid>`, else `/tmp/yazi-<uid>`, readable by you alone | `$TMPDIR/yazi-<uid>` | `%TEMP%\yazi-0` |
+| Thumbnails of videos and PDFs in the grid | the desktop's own, `$XDG_CACHE_HOME/thumbnails`, else `~/.cache/thumbnails` | `~/.cache/thumbnails` | `%LOCALAPPDATA%\thumbnails` |
 | yazi's `vfs.toml`, read before ours | `~/.config/yazi/vfs.toml` | the same | `%APPDATA%\yazi\config\vfs.toml` |
 | zoxide's database | `$_ZO_DATA_DIR`, else `~/.local/share/zoxide` | `$_ZO_DATA_DIR`, else `~/Library/Application Support/zoxide` | `$_ZO_DATA_DIR`, else `%LOCALAPPDATA%\zoxide` |
 | The trash | the freedesktop trash, `~/.local/share/Trash` and each drive's `.Trash-<uid>` | Finder's Trash, listing only what delightfile put there | the Recycle Bin, opened in Explorer; "Empty trash" counts it and empties it whole; `u` after `d` says to restore from there |

@@ -1996,6 +1996,9 @@ pub struct App {
     /// `None` is the resting state of a session that has only ever used the
     /// list: no threads, no textures, nothing decoded.
     thumbs: Option<Thumbs>,
+    /// What the snapshot driver uploads textures to, having no `gfx`.
+    #[cfg(test)]
+    snapshot_ctx: Option<egui::Context>,
     /// How many entries share one row of the list pane: 1 in the list, the
     /// grid's column count in the grid.
     ///
@@ -2704,6 +2707,8 @@ impl App {
             state_due: WriteBehind::default(),
             launch_failures: crossbeam_channel::unbounded(),
             thumbs: None,
+            #[cfg(test)]
+            snapshot_ctx: None,
             columns: 1,
             pane_step: ui::ROW_HEIGHT,
             scale: ui::Scale::default(),
@@ -2858,6 +2863,9 @@ impl App {
         // become a texture, which is the one part of the preview that has to
         // happen on the thread egui lives on.
         let ctx = self.gfx.as_ref().map(|g| g.egui_ctx.clone());
+        // The snapshot driver has a context and no window.
+        #[cfg(test)]
+        let ctx = ctx.or_else(|| self.snapshot_ctx.clone());
         let mut changed = self.preview.poll(ctx.as_ref(), now);
         // The desktop turning light or dark. Whatever else this frame paints
         // is painted from the palette this decides.
@@ -9656,9 +9664,12 @@ impl App {
                 let kind = df_core::preview::kind_for(entry, entry.mime);
                 Some(grid::Want {
                     path: entry.path.clone(),
-                    // Only a still image is decoded from the file itself; see
-                    // `grid::Want::decode_source` for why forty videos are not.
-                    decode_source: kind == PreviewKind::Image,
+                    source: match kind {
+                        PreviewKind::Image => grid::Source::Still,
+                        PreviewKind::Video => grid::Source::Slow(grid::Slow::Video),
+                        PreviewKind::Pdf => grid::Source::Slow(grid::Slow::Pdf),
+                        _ => grid::Source::Nothing,
+                    },
                 })
             })
             .collect()
