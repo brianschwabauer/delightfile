@@ -123,6 +123,9 @@ fn snapper_snapshots_are_found_newest_first() {
     assert_eq!(snapshots[0].live_root, tree.path());
 }
 
+/// Not on Windows: these names are dated with colons, which a file name there
+/// cannot hold (and ZFS is not there to make them).
+#[cfg(not(windows))]
 #[test]
 fn zfs_snapshots_are_dated_by_name() {
     let tree = TempTree::new("snapshots-zfs");
@@ -370,7 +373,7 @@ fn a_path_inside_a_snapshot_names_it() {
     let tree = TempTree::new("snapshots-containing");
     let root = snapper(&tree, 12, "2026-11-05 19:00:00", "pre-update");
     std::fs::create_dir_all(root.join("docs/deep")).unwrap();
-    tree.dir("data/.zfs/snapshot/autosnap_2026-11-05_00:00:00_daily/photos");
+    tree.dir("data/.zfs/snapshot/autosnap_2026-11-05_daily/photos");
     tree.dir("dev/timeshift/snapshots/2026-11-05_13-00-01/localhost/home");
     tree.dir("dev/timeshift-btrfs/snapshots/2026-11-04_13-00-01/@home/brian");
 
@@ -387,8 +390,7 @@ fn a_path_inside_a_snapshot_names_it() {
     assert_eq!(containing(&root).unwrap().id, "12");
 
     let zfs =
-        containing(&tree.join("data/.zfs/snapshot/autosnap_2026-11-05_00:00:00_daily/photos"))
-            .unwrap();
+        containing(&tree.join("data/.zfs/snapshot/autosnap_2026-11-05_daily/photos")).unwrap();
     assert_eq!(
         (zfs.source, zfs.live_root.clone()),
         (Source::Zfs, tree.join("data"))
