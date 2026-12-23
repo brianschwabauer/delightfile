@@ -531,6 +531,17 @@ fn record(json: &Json) -> Decode<OpRecord> {
                 .map(trashed)
                 .collect::<Decode<_>>()?,
         },
+        "replace" => OpRecord::Replace {
+            replaced: array(json, "replaced")?
+                .iter()
+                .map(trashed)
+                .collect::<Decode<_>>()?,
+            emptied: array(json, "emptied")?
+                .iter()
+                .map(path)
+                .collect::<Decode<_>>()?,
+            by: Box::new(record(field(json, "by")?)?),
+        },
         "create" => OpRecord::Create {
             path: path(field(json, "path")?)?,
             is_dir: field(json, "is_dir")?
@@ -704,6 +715,15 @@ fn link_json(
     ])
 }
 
+fn trashed_json(t: &TrashedItem) -> Json {
+    Json::object([
+        ("trash_root", path_json(&t.trash_root)),
+        ("name", os_json(&t.name)),
+        ("original", path_json(&t.original)),
+        ("deleted_at", Json::from(t.deleted_at.as_str())),
+    ])
+}
+
 fn record_json(record: &OpRecord) -> Json {
     match record {
         OpRecord::Move { moves } => Json::object([
@@ -760,20 +780,24 @@ fn record_json(record: &OpRecord) -> Json {
             ("kind", Json::from("trash")),
             (
                 "items",
-                Json::Array(
-                    items
-                        .iter()
-                        .map(|t| {
-                            Json::object([
-                                ("trash_root", path_json(&t.trash_root)),
-                                ("name", os_json(&t.name)),
-                                ("original", path_json(&t.original)),
-                                ("deleted_at", Json::from(t.deleted_at.as_str())),
-                            ])
-                        })
-                        .collect(),
-                ),
+                Json::Array(items.iter().map(trashed_json).collect()),
             ),
+        ]),
+        OpRecord::Replace {
+            replaced,
+            emptied,
+            by,
+        } => Json::object([
+            ("kind", Json::from("replace")),
+            (
+                "replaced",
+                Json::Array(replaced.iter().map(trashed_json).collect()),
+            ),
+            (
+                "emptied",
+                Json::Array(emptied.iter().map(|p| path_json(p)).collect()),
+            ),
+            ("by", record_json(by)),
         ]),
         OpRecord::Create {
             path,
@@ -949,6 +973,18 @@ mod tests {
                     original: PathBuf::from("/home/u/notes.txt"),
                     deleted_at: "2026-11-04T12:00:00".to_string(),
                 }],
+            },
+            OpRecord::Replace {
+                replaced: vec![TrashedItem {
+                    trash_root: PathBuf::from("/home/u/.local/share/Trash"),
+                    name: "x".into(),
+                    original: PathBuf::from("/b/x"),
+                    deleted_at: "2026-12-23T12:00:00".to_string(),
+                }],
+                emptied: vec![PathBuf::from("/a")],
+                by: Box::new(OpRecord::Move {
+                    moves: vec![moved.clone()],
+                }),
             },
             OpRecord::Create {
                 path: PathBuf::from("/a/new"),

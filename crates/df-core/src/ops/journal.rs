@@ -65,7 +65,7 @@ use crate::tasks::TaskCtx;
 use crate::text::grouped;
 use crate::{DfError, Result};
 
-use super::paste::{PasteItem, PasteMode, PastePlan};
+use super::paste::{PasteItem, PasteMode, PastePlan, Taken};
 use super::trash::{Trash, TrashedItem};
 use super::{exists, normalize};
 
@@ -553,6 +553,19 @@ pub enum OpRecord {
     Copy { created: Vec<CopyManifest> },
     /// `d`. Inverse: restore each item from the trash it went into.
     Trash { items: Vec<TrashedItem> },
+    /// A paste that took the place of what was already there. Inverse: take
+    /// the paste back, then put what it replaced where it was — one `u`, since
+    /// answering "overwrite" was one thing to do.
+    Replace {
+        /// What had to make way, in the trash it went into.
+        replaced: Vec<TrashedItem>,
+        /// The source folders a merging cut left empty and removed, parents
+        /// first: made again before anything is moved back into them.
+        emptied: Vec<PathBuf>,
+        /// The copy or the move itself ([`OpRecord::Copy`],
+        /// [`OpRecord::Move`]).
+        by: Box<OpRecord>,
+    },
     /// `a`. Inverse: remove it, if it is still the empty thing that was made.
     Create {
         path: PathBuf,
@@ -633,6 +646,28 @@ fn capitalised(text: &str) -> String {
 }
 
 impl OpRecord {
+    /// This paste as the whole step it was, when it replaced something or
+    /// emptied folders on the way.
+    pub fn replacing(self, replaced: Vec<TrashedItem>, emptied: Vec<PathBuf>) -> OpRecord {
+        if replaced.is_empty() && emptied.is_empty() {
+            return self;
+        }
+        OpRecord::Replace {
+            replaced,
+            emptied,
+            by: Box::new(self),
+        }
+    }
+
+    /// The copies of a paste, whether or not they replaced anything.
+    fn copies(&self) -> Option<&[CopyManifest]> {
+        match self {
+            OpRecord::Copy { created } => Some(created),
+            OpRecord::Replace { by, .. } => by.copies(),
+            _ => None,
+        }
+    }
+
     /// One line for what the operation did, in the past tense: the undo
     /// history's name for a row `u` can take back.
     pub fn describe(&self) -> String {
@@ -655,6 +690,10 @@ impl OpRecord {
             OpRecord::Trash { items } => {
                 format!("trashed {}", plural(items.len(), "item", "items"))
             }
+            OpRecord::Replace { replaced, by, .. } => match replaced.len() {
+                0 => by.describe(),
+                n => format!("{}, replacing {}", by.describe(), grouped(n as u64)),
+            },
             OpRecord::Create { path, is_dir, .. } => format!(
                 "created {} {}",
                 if *is_dir { "folder" } else { "file" },
@@ -716,6 +755,7 @@ impl OpRecord {
                 [one] => format!("trashed {} again", name_of(&one.original)),
                 many => format!("trashed {} again", plural(many.len(), "item", "items")),
             },
+            OpRecord::Replace { by, .. } => by.describe_redo(),
             OpRecord::Create { path, is_dir, .. } => format!(
                 "created {} {} again",
                 if *is_dir { "folder" } else { "file" },
@@ -784,6 +824,7 @@ impl Undone {
                 | OpRecord::Rename { .. }
                 | OpRecord::Renames { .. }
                 | OpRecord::Trash { .. }
+                | OpRecord::Replace { .. }
         );
         let restored = if restores {
             touched
@@ -871,13 +912,16 @@ pub enum Redo {
 pub struct RedoCopy {
     /// Each item's source, and the destination it is copied to again.
     pub items: Vec<(PathBuf, PathBuf)>,
+    /// The destinations that hold what the copy replaced the first time, and
+    /// are to be replaced again.
+    pub replacing: Vec<PathBuf>,
     /// What to say once it has landed: "Copied a.txt again".
     pub description: String,
 }
 
 impl RedoCopy {
-    /// The copy as a settled paste: every item ready, none overwriting — each
-    /// destination was checked free — and nothing left to ask about. The
+    /// The copy as a settled paste: every item ready, each destination
+    /// checked free or [`RedoCopy::replacing`], and nothing left to ask about. The
     /// paste's own `execute` manifests each item as it lands, with its source,
     /// so what it records is what `u` takes back and `U` makes again.
     pub fn plan(&self) -> PastePlan {
@@ -896,7 +940,10 @@ impl RedoCopy {
                 .map(|(src, dst)| PasteItem {
                     src: src.clone(),
                     dst: dst.clone(),
-                    overwrite: false,
+                    taken: match self.replacing.contains(dst) {
+                        true => Taken::Replace,
+                        false => Taken::Refuse,
+                    },
                 })
                 .collect(),
             conflicts: Vec::new(),
@@ -1096,7 +1143,7 @@ impl Journal {
         let Some(entry) = self.undone.back().cloned() else {
             return Err(DfError::Op("nothing to redo".to_string()));
         };
-        if let OpRecord::Copy { created } = &entry.item.record {
+        if let Some(created) = entry.item.record.copies() {
             let copy = redo_copy(&entry.item, created)?;
             self.undone.pop_back();
             self.copying = Some(Copying { entry, line: true });
@@ -1140,17 +1187,20 @@ impl Journal {
         let at = copying
             .as_ref()
             .map_or_else(Instant::now, |copying| copying.entry.at);
-        let roots: Vec<PathBuf> = match &landed {
-            Some(OpRecord::Copy { created }) => created.iter().map(|m| m.root.clone()).collect(),
-            _ => Vec::new(),
-        };
+        let roots: Vec<PathBuf> = landed
+            .as_ref()
+            .and_then(OpRecord::copies)
+            .unwrap_or_default()
+            .iter()
+            .map(|m| m.root.clone())
+            .collect();
         if let Some(record) = landed {
             self.push(record, at);
         }
         let Some(Copying { entry, line: true }) = copying else {
             return;
         };
-        let OpRecord::Copy { created } = &entry.item.record else {
+        let Some(created) = entry.item.record.copies() else {
             return;
         };
         let rest: Vec<CopyManifest> = created
@@ -1159,7 +1209,16 @@ impl Journal {
             .cloned()
             .collect();
         if !rest.is_empty() {
-            let undone = entry.item.rest(OpRecord::Copy { created: rest });
+            let replaced = match &entry.item.record {
+                OpRecord::Replace { replaced, .. } => replaced
+                    .iter()
+                    .filter(|old| !roots.contains(&old.original))
+                    .cloned()
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let rest = OpRecord::Copy { created: rest }.replacing(replaced, Vec::new());
+            let undone = entry.item.rest(rest);
             self.push_undone(undone, entry.at);
         }
     }
@@ -1224,6 +1283,11 @@ pub fn undo_attempt(record: &OpRecord, ctx: &TaskCtx) -> UndoAttempt {
             ..
         } => whole(undo_link(link, target.as_deref(), fingerprint)),
         OpRecord::Links { links } => undo_links(links, ctx),
+        OpRecord::Replace {
+            replaced,
+            emptied,
+            by,
+        } => undo_replace(replaced, emptied, by, ctx),
         OpRecord::Tags { changes } => undo_tags(changes),
         OpRecord::Mode { changes } => super::mode::undo(changes, ctx),
     }
@@ -1409,6 +1473,97 @@ fn undo_trash(items: &[TrashedItem], ctx: &TaskCtx) -> UndoAttempt {
     UndoAttempt {
         result,
         remaining: None,
+    }
+}
+
+/// Take a paste back, then put what it replaced where it was.
+///
+/// The paste's own undo checks itself in full before it touches anything, and
+/// what it replaced is looked for in the trash before that, so a refusal
+/// changes nothing. The names it goes back to are the ones the paste is on,
+/// which is why they can only be checked free once it is gone.
+fn undo_replace(
+    replaced: &[TrashedItem],
+    emptied: &[PathBuf],
+    by: &OpRecord,
+    ctx: &TaskCtx,
+) -> UndoAttempt {
+    if let Some(gone) = replaced.iter().find(|item| !exists(&item.files_path())) {
+        return UndoAttempt {
+            result: Err(DfError::Op(format!(
+                "cannot undo: the {} it replaced is no longer in the trash",
+                name_of(&gone.original)
+            ))),
+            remaining: None,
+        };
+    }
+    let mut made: Vec<&PathBuf> = Vec::new();
+    let unmake = |made: &[&PathBuf]| {
+        for dir in made.iter().rev() {
+            let _ignored = std::fs::remove_dir(dir);
+        }
+    };
+    for dir in emptied.iter().filter(|dir| !exists(dir)) {
+        if let Err(e) = std::fs::create_dir(dir) {
+            unmake(&made);
+            return UndoAttempt {
+                result: Err(DfError::io(dir, e)),
+                remaining: None,
+            };
+        }
+        made.push(dir);
+    }
+    let first = undo_attempt(by, ctx);
+    let mut report = match first.result {
+        Ok(report) => report,
+        Err(e) => {
+            if first.remaining.is_none() {
+                unmake(&made);
+            }
+            return UndoAttempt {
+                result: Err(e),
+                remaining: first
+                    .remaining
+                    .map(|rest| rest.replacing(replaced.to_vec(), emptied.to_vec())),
+            };
+        }
+    };
+    if replaced.is_empty() {
+        return UndoAttempt {
+            result: Ok(report),
+            remaining: None,
+        };
+    }
+    // A copy's names are gone and then back again: one row each to go to.
+    let then = undo_trash(replaced, ctx);
+    match then.result {
+        Ok(back) => {
+            report.touched.retain(|path| !back.touched.contains(path));
+            report.touched.extend(back.touched);
+            report.description = match replaced {
+                [one] => format!(
+                    "{} and restored the old {}",
+                    report.description,
+                    name_of(&one.original)
+                ),
+                many => format!(
+                    "{} and restored {}",
+                    report.description,
+                    plural(many.len(), "old item", "old items")
+                ),
+            };
+            UndoAttempt {
+                result: Ok(report),
+                remaining: None,
+            }
+        }
+        // The paste is taken back; what is left of this step is the trash.
+        Err(e) => UndoAttempt {
+            result: Err(e),
+            remaining: Some(then.remaining.unwrap_or_else(|| OpRecord::Trash {
+                items: replaced.to_vec(),
+            })),
+        },
     }
 }
 
@@ -1640,6 +1795,17 @@ fn redo_attempt(undone: &Undone, ctx: &TaskCtx) -> RedoAttempt {
         OpRecord::Rename { moved } => redo_moves(undone, std::slice::from_ref(moved), ctx),
         OpRecord::Renames { moved } => redo_moves(undone, moved, ctx),
         OpRecord::Trash { items } => redo_trash(undone, items, ctx),
+        OpRecord::Replace {
+            replaced,
+            emptied,
+            by,
+        } => match by.as_ref() {
+            OpRecord::Move { moves } => redo_replace(undone, replaced, emptied, moves, ctx),
+            // A copy is a plan, below.
+            other => {
+                RedoAttempt::refused(DfError::Op(format!("cannot redo: {}", other.describe())))
+            }
+        },
         // `Journal::redo` hands a copy back as a plan before it gets here.
         OpRecord::Copy { .. } => RedoAttempt::refused(DfError::Op(
             "cannot redo: a copy is made again as a job".to_string(),
@@ -1818,14 +1984,106 @@ fn redo_trash(undone: &Undone, items: &[TrashedItem], ctx: &TaskCtx) -> RedoAtte
     }
 }
 
+/// Move everything over what it replaced, again: the old ones back into the
+/// trash, then the moves, then the folders they leave empty.
+///
+/// If the moves stop, whatever has nothing new in its place comes back out of
+/// the trash, so what is on disk is either the old one or the new one.
+fn redo_replace(
+    undone: &Undone,
+    replaced: &[TrashedItem],
+    emptied: &[PathBuf],
+    moves: &[MovedPath],
+    ctx: &TaskCtx,
+) -> RedoAttempt {
+    for m in moves {
+        let checked = match undone.restored(&m.from) {
+            Some(fingerprint) => fingerprint.check(&m.from, "redo"),
+            None => Err(DfError::Op(format!(
+                "cannot redo: {} was not recorded when it was put back",
+                m.from.display()
+            ))),
+        };
+        if let Err(e) = checked {
+            return RedoAttempt::refused(e);
+        }
+    }
+    let trashed = redo_trash(undone, replaced, ctx);
+    let old = match &trashed.done {
+        Some(OpRecord::Trash { items }) => items.clone(),
+        _ => Vec::new(),
+    };
+    let moved = match trashed.result {
+        Ok(_) => redo_moves(undone, moves, ctx),
+        Err(e) => RedoAttempt::refused(e),
+    };
+    let landed: Vec<MovedPath> = match moved.done {
+        Some(OpRecord::Move { moves }) => moves,
+        _ => Vec::new(),
+    };
+    let (kept, back): (Vec<TrashedItem>, Vec<TrashedItem>) = old
+        .into_iter()
+        .partition(|item| landed.iter().any(|m| m.to == item.original));
+    for item in &back {
+        if let Err(e) = super::trash::restore(item, &TaskCtx::detached()) {
+            log::warn!("could not put {} back: {e}", item.original.display());
+        }
+    }
+    match moved.result {
+        Ok(mut report) => {
+            let gone: Vec<PathBuf> = emptied
+                .iter()
+                .rev()
+                .filter(|dir| std::fs::remove_dir(dir).is_ok())
+                .cloned()
+                .collect();
+            report.description = capitalised(&undone.record.describe_redo());
+            RedoAttempt {
+                result: Ok(report),
+                done: Some(
+                    OpRecord::Move { moves: landed }
+                        .replacing(kept, gone.into_iter().rev().collect()),
+                ),
+                remaining: None,
+            }
+        }
+        Err(e) if landed.is_empty() => RedoAttempt::refused(e),
+        Err(e) => {
+            let rest = moves
+                .iter()
+                .filter(|m| !landed.iter().any(|done| done.to == m.to))
+                .cloned()
+                .collect();
+            let still = replaced
+                .iter()
+                .filter(|old| !landed.iter().any(|done| done.to == old.original))
+                .cloned()
+                .collect();
+            RedoAttempt {
+                result: Err(e),
+                done: Some(OpRecord::Move { moves: landed }.replacing(kept, Vec::new())),
+                remaining: Some(
+                    undone.rest(OpRecord::Move { moves: rest }.replacing(still, emptied.to_vec())),
+                ),
+            }
+        }
+    }
+}
+
 /// Check that every item can be copied again, from the source it was first
 /// copied from, and say how.
 ///
 /// Checked in full: each item has to have a recorded source ([`CopySource`])
-/// whose fingerprint still matches, and a destination that is still free. The
+/// whose fingerprint still matches, and a destination that is still free, or
+/// that still holds what the copy replaced the first time. The
 /// copy itself is the caller's to run ([`RedoCopy`]).
 fn redo_copy(undone: &Undone, created: &[CopyManifest]) -> Result<RedoCopy> {
+    let replaced: &[TrashedItem] = match &undone.record {
+        OpRecord::Replace { replaced, .. } => replaced,
+        _ => &[],
+    };
     let mut items = Vec::with_capacity(created.len());
+    let mut replacing = Vec::new();
     for manifest in created {
         let Some(source) = manifest.source() else {
             return Err(DfError::Op(format!(
@@ -1834,11 +2092,19 @@ fn redo_copy(undone: &Undone, created: &[CopyManifest]) -> Result<RedoCopy> {
             )));
         };
         source.fingerprint.check(&source.path, "redo")?;
-        free(&manifest.root)?;
+        let old = replaced.iter().any(|old| old.original == manifest.root);
+        match undone.restored(&manifest.root).filter(|_| old) {
+            Some(fingerprint) => {
+                fingerprint.check(&manifest.root, "redo")?;
+                replacing.push(manifest.root.clone());
+            }
+            None => free(&manifest.root)?,
+        }
         items.push((source.path.clone(), manifest.root.clone()));
     }
     Ok(RedoCopy {
         items,
+        replacing,
         description: capitalised(&undone.record.describe_redo()),
     })
 }
@@ -3532,7 +3798,7 @@ mod tests {
         let plan = copy.plan();
         assert_eq!(plan.mode, PasteMode::Copy);
         assert_eq!(Some(plan.dest_dir.as_path()), dst.parent());
-        assert!(plan.is_settled() && plan.ready.iter().all(|item| !item.overwrite));
+        assert!(plan.is_settled() && plan.ready.iter().all(|item| item.taken == Taken::Refuse));
         assert!(!super::exists(&dst), "nothing copied yet");
         assert!(j.busy());
         assert_eq!((j.len(), j.redo_len()), (0, 0), "held aside");

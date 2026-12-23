@@ -296,20 +296,39 @@ impl Confirm {
 /// What to do about one taken name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictAction {
+    /// Two folders of one name become one.
+    Merge,
+    /// The new one takes the old one's place, and the old one goes to the
+    /// trash.
     Overwrite,
     Skip,
     Rename,
 }
 
 impl ConflictAction {
-    pub const ALL: [ConflictAction; 3] = [
-        ConflictAction::Overwrite,
-        ConflictAction::Skip,
-        ConflictAction::Rename,
-    ];
+    /// The answers to one conflict, in the order the card shows them: only two
+    /// folders can be merged.
+    pub fn of(folders: bool) -> &'static [ConflictAction] {
+        const ANSWERS: [ConflictAction; 4] = [
+            ConflictAction::Merge,
+            ConflictAction::Overwrite,
+            ConflictAction::Skip,
+            ConflictAction::Rename,
+        ];
+        if folders {
+            &ANSWERS
+        } else {
+            &ANSWERS[1..]
+        }
+    }
 
-    pub fn label(self) -> &'static str {
+    /// `folders` as in [`ConflictAction::of`]: a folder is not written over,
+    /// it is swapped for the other one, and next to "Merge" the word has to
+    /// say which.
+    pub fn label(self, folders: bool) -> &'static str {
         match self {
+            ConflictAction::Merge => "Merge",
+            ConflictAction::Overwrite if folders => "Replace",
             ConflictAction::Overwrite => "Overwrite",
             ConflictAction::Skip => "Skip",
             ConflictAction::Rename => "Rename",
@@ -320,6 +339,7 @@ impl ConflictAction {
     /// (PLAN §5) means the pointer is the second way in, not the first.
     pub fn key(self) -> char {
         match self {
+            ConflictAction::Merge => 'm',
             ConflictAction::Overwrite => 'o',
             ConflictAction::Skip => 's',
             ConflictAction::Rename => 'r',
@@ -328,6 +348,7 @@ impl ConflictAction {
 
     fn resolution(self, suggested: &Path) -> Resolution {
         match self {
+            ConflictAction::Merge => Resolution::Merge,
             ConflictAction::Overwrite => Resolution::Overwrite,
             ConflictAction::Skip => Resolution::Skip,
             ConflictAction::Rename => {
@@ -490,6 +511,24 @@ impl ConflictDialog {
         }
     }
 
+    /// Whether the conflict under the cursor is a folder onto a folder.
+    pub fn folders(&self) -> bool {
+        self.conflict().is_some_and(|conflict| conflict.folders)
+    }
+
+    /// The buttons on the card, for the conflict under the cursor.
+    pub fn answers(&self) -> &'static [ConflictAction] {
+        ConflictAction::of(self.folders())
+    }
+
+    /// An answer the conflict now under the cursor does not have falls back to
+    /// the one that keeps both.
+    fn fit_action(&mut self) {
+        if !self.answers().contains(&self.action) {
+            self.action = ConflictAction::Rename;
+        }
+    }
+
     pub fn conflict(&self) -> Option<&Conflict> {
         self.plan.conflicts.get(self.cursor)
     }
@@ -510,18 +549,17 @@ impl ConflictDialog {
         self.cursor = (self.cursor as isize + delta).clamp(0, last) as usize;
         self.error = None;
         self.detached = None;
+        self.fit_action();
         self.load_facts();
     }
 
-    /// `←`/`→` and Tab walk the three answers; the letters pick one outright.
+    /// `←`/`→` and Tab walk the answers; the letters pick one outright.
     pub fn cycle_action(&mut self, delta: isize) {
-        let at = ConflictAction::ALL
-            .iter()
-            .position(|a| *a == self.action)
-            .unwrap_or(0) as isize;
-        let n = ConflictAction::ALL.len() as isize;
+        let answers = self.answers();
+        let at = answers.iter().position(|a| *a == self.action).unwrap_or(0) as isize;
+        let n = answers.len() as isize;
         let next = (at + delta).rem_euclid(n) as usize;
-        self.action = ConflictAction::ALL[next];
+        self.action = answers[next];
     }
 
     pub fn set_action(&mut self, action: ConflictAction) {
@@ -529,8 +567,8 @@ impl ConflictDialog {
     }
 
     /// The letter keys, if this is one of them.
-    pub fn action_for_key(key: char) -> Option<ConflictAction> {
-        ConflictAction::ALL.into_iter().find(|a| a.key() == key)
+    pub fn action_for_key(&self, key: char) -> Option<ConflictAction> {
+        self.answers().iter().copied().find(|a| a.key() == key)
     }
 
     pub fn toggle_apply_all(&mut self) {
@@ -560,7 +598,7 @@ impl ConflictDialog {
                 .into_owned();
             return Step::NeedName(suggested);
         }
-        // Overwrite and Skip cannot fail: only a rename carries a name that
+        // The others cannot fail: only a rename carries a name that
         // could be refused.
         let _ = self
             .plan
@@ -597,6 +635,7 @@ impl ConflictDialog {
         if self.cursor >= self.plan.conflicts.len() {
             self.cursor = self.plan.conflicts.len() - 1;
         }
+        self.fit_action();
         self.load_facts();
         // The answered name is gone from the list, which can move the view
         // without anybody scrolling it ([`crate::scrollbar::Linger`]).
@@ -862,7 +901,8 @@ pub fn conflict_geometry(
         egui::pos2(inner_right, body_top + listed as f32 * ROW),
     );
     let buttons_top = card.bottom() - CARD_PAD - BUTTON_HEIGHT;
-    let labels: Vec<&str> = ConflictAction::ALL.iter().map(|a| a.label()).collect();
+    let folders = dialog.folders();
+    let labels: Vec<&str> = dialog.answers().iter().map(|a| a.label(folders)).collect();
     let actions = button_row(painter, inner_right, buttons_top, &labels);
     // The toggle sits on the left of the same line as the buttons: it modifies
     // what pressing one of them means, so it must be read before them.
@@ -877,7 +917,7 @@ pub fn conflict_geometry(
         rows,
         actions,
         apply_all,
-        // Overwrite, Skip and Rename all answer the question, and none of
+        // The buttons all answer the question, and none of
         // them backs out of the paste, so the card carries its own way out.
         close: Some(chrome::close_button_rect(card)),
     }
@@ -2127,7 +2167,7 @@ pub fn paint_conflict(
         // treatment (`delightful-ui` §3/§4, PLAN §8): hover in, press down,
         // ripple from the pointer. It was the one clickable thing on a Phase 2
         // card that had only the hover.
-        let key = Control::Action(ConflictAction::ALL.len());
+        let key = Control::Action(geometry.actions.len());
         let hover = hovers.hover(key);
         let rect = pressed_rect(rect, hovers.press(key));
         let inside = painter.with_clip_rect(rect);
@@ -2165,12 +2205,12 @@ pub fn paint_conflict(
         );
     }
 
-    for (i, rect) in geometry.actions.iter().enumerate() {
-        let action = ConflictAction::ALL[i];
+    for (i, (rect, action)) in geometry.actions.iter().zip(dialog.answers()).enumerate() {
+        let action = *action;
         button(
             paint,
             *rect,
-            action.label(),
+            action.label(dialog.folders()),
             action == dialog.action,
             action == ConflictAction::Overwrite,
             Control::Action(i),
@@ -2299,7 +2339,7 @@ mod tests {
     #![allow(clippy::unwrap_used)] // tests: a broken fixture should panic
 
     use super::*;
-    use df_core::ops::paste::{plan_paste, Clipboard};
+    use df_core::ops::paste::{plan_paste, Clipboard, Taken};
 
     /// A throwaway tree under `$TMPDIR`.
     ///
@@ -2462,7 +2502,7 @@ mod tests {
         assert_eq!(dialog.apply(), Step::Settled);
         assert!(dialog.plan.is_settled());
         assert_eq!(dialog.plan.ready.len(), 1, "skip left nothing behind");
-        assert!(dialog.plan.ready[0].overwrite);
+        assert_eq!(dialog.plan.ready[0].taken, Taken::Replace);
     }
 
     /// "Apply to all" answers everything at once, and a rename-all uses each
@@ -2477,7 +2517,7 @@ mod tests {
         assert_eq!(dialog.apply(), Step::Settled);
         assert_eq!(dialog.plan.ready.len(), 2);
         for item in &dialog.plan.ready {
-            assert!(!item.overwrite);
+            assert_eq!(item.taken, Taken::Refuse);
             let name = item.dst.file_name().unwrap().to_string_lossy().into_owned();
             assert!(name.contains('_'), "auto-named: {name}");
         }
@@ -2532,11 +2572,38 @@ mod tests {
         );
         dialog.cycle_action(1);
         assert_eq!(dialog.action, ConflictAction::Overwrite);
-        assert_eq!(
-            ConflictDialog::action_for_key('s'),
-            Some(ConflictAction::Skip)
-        );
-        assert_eq!(ConflictDialog::action_for_key('q'), None);
+        assert_eq!(dialog.action_for_key('s'), Some(ConflictAction::Skip));
+        assert_eq!(dialog.action_for_key('q'), None);
+        assert_eq!(dialog.action_for_key('m'), None, "two files do not merge");
+    }
+
+    /// A folder onto a folder can be merged; the file next to it cannot, and
+    /// the cursor moving there does not take the answer along.
+    #[test]
+    fn only_two_folders_can_be_merged() {
+        let tree = TempTree::new("dialog-merge");
+        tree.file("from/album/one.jpg", b"1");
+        let folder = tree.join("from/album");
+        let file = tree.file("from/b.txt", b"new");
+        let dest = tree.join("into");
+        tree.file("into/album/two.jpg", b"2");
+        tree.file("into/b.txt", b"old");
+        let clip = Clipboard::cut([folder, file]);
+        let mut dialog = ConflictDialog::new(plan_paste(&clip, &dest, false).unwrap());
+
+        assert_eq!(dialog.answers().len(), 4);
+        assert_eq!(ConflictAction::Overwrite.label(true), "Replace");
+        let merge = dialog.action_for_key('m').unwrap();
+        dialog.set_action(merge);
+        dialog.move_cursor(1);
+        assert_eq!(dialog.answers().len(), 3);
+        assert_eq!(dialog.action, ConflictAction::Rename);
+
+        dialog.move_cursor(-1);
+        dialog.set_action(merge);
+        assert_eq!(dialog.apply(), Step::Continue);
+        assert_eq!(dialog.plan.ready[0].taken, Taken::Merge);
+        assert_eq!(dialog.action, ConflictAction::Rename);
     }
 
     /// A conflict about an **upload** draws the file that is really on the

@@ -822,7 +822,7 @@ impl OverlayGeom {
                         .filter(|r| r.contains(pos))
                         // The toggle sits one past the answers, so one index
                         // space covers every button on the card.
-                        .map(|_| Control::Action(dialog::ConflictAction::ALL.len()))
+                        .map(|_| Control::Action(g.actions.len()))
                 })
                 .or_else(|| g.row_at(pos).map(Control::PanelRow)),
             // A task's pause and cancel before the row they sit on.
@@ -4928,7 +4928,7 @@ impl App {
                 Some((
                     item.src.clone(),
                     crate::remote::at_of(&item.dst)?,
-                    item.overwrite,
+                    item.taken != df_core::ops::Taken::Refuse,
                 ))
             })
             .collect();
@@ -5079,7 +5079,7 @@ impl App {
                 Some((
                     crate::remote::at_of(&item.src)?,
                     crate::remote::at_of(&item.dst)?,
-                    item.overwrite,
+                    item.taken != df_core::ops::Taken::Refuse,
                 ))
             })
             .collect();
@@ -6267,7 +6267,7 @@ impl App {
         // A trash this program cannot take back — Windows' Recycle Bin keeps
         // no name to find the file by again (W4.8) — says where it can be,
         // rather than failing to find the file where it went.
-        if let (Some(words), Some(OpRecord::Trash { .. })) = (
+        if let (Some(words), Some(OpRecord::Trash { .. } | OpRecord::Replace { .. })) = (
             crate::platform::trash::RESTORED_ELSEWHERE,
             self.journal.peek(),
         ) {
@@ -8042,7 +8042,7 @@ impl App {
     /// for them.
     ///
     /// Two of these are gaps in the shipped `[confirm]`/`[tasks]` tables rather
-    /// than deliberate omissions: the conflict resolver's three answers, and
+    /// than deliberate omissions: the conflict resolver's answers, and
     /// pausing a task. They are matched literally here and are noted so the
     /// keymap can grow rows for them without this code changing shape.
     fn overlay_literal(&mut self, chord: Chord, now: Instant) -> bool {
@@ -8086,7 +8086,7 @@ impl App {
         if let Some(Dialog::Conflict(dialog)) = &mut self.dialog {
             match chord.key {
                 Key::Char(c) if plain => {
-                    if let Some(action) = ConflictDialog::action_for_key(c) {
+                    if let Some(action) = dialog.action_for_key(c) {
                         dialog.set_action(action);
                         return true;
                     }
@@ -8095,7 +8095,7 @@ impl App {
                         return true;
                     }
                 }
-                // `←`/`→` walk the three answers, which is what they mean on a
+                // `←`/`→` walk the answers, which is what they mean on a
                 // row of buttons everywhere else.
                 Key::ArrowLeft if plain => {
                     dialog.cycle_action(-1);
@@ -13584,12 +13584,12 @@ impl App {
                     }
                 }
                 Some(Dialog::Conflict(conflict)) => {
-                    match dialog::ConflictAction::ALL.get(index) {
+                    match conflict.answers().get(index) {
                         Some(action) => {
                             conflict.set_action(*action);
                             self.submit_overlay(page, now);
                         }
-                        // Past the three answers is the apply-to-all toggle.
+                        // Past the answers is the apply-to-all toggle.
                         None => conflict.toggle_apply_all(),
                     }
                 }
@@ -22392,7 +22392,10 @@ impl RescanBy {
 fn undo_restores(record: &OpRecord) -> bool {
     matches!(
         record,
-        OpRecord::Rename { .. } | OpRecord::Renames { .. } | OpRecord::Trash { .. }
+        OpRecord::Rename { .. }
+            | OpRecord::Renames { .. }
+            | OpRecord::Trash { .. }
+            | OpRecord::Replace { .. }
     )
 }
 

@@ -94,7 +94,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use df_core::fs::Entry;
-use df_core::ops::paste::{Conflict, PasteItem, PastePlan};
+use df_core::ops::paste::{Conflict, PasteItem, PastePlan, Taken};
 use df_core::vfs::VfsPath;
 
 /// How big a remote text file may be before the preview stops downloading it.
@@ -418,7 +418,7 @@ pub fn plan_upload(
                 plan.ready.push(PasteItem {
                     src: src.clone(),
                     dst: display(&dest.join(&free)),
-                    overwrite: false,
+                    taken: Taken::Refuse,
                 });
             }
             continue;
@@ -429,7 +429,7 @@ pub fn plan_upload(
             plan.ready.push(PasteItem {
                 src: src.clone(),
                 dst: display(&dest.join(&name)),
-                overwrite: false,
+                taken: Taken::Refuse,
             });
             continue;
         }
@@ -442,7 +442,7 @@ pub fn plan_upload(
                 plan.ready.push(PasteItem {
                     src: src.clone(),
                     dst: display(&dest.join(free)),
-                    overwrite: false,
+                    taken: Taken::Refuse,
                 });
             }
             continue;
@@ -455,6 +455,8 @@ pub fn plan_upload(
             src: src.clone(),
             dst: display(&dest.join(&name)),
             suggested: display(&dest.join(&suggested)),
+            // Only files are pasted onto a server.
+            folders: false,
         });
     }
     plan
@@ -989,7 +991,7 @@ mod tests {
             copy.ready[0].dst,
             PathBuf::from("sftp://showandtour1/srv/in/a_1.txt")
         );
-        assert!(!copy.ready[0].overwrite);
+        assert_eq!(copy.ready[0].taken, Taken::Refuse);
         let cut = plan_upload(std::slice::from_ref(&a), &home, &itself, PasteMode::Cut);
         assert!(cut.ready.is_empty() && cut.conflicts.is_empty());
         assert_eq!(cut.no_ops, [a]);
@@ -1034,7 +1036,7 @@ mod tests {
             plan.ready[0].dst,
             PathBuf::from("sftp://showandtour1/srv/www/new.css")
         );
-        assert!(!plan.ready[0].overwrite);
+        assert_eq!(plan.ready[0].taken, Taken::Refuse);
 
         // The taken one is asked about, and the suggestion skips the `_1` that
         // is *also* on the server.
@@ -1064,7 +1066,7 @@ mod tests {
             renamed.dst,
             PathBuf::from("sftp://showandtour1/srv/www/index_2.html")
         );
-        assert!(!renamed.overwrite);
+        assert_eq!(renamed.taken, Taken::Refuse);
 
         // Overwrite is the *deliberate* answer, and only it sets the flag the
         // upload reads to allow a replacement.
@@ -1077,7 +1079,7 @@ mod tests {
             .iter()
             .find(|item| item.src == src)
             .expect("ready");
-        assert!(over.overwrite);
+        assert_eq!(over.taken, Taken::Replace);
         assert_eq!(
             over.dst,
             PathBuf::from("sftp://showandtour1/srv/www/index.html")

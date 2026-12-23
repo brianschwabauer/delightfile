@@ -38,7 +38,7 @@ use std::time::{Instant, SystemTime};
 use df_core::ops::journal::store::{record_to_json, time_to_json};
 use df_core::ops::{
     plan_paste, unique_name, Clipboard, Fingerprint, Journal, MovedPath, OpOutcome, OpRecord,
-    PasteItem, PasteJob, PasteMode, PastePlan, Redo, TrashJob,
+    PasteItem, PasteJob, PasteMode, PastePlan, Redo, Taken, TrashJob,
 };
 use df_core::tasks::{Job, ProgressSink, TaskCtx, TaskFlags};
 use df_core::vfs::json::Json;
@@ -384,7 +384,7 @@ fn duplicate(args: &[PathBuf], journal: &mut Journal, ctx: &TaskCtx) -> Outcome 
             ready: vec![PasteItem {
                 src: src.clone(),
                 dst,
-                overwrite: false,
+                taken: Taken::Refuse,
             }],
             conflicts: Vec::new(),
             no_ops: Vec::new(),

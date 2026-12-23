@@ -30,11 +30,15 @@
 //!    all — it is a duplicate, and yazi's answer is the right one: `notes.txt`
 //!    becomes `notes_1.txt`, no dialog.
 //!
-//! And one way the *undo* of a paste could: undoing a copy deletes what the
-//! copy created, so a destination that was already there — overwritten, or a
-//! directory merged into — is deliberately left out of the record. `u` after an
-//! overwrite therefore does nothing rather than finishing off the file the
-//! overwrite damaged.
+//! ## What was already there
+//!
+//! A paste onto a taken name never destroys what has it. The old file or
+//! folder goes to the trash first, and the trash and the paste are one step to
+//! undo ([`OpRecord::Replace`]): `u` takes the paste back and puts the old one
+//! where it was. If the paste of that item fails, the old one comes straight
+//! back. Merging a folder into a folder ([`Taken::Merge`]) is the same thing
+//! one file at a time: what the destination has and the source does not is
+//! left alone.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -42,6 +46,7 @@ use crate::tasks::TaskCtx;
 use crate::{DfError, Result};
 
 use super::journal::{CopyManifest, MovedPath, OpRecord};
+use super::trash::TrashedItem;
 use super::{exists, file_name, is_ancestor_resolved, is_real_dir, is_url, normalize, same_file};
 use crate::fs::names::{suffixed, MAX_TRASH_COLLISIONS};
 
@@ -194,13 +199,27 @@ impl Clipboard {
     }
 }
 
+/// What to do when a paste finds its destination taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Taken {
+    /// Fail. Nothing has been asked, so nothing has been agreed to.
+    #[default]
+    Refuse,
+    /// The old one goes to the trash and the new one takes its place.
+    Replace,
+    /// Two folders become one: only the files both have are replaced. Anything
+    /// but a folder onto a folder is a replace.
+    Merge,
+}
+
 /// One item the paste is ready to carry out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PasteItem {
     pub src: PathBuf,
     pub dst: PathBuf,
-    /// Set by `--force`, or by the user answering "overwrite" in the dialog.
-    pub overwrite: bool,
+    /// Anything but [`Taken::Refuse`] comes from `P`, or from the user's
+    /// answer in the dialog.
+    pub taken: Taken,
 }
 
 /// A destination that is already taken, for the dialog to resolve.
@@ -211,12 +230,17 @@ pub struct Conflict {
     /// The free name a "rename" answer would use, so the dialog has a default
     /// to offer rather than an empty text field.
     pub suggested: PathBuf,
+    /// Both sides are folders, so the two can be merged.
+    pub folders: bool,
 }
 
 /// The user's answer to one conflict (or, with "apply to all", to every one).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolution {
     Overwrite,
+    /// Put a folder's contents into the folder that has its name; for
+    /// anything else, [`Resolution::Overwrite`].
+    Merge,
     Skip,
     /// Keep both, under this name — a **plain file name**, never a path.
     ///
@@ -293,7 +317,7 @@ impl PastePlan {
                     self.ready.push(PasteItem {
                         src: conflict.src,
                         dst,
-                        overwrite: false,
+                        taken: Taken::Refuse,
                     });
                 }
                 other => self.apply_one(conflict, other),
@@ -307,7 +331,12 @@ impl PastePlan {
             Resolution::Overwrite => self.ready.push(PasteItem {
                 src: conflict.src,
                 dst: conflict.dst,
-                overwrite: true,
+                taken: Taken::Replace,
+            }),
+            Resolution::Merge => self.ready.push(PasteItem {
+                src: conflict.src,
+                dst: conflict.dst,
+                taken: Taken::Merge,
             }),
             Resolution::Rename(name) => {
                 // Always a name in the destination directory. `resolve` has
@@ -316,7 +345,7 @@ impl PastePlan {
                 self.ready.push(PasteItem {
                     src: conflict.src,
                     dst: self.dest_dir.join(name),
-                    overwrite: false,
+                    taken: Taken::Refuse,
                 });
             }
         }
@@ -385,7 +414,7 @@ pub fn plan_paste(clip: &Clipboard, dest_dir: &Path, force: bool) -> Result<Past
                     plan.ready.push(PasteItem {
                         src,
                         dst,
-                        overwrite: false,
+                        taken: Taken::Refuse,
                     });
                 }
                 // Cutting and pasting into the same directory is nothing.
@@ -403,7 +432,7 @@ pub fn plan_paste(clip: &Clipboard, dest_dir: &Path, force: bool) -> Result<Past
             plan.ready.push(PasteItem {
                 src,
                 dst,
-                overwrite: false,
+                taken: Taken::Refuse,
             });
             continue;
         }
@@ -412,7 +441,7 @@ pub fn plan_paste(clip: &Clipboard, dest_dir: &Path, force: bool) -> Result<Past
             plan.ready.push(PasteItem {
                 src,
                 dst,
-                overwrite: false,
+                taken: Taken::Refuse,
             });
             continue;
         }
@@ -425,7 +454,8 @@ pub fn plan_paste(clip: &Clipboard, dest_dir: &Path, force: bool) -> Result<Past
             plan.ready.push(PasteItem {
                 src,
                 dst,
-                overwrite: true,
+                // Of two folders, a force keeps what only the old one has.
+                taken: Taken::Merge,
             });
             continue;
         }
@@ -438,10 +468,12 @@ pub fn plan_paste(clip: &Clipboard, dest_dir: &Path, force: bool) -> Result<Past
         }
 
         let suggested = unique_name(&dest_dir, file_name(&src)?, &claimed)?;
+        let folders = is_real_dir(&src) && is_real_dir(&dst) && !devours_source;
         plan.conflicts.push(Conflict {
             src,
             dst,
             suggested,
+            folders,
         });
     }
 
@@ -540,6 +572,91 @@ fn crosses_device(src: &Path, dest_dir: &Path) -> bool {
     a != 0 && b != 0 && a != b
 }
 
+/// Would replacing `dst` with `src` take `src` with it, or put `src` inside
+/// itself?
+fn devours(src: &Path, dst: &Path) -> bool {
+    same_file(src, dst) || is_ancestor_resolved(dst, src) || is_ancestor_resolved(src, dst)
+}
+
+/// `item` as the single copies or moves it comes to: itself, unless it is a
+/// folder to merge into a folder, which is one for each thing inside it that
+/// is not such a pair again. The folders walked into go in `merged`, parents
+/// first.
+fn expand(item: &PasteItem, items: &mut Vec<PasteItem>, merged: &mut Vec<PathBuf>) -> Result<()> {
+    let PasteItem { src, dst, taken } = item;
+    if *taken != Taken::Merge || !is_real_dir(src) || !is_real_dir(dst) || devours(src, dst) {
+        items.push(item.clone());
+        return Ok(());
+    }
+    let mut children = std::fs::read_dir(src)
+        .and_then(|dir| {
+            dir.map(|entry| entry.map(|e| e.path()))
+                .collect::<std::io::Result<Vec<_>>>()
+        })
+        .map_err(|e| DfError::io(src, e))?;
+    children.sort();
+    merged.push(src.clone());
+    for child in children {
+        let dst = dst.join(file_name(&child)?);
+        expand(
+            &PasteItem {
+                src: child,
+                dst,
+                taken: Taken::Merge,
+            },
+            items,
+            merged,
+        )?;
+    }
+    Ok(())
+}
+
+/// Move what is at `item.dst` to the trash, if the item may take its place.
+///
+/// `None` when nothing is there — and on a platform that has no trash, where
+/// the copy writes over the file as the user said it could.
+fn make_way(item: &PasteItem, ctx: &TaskCtx) -> Result<Option<TrashedItem>> {
+    if item.taken == Taken::Refuse || !exists(&item.dst) {
+        return Ok(None);
+    }
+    if !exists(&item.src) {
+        return Err(DfError::io(
+            &item.src,
+            std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"),
+        ));
+    }
+    if devours(&item.src, &item.dst) {
+        return Err(DfError::Op(format!(
+            "refusing to replace {} with {}: it would destroy the source",
+            item.dst.display(),
+            item.src.display()
+        )));
+    }
+    match super::trash::for_path(&item.dst).and_then(|bin| bin.trash(&item.dst, ctx)) {
+        Ok(old) => Ok(Some(old)),
+        Err(DfError::Unsupported(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The paste of an item failed: what made way for it comes back.
+fn put_back(old: TrashedItem) -> Option<String> {
+    // Not the paste's own context: a cancelled paste still puts this back.
+    match super::trash::restore(&old, &TaskCtx::detached()) {
+        Ok(_) => None,
+        Err(e) => {
+            log::warn!("could not put {} back: {e}", old.original.display());
+            Some(format!(
+                "; the old {} is in the trash",
+                old.original
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+            ))
+        }
+    }
+}
+
 /// Carry out a settled plan.
 ///
 /// Conflicts still in the plan are treated as "skip": the UI resolves them
@@ -556,11 +673,23 @@ pub fn execute(plan: &PastePlan, ctx: &TaskCtx) -> Result<PasteReport> {
         ..Default::default()
     };
 
+    let mut items: Vec<PasteItem> = Vec::with_capacity(plan.ready.len());
+    let mut merged: Vec<PathBuf> = Vec::new();
+    for item in &plan.ready {
+        let (had, walked) = (items.len(), merged.len());
+        if let Err(e) = expand(item, &mut items, &mut merged) {
+            // A folder that cannot be read whole is not half merged.
+            items.truncate(had);
+            merged.truncate(walked);
+            report.errors.push((item.src.clone(), e.to_string()));
+        }
+    }
+
     // Measure first, so the bar is honest from the first byte rather than
     // growing its own total as it goes.
     let mut bytes_total = 0;
     let mut files_total = 0;
-    for item in &plan.ready {
+    for item in &items {
         if let Ok((b, f)) = super::copy::measure(&item.src) {
             // A move to another drive reads every byte back on both sides
             // after copying it, and the bar counts those reads.
@@ -578,23 +707,34 @@ pub fn execute(plan: &PastePlan, ctx: &TaskCtx) -> Result<PasteReport> {
 
     let mut created: Vec<CopyManifest> = Vec::new();
     let mut moves: Vec<MovedPath> = Vec::new();
+    let mut replaced: Vec<TrashedItem> = Vec::new();
 
-    for item in &plan.ready {
+    for item in &items {
         if ctx.is_cancelled() {
             report.cancelled = true;
             break;
         }
+        let old = match make_way(item, ctx) {
+            Ok(old) => old,
+            Err(DfError::Cancelled) => {
+                report.cancelled = true;
+                break;
+            }
+            Err(e) => {
+                report.errors.push((item.src.clone(), e.to_string()));
+                continue;
+            }
+        };
         // Whether this destination is the copy's to take back, decided *before*
         // the copy runs. Undo of a copy deletes what the copy created; a
-        // destination that was already there is not that. Overwriting a file
-        // destroyed the old one, and merging into a directory left the old
-        // contents in place — deleting either on `u` would be the undo
-        // finishing the job rather than reversing it.
+        // destination that was already there (no trash to move it to) is not
+        // that.
         let fresh = !exists(&item.dst);
+        let overwrite = item.taken != Taken::Refuse;
         let outcome = match plan.mode {
-            PasteMode::Copy => super::copy::copy_tree(&item.src, &item.dst, ctx, item.overwrite)
+            PasteMode::Copy => super::copy::copy_tree(&item.src, &item.dst, ctx, overwrite)
                 .and_then(|stats| checked(&item.src, &item.dst, fresh).map(|()| stats)),
-            PasteMode::Cut => super::copy::move_path(&item.src, &item.dst, ctx, item.overwrite),
+            PasteMode::Cut => super::copy::move_path(&item.src, &item.dst, ctx, overwrite),
         };
         if let Ok(stats) = &outcome {
             report.tags_dropped |= stats.tags_dropped;
@@ -605,52 +745,93 @@ pub fn execute(plan: &PastePlan, ctx: &TaskCtx) -> Result<PasteReport> {
             }
         }
         match outcome {
-            Ok(_) => match plan.mode {
-                PasteMode::Copy => {
-                    if fresh {
-                        // Recorded now, item by item: what is at `item.dst` is
-                        // exactly what this copy just made there, so a paste
-                        // cancelled after this item manifests this item whole
-                        // and the ones it never started not at all.
-                        match CopyManifest::of_tree(&item.dst) {
-                            // …and where it came from, which is what `U`
-                            // copies again once `u` has taken this away.
-                            Ok(manifest) => created.push(manifest.copied_from(&item.src)),
-                            // The copy landed but cannot be manifested — too
-                            // big to record, or unreadable. Leaving it out of
-                            // the journal is the safe half: undo never deletes
-                            // what it could not describe first.
-                            Err(e) => log::warn!("no undo record for {}: {e}", item.dst.display()),
+            Ok(_) => {
+                let recorded = match plan.mode {
+                    PasteMode::Copy => {
+                        report.copied.push(item.dst.clone());
+                        if fresh {
+                            // Recorded now, item by item: what is at `item.dst`
+                            // is exactly what this copy just made there, so a
+                            // paste cancelled after this item manifests this
+                            // item whole and the ones it never started not at
+                            // all.
+                            match CopyManifest::of_tree(&item.dst) {
+                                // …and where it came from, which is what `U`
+                                // copies again once `u` has taken this away.
+                                Ok(manifest) => {
+                                    created.push(manifest.copied_from(&item.src));
+                                    true
+                                }
+                                // The copy landed but cannot be manifested —
+                                // too big to record, or unreadable. Leaving it
+                                // out of the journal is the safe half: undo
+                                // never deletes what it could not describe
+                                // first.
+                                Err(e) => {
+                                    log::warn!("no undo record for {}: {e}", item.dst.display());
+                                    false
+                                }
+                            }
+                        } else {
+                            log::info!(
+                                "no undo record for {}: it was already there",
+                                item.dst.display()
+                            );
+                            false
                         }
-                    } else {
-                        log::info!(
-                            "no undo record for {}: it was already there",
-                            item.dst.display()
-                        );
                     }
-                    report.copied.push(item.dst.clone());
-                }
-                PasteMode::Cut => {
-                    match MovedPath::record(&item.src, &item.dst) {
-                        Ok(m) => moves.push(m),
-                        Err(e) => log::warn!("no undo record for {}: {e}", item.dst.display()),
+                    PasteMode::Cut => {
+                        report.moved.push((item.src.clone(), item.dst.clone()));
+                        match MovedPath::record(&item.src, &item.dst) {
+                            Ok(m) => {
+                                moves.push(m);
+                                true
+                            }
+                            Err(e) => {
+                                log::warn!("no undo record for {}: {e}", item.dst.display());
+                                false
+                            }
+                        }
                     }
-                    report.moved.push((item.src.clone(), item.dst.clone()));
+                };
+                // With no way to take the new one back there is nowhere to
+                // put the old one: it stays in the trash, for its own restore.
+                if let (true, Some(old)) = (recorded, old) {
+                    replaced.push(old);
                 }
-            },
+            }
             Err(DfError::Cancelled) => {
+                let _ = old.and_then(put_back);
                 report.cancelled = true;
                 break;
             }
-            Err(e) => report.errors.push((item.src.clone(), e.to_string())),
+            Err(e) => {
+                let lost = old.and_then(put_back).unwrap_or_default();
+                report.errors.push((item.src.clone(), format!("{e}{lost}")));
+            }
         }
     }
 
-    report.record = match plan.mode {
+    // A cut that merged folders has emptied them, all but the ones something
+    // would not move out of.
+    let mut emptied: Vec<PathBuf> = Vec::new();
+    if plan.mode == PasteMode::Cut {
+        for dir in merged.iter().rev() {
+            if std::fs::remove_dir(dir).is_ok() {
+                emptied.push(dir.clone());
+            }
+        }
+        emptied.reverse();
+    }
+
+    let by = match plan.mode {
         PasteMode::Copy if !created.is_empty() => Some(OpRecord::Copy { created }),
-        PasteMode::Cut if !moves.is_empty() => Some(OpRecord::Move { moves }),
+        PasteMode::Cut if !moves.is_empty() || !emptied.is_empty() => {
+            Some(OpRecord::Move { moves })
+        }
         _ => None,
     };
+    report.record = by.map(|by| by.replacing(replaced, emptied));
     Ok(report)
 }
 
@@ -664,6 +845,204 @@ mod tests {
 
     fn ctx() -> TaskCtx {
         TaskCtx::detached()
+    }
+
+    /// What a paste replaces goes to the real trash of the volume the test is
+    /// on; dropping this takes the test's own items out of it again.
+    struct Swept(PathBuf);
+
+    impl Drop for Swept {
+        fn drop(&mut self) {
+            let Ok(bin) = crate::ops::trash::for_path(&self.0) else {
+                return;
+            };
+            for item in bin.list().unwrap_or_default() {
+                if item.original.starts_with(&self.0) {
+                    let _ = crate::ops::trash::purge(&item, &ctx());
+                }
+            }
+        }
+    }
+
+    impl Swept {
+        /// The names of what this test has in the trash.
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<String> = crate::ops::trash::for_path(&self.0)
+                .unwrap()
+                .list()
+                .unwrap()
+                .iter()
+                .filter(|item| item.original.starts_with(&self.0))
+                .map(|item| {
+                    file_name(&item.original)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    fn swept(t: &TempTree) -> Swept {
+        Swept(t.join(""))
+    }
+
+    /// Every file under `dir`, with what is in it.
+    fn contents(dir: &Path) -> Vec<(String, String)> {
+        fn walk(root: &Path, dir: &Path, found: &mut Vec<(String, String)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(root, &path, found);
+                } else {
+                    found.push((
+                        path.strip_prefix(root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned(),
+                        std::fs::read_to_string(&path).unwrap(),
+                    ));
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(dir, dir, &mut found);
+        found.sort();
+        found
+    }
+
+    fn pairs(files: &[(&str, &str)]) -> Vec<(String, String)> {
+        files
+            .iter()
+            .map(|(name, body)| (name.to_string(), body.to_string()))
+            .collect()
+    }
+
+    /// Run a paste through a journal: do it, `u`, `U`, `u`. `there` is what
+    /// the destination holds after the paste; before it, and after each undo,
+    /// it and the source are as they were.
+    fn round_trip(plan: &PastePlan, src: &Path, dest: &Path, there: &[(&str, &str)]) {
+        let was = (contents(src), contents(dest));
+        let report = execute(plan, &ctx()).unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(contents(dest), pairs(there));
+        let mut journal = crate::ops::Journal::new(8);
+        journal.record(report.record.expect("a record"));
+
+        journal.undo(&ctx()).unwrap();
+        assert_eq!((contents(src), contents(dest)), was, "undo");
+        match journal.redo(&ctx()).unwrap() {
+            crate::ops::journal::Redo::Copy(copy) => {
+                let again = execute(&copy.plan(), &ctx()).unwrap();
+                assert!(again.errors.is_empty(), "{again:?}");
+                journal.finish_redo(again.record);
+            }
+            _ => assert_eq!(plan.mode, PasteMode::Cut),
+        }
+        assert_eq!(contents(dest), pairs(there), "redo");
+        journal.undo(&ctx()).unwrap();
+        assert_eq!((contents(src), contents(dest)), was, "undo again");
+    }
+
+    /// A folder answered "Replace": what the old one held is not deleted, it
+    /// is in the trash, and `u` brings it back. BUG: a cut removed the old
+    /// folder for good, and a copy wrote into it.
+    #[test]
+    fn a_replaced_folder_goes_to_the_trash_and_comes_back() {
+        for cut in [false, true] {
+            let t = TempTree::new("paste-replace-folder");
+            let bin = swept(&t);
+            t.file("src/photos/new.jpg", b"new");
+            t.file("dst/photos/wedding.jpg", b"irreplaceable");
+            let (src, dest) = (t.join("src"), t.join("dst"));
+            let clip = match cut {
+                true => Clipboard::cut([src.join("photos")]),
+                false => Clipboard::yank([src.join("photos")]),
+            };
+            let mut plan = plan_paste(&clip, &dest, false).unwrap();
+            assert!(plan.conflicts[0].folders);
+            plan.resolve_all(&Resolution::Overwrite);
+            round_trip(&plan, &src, &dest, &[("photos/new.jpg", "new")]);
+            assert!(bin.names().is_empty(), "undo left {:?}", bin.names());
+
+            execute(&plan, &ctx()).unwrap();
+            assert_eq!(bin.names(), ["photos"]);
+        }
+    }
+
+    /// Merging keeps what only the old folder had, replaces what both had,
+    /// and one `u` separates them again, with every folder a cut emptied.
+    #[test]
+    fn merged_folders_keep_both_and_come_apart_again() {
+        for cut in [false, true] {
+            let t = TempTree::new("paste-merge");
+            let _bin = swept(&t);
+            t.file("src/photos/both.txt", b"new");
+            t.file("src/photos/2026/new.jpg", b"new");
+            t.file("src/photos/only-new/a.txt", b"a");
+            t.file("dst/photos/both.txt", b"old");
+            t.file("dst/photos/2026/wedding.jpg", b"irreplaceable");
+            let (src, dest) = (t.join("src"), t.join("dst"));
+            let clip = match cut {
+                true => Clipboard::cut([src.join("photos")]),
+                false => Clipboard::yank([src.join("photos")]),
+            };
+            let mut plan = plan_paste(&clip, &dest, false).unwrap();
+            plan.resolve_all(&Resolution::Merge);
+            let there = [
+                ("photos/2026/new.jpg", "new"),
+                ("photos/2026/wedding.jpg", "irreplaceable"),
+                ("photos/both.txt", "new"),
+                ("photos/only-new/a.txt", "a"),
+            ];
+            round_trip(&plan, &src, &dest, &there);
+            execute(&plan, &ctx()).unwrap();
+            assert_eq!(exists(&src.join("photos")), !cut, "a cut leaves no husk");
+        }
+    }
+
+    #[test]
+    fn a_replaced_file_comes_back_with_undo() {
+        for cut in [false, true] {
+            let t = TempTree::new("paste-replace-file");
+            let _bin = swept(&t);
+            let file = t.file("src/notes.txt", b"new");
+            t.file("dst/notes.txt", b"the old contents");
+            let (src, dest) = (t.join("src"), t.join("dst"));
+            let clip = match cut {
+                true => Clipboard::cut([file]),
+                false => Clipboard::yank([file]),
+            };
+            let plan = plan_paste(&clip, &dest, true).unwrap();
+            round_trip(&plan, &src, &dest, &[("notes.txt", "new")]);
+        }
+    }
+
+    /// A paste that fails puts back what had made way for it.
+    #[test]
+    fn a_failed_replace_leaves_the_old_one_where_it_was() {
+        let t = TempTree::new("paste-replace-fails");
+        let bin = swept(&t);
+        let file = t.file("src/notes.txt", b"new");
+        t.file("dst/notes.txt", b"old");
+        let dest = t.join("dst");
+        let mut plan = plan_paste(&Clipboard::yank([file.clone()]), &dest, false).unwrap();
+        plan.resolve_all(&Resolution::Overwrite);
+
+        // Found out before anything moves…
+        #[cfg(not(unix))]
+        std::fs::remove_file(&file).unwrap();
+        // …and after: it is there, and cannot be read.
+        #[cfg(unix)]
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o000))
+            .unwrap();
+        let report = execute(&plan, &ctx()).unwrap();
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.record.is_none());
+        assert_eq!(contents(&dest), pairs(&[("notes.txt", "old")]));
+        assert!(bin.names().is_empty());
     }
 
     #[test]
@@ -910,6 +1289,7 @@ mod tests {
     #[test]
     fn resolving_a_conflict_by_overwriting() {
         let t = TempTree::new("paste-overwrite");
+        let _bin = swept(&t);
         let src = t.file("src/notes.txt", b"new");
         let dest = t.dir("dst");
         std::fs::write(dest.join("notes.txt"), b"old").unwrap();
@@ -1032,13 +1412,14 @@ mod tests {
     #[test]
     fn force_overwrites_without_asking() {
         let t = TempTree::new("paste-force");
+        let _bin = swept(&t);
         let src = t.file("src/notes.txt", b"new");
         let dest = t.dir("dst");
         std::fs::write(dest.join("notes.txt"), b"old").unwrap();
 
         let plan = plan_paste(&Clipboard::yank([src]), &dest, true).unwrap();
         assert!(plan.is_settled());
-        assert!(plan.ready[0].overwrite);
+        assert_eq!(plan.ready[0].taken, Taken::Merge);
         execute(&plan, &ctx()).unwrap();
         assert_eq!(std::fs::read(dest.join("notes.txt")).unwrap(), b"new");
     }
@@ -1084,6 +1465,7 @@ mod tests {
         // which an overwrite *merges* into, `u` took the whole pre-existing
         // tree with it.
         let t = TempTree::new("paste-undo-overwrite");
+        let _bin = swept(&t);
         let src = t.dir("src/photos");
         std::fs::write(src.join("new.jpg"), b"new").unwrap();
         let dest = t.dir("dst");
@@ -1091,7 +1473,7 @@ mod tests {
         std::fs::write(victim.join("wedding.jpg"), b"irreplaceable").unwrap();
 
         let plan = plan_paste(&Clipboard::yank([src]), &dest, true).unwrap();
-        assert!(plan.ready[0].overwrite);
+        assert_eq!(plan.ready[0].taken, Taken::Merge);
         let report = execute(&plan, &ctx()).unwrap();
         assert!(victim.join("new.jpg").is_file(), "the paste landed");
 
@@ -1108,6 +1490,7 @@ mod tests {
     #[test]
     fn undo_of_an_overwriting_file_copy_leaves_the_file_there() {
         let t = TempTree::new("paste-undo-overwrite-file");
+        let _bin = swept(&t);
         let src = t.file("src/notes.txt", b"new");
         let dest = t.dir("dst");
         let victim = t.file("dst/notes.txt", b"the old contents");

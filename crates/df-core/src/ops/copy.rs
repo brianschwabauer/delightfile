@@ -793,49 +793,23 @@ pub fn move_path(src: &Path, dst: &Path, ctx: &TaskCtx, overwrite: bool) -> Resu
             dst.display()
         )));
     }
-    let replacing = exists(dst);
-    if replacing && !overwrite {
+    if exists(dst) && !overwrite {
         return Err(already_exists(dst));
     }
 
     // `rename(2)` replaces an existing file atomically, so the destination is
-    // never missing and never half-written — the rename is tried *first*, even
-    // when the user asked to overwrite. Only the shapes rename refuses (a
-    // directory in the way of a file, a non-empty directory in the way of
-    // anything) need the old destination removed, and then only once rename has
-    // said so. Removing it up front destroyed the user's file whenever the
-    // rename went on to fail for an unrelated reason — a read-only source
-    // directory, a vanished mount — and there was nothing left to put back.
-    match std::fs::rename(src, dst) {
-        Ok(()) => return Ok(CopyStats::default()),
-        Err(e) if errno::is_cross_device(&e) => {
-            // Across filesystems the copy overwrites in place, temp-file and
-            // all; an existing destination *directory* is merged into rather
-            // than replaced, which leaves too much rather than too little.
-            return move_cross_device(src, dst, ctx);
-        }
-        Err(e) if replacing && in_the_way(&e) => {}
-        Err(e) => return Err(DfError::io(src, e)),
-    }
-
-    // The conflict dialog has already been through; this is the user's answer.
-    super::delete::remove_tree_unchecked(dst)?;
+    // never missing and never half-written. It refuses a directory with
+    // something in it, and so does this: a folder is only ever replaced by
+    // moving the old one to the trash first (`paste::execute`), never by
+    // deleting it to make room.
     match std::fs::rename(src, dst) {
         Ok(()) => Ok(CopyStats::default()),
+        // Across filesystems the copy overwrites in place, temp-file and
+        // all; an existing destination *directory* is merged into rather
+        // than replaced, which leaves too much rather than too little.
         Err(e) if errno::is_cross_device(&e) => move_cross_device(src, dst, ctx),
         Err(e) => Err(DfError::io(src, e)),
     }
-}
-
-/// Does this `rename(2)` failure mean "the old destination is in the way", as
-/// opposed to "this move cannot happen at all"?
-///
-/// Only asked when the destination is known to exist, which is what keeps
-/// `ENOTDIR` from being read as "a component of the path is not a directory".
-fn in_the_way(e: &std::io::Error) -> bool {
-    // ENOTEMPTY/EEXIST: a directory with something in it. EISDIR: a
-    // directory where the source is not one. ENOTDIR: the reverse.
-    errno::is_not_empty(e) || errno::is_exists(e) || errno::is_dir(e) || errno::is_not_dir(e)
 }
 
 /// The cross-filesystem move: copy everything, prove it arrived, then delete
@@ -1594,22 +1568,16 @@ mod tests {
     }
 
     #[test]
-    fn an_overwriting_move_still_replaces_a_directory() {
-        // The other half of the rail above: when the rename genuinely is
-        // blocked by the old destination, it still goes.
+    fn an_overwriting_move_never_deletes_a_directory() {
         let t = TempTree::new("move-overwrite-dir");
         let src = t.dir("src");
         std::fs::write(src.join("new"), b"new").unwrap();
         let dst = t.dir("dst");
         std::fs::write(dst.join("old"), b"old").unwrap();
 
-        move_path(&src, &dst, &ctx(), true).unwrap();
-        assert!(!exists(&src));
-        assert!(dst.join("new").is_file());
-        assert!(
-            !exists(&dst.join("old")),
-            "the old destination was replaced"
-        );
+        assert!(move_path(&src, &dst, &ctx(), true).is_err());
+        assert!(src.join("new").is_file());
+        assert!(dst.join("old").is_file());
     }
 
     #[cfg(unix)]
