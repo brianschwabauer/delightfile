@@ -72,8 +72,8 @@ pub enum Mark {
 /// box is centred on the anchor as their ink is, which stands its foot
 /// [`HEIGHT`]` / 2` below the anchor's middle: on the baseline of the name
 /// beside it in a row.
-const WIDTH: f32 = 1.0;
-const HEIGHT: f32 = 0.84;
+pub const WIDTH: f32 = 1.0;
+pub const HEIGHT: f32 = 0.84;
 
 /// Draw `mark` in `color`, `size` points tall as a glyph of that size would
 /// be, anchored at `pos` as a line of text would be; the box it was drawn in.

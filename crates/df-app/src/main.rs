@@ -75,6 +75,7 @@ mod scrollbar;
 mod search;
 mod select;
 mod spot;
+mod style;
 mod sync;
 mod tab;
 mod tabs;

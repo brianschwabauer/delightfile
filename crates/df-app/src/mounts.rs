@@ -1500,13 +1500,13 @@ fn deepest(heights: &[f32], window: f32) -> usize {
 
 // ── The card ────────────────────────────────────────────────────────────────
 
-/// One row: one line, the height of a row in the list panes
-/// ([`crate::ui::ROW_HEIGHT`]) — the glyph, the name, and the detail after it.
+/// One row: one line, the height of a menu row
+/// ([`crate::menu::ROW`]): the glyph, the name, and the detail after it.
 ///
 /// It was two lines, the detail under the name, which made ten rows of the
 /// card as tall as twenty of a pane and put what a row *is* a line away from
 /// what it is called.
-const ROW: f32 = crate::ui::ROW_HEIGHT;
+const ROW: f32 = crate::menu::ROW;
 /// A section's heading line: the help sheet's group-title line
 /// ([`crate::chrome::HELP_ROW`]) with a few points more above it, so the
 /// second section reads as starting rather than as continuing the first.
@@ -2096,13 +2096,13 @@ pub fn paint(
                         .map_or(rect.right(), |b| b.left());
                     egui::Rect::from_min_max(rect.min, egui::pos2(first - 2.0, rect.max.y))
                 };
-                paint_face(
-                    &clipped,
-                    room,
-                    &face(card, item, palette),
-                    palette,
-                    paint.nerd,
-                );
+                let mut face = face(card, item, palette);
+                if selected == Some(item) && face.tone == palette.quiet {
+                    // The cursor's plate is steps brighter than the card, and
+                    // the detail on it was the one that could not be read.
+                    face.tone = crate::theme::quiet_on(palette, crate::theme::cursor_fill(palette));
+                }
+                paint_face(&clipped, room, &face, palette, paint.nerd);
                 for (slot, button) in buttons.iter().enumerate() {
                     if let Some(at) = geometry.button_rect(row - 1, slot) {
                         crate::chrome::icon_button(
@@ -2516,11 +2516,7 @@ pub(crate) mod tests {
         for (i, rect) in g.rows.iter().enumerate() {
             assert_eq!(g.row_at(rect.center()), Some(i));
             assert!(g.body.contains_rect(*rect));
-            assert_eq!(
-                rect.height(),
-                crate::ui::ROW_HEIGHT,
-                "one line, a pane's row"
-            );
+            assert_eq!(rect.height(), crate::menu::ROW, "one line, a menu's row");
             // No gap between rows for a pointer to fall through, and none on
             // top of another.
             if let Some(next) = g.rows.get(i + 1) {

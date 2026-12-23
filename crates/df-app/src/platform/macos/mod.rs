@@ -24,5 +24,6 @@ pub mod pdfium;
 pub mod portal;
 pub mod print;
 pub use crate::platform::unix::process;
+pub mod style;
 pub mod trash;
 pub mod window;

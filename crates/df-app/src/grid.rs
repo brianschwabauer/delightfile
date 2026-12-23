@@ -1092,14 +1092,14 @@ pub fn paint(paint: &crate::ui::Painting<'_>, view: GridView<'_>) {
             }
             None => {
                 let icon = crate::icons::icon_for(entry, paint.theme, palette);
-                crate::icons::paint(
+                crate::icons::paint_centered(
                     &painter,
                     thumb.center(),
-                    egui::Align2::CENTER_CENTER,
                     icon,
-                    egui::FontId::new(ICON_TILE, crate::icons::family()),
+                    ICON_TILE,
                     paint.nerd,
                     crate::chrome::fade(mute(icon.color, ground, lifted || cut, ignored), alpha),
+                    1.0,
                 );
             }
         }
@@ -1229,10 +1229,10 @@ fn dim_amount(leaving: bool, ignored: bool) -> f32 {
 /// How big the stand-in glyph is on a tile with no picture.
 ///
 /// Two thirds of a tile's width would be a glyph so large it reads as a logo;
-/// 44 points is about a quarter of one and sits where the eye expects a
-/// thumbnail's subject to be. A directory of text files is still a legible
-/// grid rather than a wall of enormous icons.
-const ICON_TILE: f32 = 44.0;
+/// 64 points is two fifths of one, which is a picture of the thing rather than
+/// a bullet in the middle of an empty card, and still leaves a tile whose
+/// neighbor has a photograph in it the quieter of the two.
+const ICON_TILE: f32 = 64.0;
 
 /// Fit an image of `size` inside `into`, centred, never enlarged past the box.
 fn fit_into(size: egui::Vec2, into: egui::Rect) -> egui::Rect {

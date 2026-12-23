@@ -1857,6 +1857,9 @@ pub struct App {
     /// resting state of a session that never asked about disks: no thread, no
     /// system-bus connection.
     udisks: Option<crate::mounts::Mounts>,
+    /// The desktop's font and motion, asked for by [`App::new`] and taken as
+    /// the window is made.
+    style: Option<crate::style::Asked>,
     /// The Places card, while it is open (PLAN §7.4).
     mounts: Option<crate::mounts::Card>,
     /// Connections to servers in flight, from the card's connect prompt, and
@@ -2397,6 +2400,8 @@ struct Incoming {
 impl App {
     /// Build the model and start its workers. Called before the window exists.
     pub fn new(waker: Waker, args: crate::cli::Args) -> App {
+        // First, so it has the whole of the start to come back in.
+        let style = crate::style::Asked::ask();
         let loaded = df_core::config::load();
         for warning in &loaded.warnings {
             log::warn!("{warning}");
@@ -2421,6 +2426,7 @@ impl App {
         let state = StateStore::load();
 
         let mut app = App::assemble(waker, args, config, theme, keymap, state);
+        app.style = Some(style);
         // Opened straight into a snapshot (`delightfile /home/.snapshots/…`):
         // the chip and the rules from the first frame, not from the first move.
         app.notice_snapshot();
@@ -2698,6 +2704,7 @@ impl App {
             path_lines: 1,
             dividers: Dividers::new(panes, home_panes, now),
             pending_keys: Vec::new(),
+            style: None,
             modifiers: ModifiersState::empty(),
             window_focused: true,
             clipboard_ready: false,
@@ -2806,7 +2813,12 @@ impl App {
         let gfx = Gfx::new(window, self.palette.base)?;
 
         // Before the first frame, so no row is ever drawn with the wrong face.
-        self.nerd = crate::icons::install(&gfx.egui_ctx);
+        let style = self
+            .style
+            .take()
+            .map_or_else(Default::default, crate::style::Asked::answer);
+        self.nerd = crate::icons::install(&gfx.egui_ctx, style.face.as_ref());
+        crate::motion::set_reduced(style.reduced_motion);
 
         // egui can decide it needs a frame from a thread that is not this one —
         // a loading spinner, an animation driven by a background value. Without
@@ -13430,7 +13442,7 @@ impl App {
                     1.0,
                     0.0,
                     CHIP_FADE,
-                    crate::motion::Easing::OutQuint,
+                    crate::motion::Easing::Fade,
                     now,
                 ));
             }
@@ -13462,7 +13474,7 @@ impl App {
                     1.0,
                     0.0,
                     CHIP_FADE,
-                    crate::motion::Easing::OutQuint,
+                    crate::motion::Easing::Fade,
                     now,
                 ));
             }
@@ -23372,7 +23384,11 @@ mod tests {
                 std::fs::create_dir_all(files.join(folder)).expect("make a fixture folder");
             }
             let state = root.join("state").join("state");
-            let mut app = App::for_test(Config::default(), files.clone(), state);
+            // The parent pane and the tight rows, which most of these tests
+            // measure against; `tests/mouse.rs` turns on what ships.
+            let mut config = Config::default();
+            config.mgr.view_scale = ViewScale::Compact;
+            let mut app = App::for_test(config, files.clone(), state);
             settle(app.tabs.active_mut(), &app.scanner);
             Fixture {
                 app,

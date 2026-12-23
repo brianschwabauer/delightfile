@@ -184,14 +184,8 @@ pub(crate) const GIT_DOT_COLUMN: f32 = GIT_DOT_RADIUS * 2.0 + 10.0;
 /// It is there, it is legible, and it is not what you are looking at.
 /// Deliberately *not* hidden — `target/` has to stay enterable.
 ///
-/// **A third, not [`PARENT_DIM`]'s 45%.** They were one number, on the argument
-/// that the window should have one answer to "how far away is quieter". They
-/// are two now because they are two different sentences: the parent column is
-/// dim because *the whole column* is context, and every row in it agrees, while
-/// an ignored row is dim in the middle of bright ones and has to stay readable
-/// against them. At 45% a `build/` sitting between two source folders was a
-/// smudge you could not read the name of; a third is unmistakably quieter and
-/// still a name.
+/// A third, as [`PARENT_DIM`] is, and held to being read by the same floor
+/// ([`crate::theme::muted`]): unmistakably quieter, and still a name.
 ///
 /// Hidden rows (a leading `.`) take the same step: the listing shows them, and
 /// says at the same time that they are the machine's business more than
@@ -218,10 +212,11 @@ pub(crate) const HOVER_LIFT: f32 = 1.0;
 /// doubled it would make the pointer look like it had selected something.
 pub(crate) const CURSOR_HOVER_LIFT: f32 = 0.35;
 
-/// The parent pane's rows, mixed towards its own background. Two thirds of the
-/// way: the column is there to say where you are, not to be read, and at full
-/// strength it competes with the list for attention.
-pub(crate) const PARENT_DIM: f32 = 0.45;
+/// The parent pane's rows, mixed towards its own background. A third of the
+/// way: the column is there to say where you are, and at full strength it
+/// competes with the list for attention. It was nearly half, which put a
+/// folder's name at 3.4:1.
+pub(crate) const PARENT_DIM: f32 = 0.3;
 
 /// How solid a departing row's plate is at the start of its fade.
 ///
@@ -1666,10 +1661,14 @@ impl Painting<'_> {
         let scale = columns.scale;
         let mute = mute.clamp(0.0, 1.0);
         let fade = |c: egui::Color32| {
-            if mute > 0.0 {
-                mix(c, ground, mute)
-            } else {
+            if mute <= 0.0 {
                 c
+            } else if mute <= PARENT_DIM {
+                // A row that is quieter, and still for reading.
+                crate::theme::muted(c, ground, mute)
+            } else {
+                // …and one that is on its way in, which starts from nothing.
+                mix(c, ground, mute)
             }
         };
 

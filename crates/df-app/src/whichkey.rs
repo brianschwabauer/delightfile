@@ -601,7 +601,7 @@ mod tests {
             // two columns' width — thirteen and twelve, not seven and eighteen.
             let two = (150..=700)
                 .step_by(5)
-                .map(|width| screen(width as f32, 200.0))
+                .map(|width| screen(width as f32, 220.0))
                 .map(|area| geometry(painter, area, area.bottom(), &short, 0))
                 .find(|g| {
                     let mut lefts: Vec<f32> = g.rows.iter().map(|row| row.left()).collect();

@@ -30,6 +30,7 @@ pub use crate::platform::unix::process;
 /// `org.freedesktop.FileManager1` ("Show in folder").
 pub mod portal;
 pub mod print;
+pub mod style;
 pub mod svg;
 pub mod trash;
 mod wayland;

@@ -37,7 +37,9 @@
 //! show_hidden = false
 //! show_symlink = true
 //! scrolloff = 5
-//! view_scale = "compact"     # compact comfortable roomy — the step every tab starts at
+//! view_scale = "comfortable" # compact comfortable roomy — the step every tab starts at
+//! sidebar = "places"         # places parent — what the left pane lists
+//! type_to_jump = false       # letters jump to a file name instead of being commands
 //! folder_sizes = true      # recursive directory sizes in the size column
 //! folder_size_ttl = 600    # seconds a walked size is reused before re-walking
 //! trash_keep_days = 30     # days before a trashed item goes for good; 0 = never
@@ -556,13 +558,13 @@ impl LineMode {
 /// the step functions and the tests are comparisons rather than match arms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Hash)]
 pub enum ViewScale {
-    /// Today's list: 22 pt rows at a 13.5 pt face, the density yazi's muscle
-    /// memory expects. The smallest step, and the default, because the program
-    /// is a port of that muscle memory before it is anything else.
-    #[default]
+    /// 22 pt rows at a 13.5 pt face, the density yazi's muscle memory
+    /// expects. The smallest step.
     Compact,
-    /// A fifth taller. The step somebody reaches for on a 4K panel across a
-    /// desk, where compact is honest and small.
+    /// A fifth taller, and the default: rows a pointer can hit without aiming
+    /// (26 pt, past the 24 pt that is the least a target should be) and type
+    /// that reads from across a desk.
+    #[default]
     Comfortable,
     /// The largest the *list* goes: names at nearly half again, icons big
     /// enough to tell a folder from a film at a glance down the column.
@@ -738,7 +740,7 @@ impl Default for MgrConfig {
             show_hidden: false,
             show_symlink: true,
             scrolloff: DEFAULT_SCROLLOFF,
-            view_scale: ViewScale::Compact,
+            view_scale: ViewScale::default(),
             folder_sizes: true,
             folder_size_ttl: DEFAULT_FOLDER_SIZE_TTL,
             trash_keep_days: DEFAULT_TRASH_KEEP_DAYS,
@@ -2139,12 +2141,12 @@ mod tests {
     /// still not a legal default — see [`MgrConfig::view_scale`].
     #[test]
     fn the_view_scale_default_is_a_list_step() {
-        assert_eq!(Config::default().mgr.view_scale, ViewScale::Compact);
+        assert_eq!(Config::default().mgr.view_scale, ViewScale::Comfortable);
         let (config, warnings) = parse("[mgr]\nview_scale = \"roomy\"\n");
         assert_eq!(config.mgr.view_scale, ViewScale::Roomy);
         assert!(warnings.is_empty(), "{warnings:?}");
         let (config, warnings) = parse("[mgr]\nview_scale = \"grid\"\n");
-        assert_eq!(config.mgr.view_scale, ViewScale::Compact);
+        assert_eq!(config.mgr.view_scale, ViewScale::Comfortable);
         assert_eq!(warnings.len(), 1);
     }
 

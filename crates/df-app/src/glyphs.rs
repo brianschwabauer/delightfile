@@ -994,7 +994,7 @@ mod tests {
     #[test]
     fn an_installed_font_takes_the_glyphs_back() {
         let ctx = egui::Context::default();
-        if !crate::icons::install(&ctx) {
+        if !crate::icons::install(&ctx, None) {
             return;
         }
         let font = FontId::proportional(12.5);

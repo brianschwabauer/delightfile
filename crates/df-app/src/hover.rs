@@ -291,7 +291,7 @@ const PRESS_SINK: f32 = 1.0;
 /// moves its edges much further than it moves a narrow one's, and the wide one
 /// then reads as collapsing rather than as being pressed.
 pub fn pressed_rect(r: egui::Rect, press: f32) -> egui::Rect {
-    if press <= 0.0 {
+    if press <= 0.0 || crate::motion::reduced() {
         return r;
     }
     let squeeze = PRESS_SQUEEZE * press;

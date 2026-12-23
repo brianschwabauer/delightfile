@@ -57,7 +57,7 @@ use df_core::ops::Clipboard;
 pub const ROWS: usize = 8;
 
 /// The height of the header and of one row.
-const TRAY_ROW: f32 = 22.0;
+const TRAY_ROW: f32 = 24.0;
 /// How far under the top row the card's top edge sits: the gap the menus
 /// leave under the control they drop out of (`menu::BELOW_GAP`), so the card
 /// reads as having come out of the chip rather than as a plate glued to the

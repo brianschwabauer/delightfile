@@ -56,7 +56,7 @@ pub fn swapped(len: usize, active: usize, delta: isize) -> usize {
 /// so the cursor stays where the eye already is — except at the end of the
 /// strip, where there is no right and the new last tab takes over instead.
 /// Only meaningful when there is more than one tab; closing the last tab quits
-/// (PLAN §4.1's `Ctrl+c`).
+/// (`Ctrl+w`).
 pub fn after_close(len: usize, closing: usize) -> usize {
     let remaining = len.saturating_sub(1);
     closing.min(remaining.saturating_sub(1))
@@ -225,7 +225,7 @@ impl Tabs {
         true
     }
 
-    /// `Ctrl+c`. Returns whether a tab is still open — `false` means this was
+    /// `Ctrl+w`. Returns whether a tab is still open — `false` means this was
     /// the last one and the app should quit (PLAN §4.1).
     pub fn close_active(&mut self) -> bool {
         self.close(self.active)
@@ -237,7 +237,7 @@ impl Tabs {
     /// Closing a tab to the *left* of the active one shifts the active index
     /// down by one so the same tab stays on screen: the window you are looking
     /// at must not change because a chip beside it went away. Closing the
-    /// active one falls back to [`after_close`], which is the rule `Ctrl+c`
+    /// active one falls back to [`after_close`], which is the rule `Ctrl+w`
     /// already uses. Returns whether a tab is still open — `false` means this
     /// was the last one and nothing was closed.
     pub fn close(&mut self, index: usize) -> bool {

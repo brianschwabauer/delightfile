@@ -3108,7 +3108,7 @@ mod tests {
         assert_eq!(keys_right(row, false), row.right() - PAD_X);
         assert_eq!(keys_right(row, true), row.right() - PAD_X - CHEVRON_COLUMN);
         let ctx = egui::Context::default();
-        let _ = crate::icons::install(&ctx);
+        let _ = crate::icons::install(&ctx, None);
         let _ = ctx.run_ui(Default::default(), |ui| {
             // The ▸ is drawn right-aligned at the row's padding.
             let chevron =

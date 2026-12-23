@@ -72,6 +72,9 @@ use crate::theme::Palette;
 /// re-ordered by a change to the UI font.
 pub const ICON_FAMILY: &str = "df-icons";
 
+/// The desktop's own text face, as egui knows it.
+const TEXT_FAMILY: &str = "desktop";
+
 /// Preferred faces, most wanted first. The first four are common Arch
 /// packages and all are patched with the same icon set, so the choice is
 /// only about which Latin face rides along in the fallback chain. The last is
@@ -131,20 +134,67 @@ fn find_nerd_font_in(dirs: Vec<PathBuf>) -> Option<(PathBuf, Vec<u8>)> {
     }
 }
 
+/// The bytes of a face egui can set text in, or `None`: egui stops the program
+/// over a file it cannot parse, so the file is parsed here first, and one with
+/// no letters in it (a symbol font somebody named) is not a text face.
+fn readable_face(face: &crate::style::Face) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(&face.path)
+        .map_err(|e| log::warn!("could not read {}: {e}", face.path.display()))
+        .ok()?;
+    let reads = ttf_parser::Face::parse(&bytes, face.index).is_ok_and(|parsed| {
+        "aA0é"
+            .chars()
+            .all(|c| parsed.glyph_index(c).is_some_and(|glyph| glyph.0 != 0))
+            && (parsed.tables().glyf.is_some()
+                || parsed.tables().cff.is_some()
+                || parsed.tables().cff2.is_some())
+    });
+    if !reads {
+        log::warn!("{} is not a font to set text in", face.path.display());
+    }
+    reads.then_some(bytes)
+}
+
 /// Install the icon font, and say whether the real glyphs are available.
 ///
 /// Called once, before the first frame. `set_fonts` replaces egui's whole font
 /// definition, so this is the only place that may call it — a second call built
 /// from `FontDefinitions::default()` would take this one back out again (the
 /// trap delightviewer's `install_fonts` documents).
-pub fn install(ctx: &egui::Context) -> bool {
+///
+/// `face` is the desktop's own ([`crate::style`]), which the text is set in when
+/// there is one: file names then look like the rest of the desktop's, and at a
+/// regular weight, where egui's own face is a light one. egui's stay behind it
+/// for what it lacks.
+pub fn install(ctx: &egui::Context, face: Option<&crate::style::Face>) -> bool {
+    let mut fonts = egui::FontDefinitions::default();
+    let text = face.and_then(|face| {
+        let bytes = readable_face(face)?;
+        log::debug!("text font: {}", face.path.display());
+        Some((face.index, bytes))
+    });
+    let set_text = text.is_some();
+    if let Some((index, bytes)) = text {
+        let mut data = egui::FontData::from_owned(bytes);
+        data.index = index;
+        fonts
+            .font_data
+            .insert(TEXT_FAMILY.to_string(), std::sync::Arc::new(data));
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, TEXT_FAMILY.to_string());
+    }
     let Some((path, bytes)) = find_nerd_font() else {
         log::info!("no Nerd Font found; row icons are drawn");
+        if set_text {
+            ctx.set_fonts(fonts);
+        }
         return false;
     };
     log::debug!("icon font: {}", path.display());
 
-    let mut fonts = egui::FontDefinitions::default();
     let data = std::sync::Arc::new(egui::FontData::from_owned(bytes));
     fonts.font_data.insert(ICON_FAMILY.to_string(), data);
     fonts.families.insert(
@@ -194,6 +244,101 @@ pub fn paint(
         painter.text(pos, anchor, icon.glyph, font, color)
     } else {
         crate::marks::paint(painter, pos, anchor, icon.mark, font.size, color)
+    }
+}
+
+/// [`paint`], `scale` times the size about the middle of where it stands: a
+/// folder giving as something lands in it ([`crate::dnd::Landing`]).
+///
+/// The glyph drawn at its own size and stretched, rather than set in a face a
+/// little bigger each frame: every size egui sets a letter in is another
+/// picture of it in the atlas, for good.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_scaled(
+    painter: &egui::Painter,
+    pos: egui::Pos2,
+    anchor: egui::Align2,
+    icon: Icon,
+    font: egui::FontId,
+    nerd: bool,
+    color: egui::Color32,
+    scale: f32,
+) {
+    if scale == 1.0 {
+        paint(painter, pos, anchor, icon, font, nerd, color);
+    } else if nerd {
+        let galley = painter.layout_no_wrap(icon.glyph.to_string(), font, color);
+        let rect = anchor.anchor_size(pos, galley.size());
+        let min = rect.center() + (rect.min - rect.center()) * scale;
+        painter.add(stretched(galley, min, color, scale));
+    } else {
+        let size = egui::vec2(crate::marks::WIDTH, crate::marks::HEIGHT) * font.size;
+        let middle = anchor.anchor_size(pos, size).center();
+        crate::marks::paint(
+            painter,
+            middle,
+            egui::Align2::CENTER_CENTER,
+            icon.mark,
+            font.size * scale,
+            color,
+        );
+    }
+}
+
+/// `icon` with its *ink* centered on `at`, `size` points of the face tall.
+///
+/// A line of text is centered by the width it advances and the height of its
+/// line, and an icon standing alone is not text: a glyph whose picture hangs
+/// to one side of its advance, as a note's and a folder's do, stands visibly
+/// off the middle of the tile it is in. `scale` is [`paint_scaled`]'s.
+pub fn paint_centered(
+    painter: &egui::Painter,
+    at: egui::Pos2,
+    icon: Icon,
+    size: f32,
+    nerd: bool,
+    color: egui::Color32,
+    scale: f32,
+) {
+    if !nerd {
+        let anchor = egui::Align2::CENTER_CENTER;
+        crate::marks::paint(painter, at, anchor, icon.mark, size * scale, color);
+        return;
+    }
+    let font = egui::FontId::new(size, family());
+    let galley = painter.layout_no_wrap(icon.glyph.to_string(), font, color);
+    let ink = galley.mesh_bounds;
+    // A glyph with no picture (a face that lacks it) has no middle.
+    let middle = if ink.is_finite() && ink.is_positive() {
+        ink.center().to_vec2()
+    } else {
+        galley.size() / 2.0
+    };
+    painter.add(stretched(galley, at - middle * scale, color, scale));
+}
+
+/// A line of text from `min`, `scale` times its size.
+fn stretched(
+    galley: std::sync::Arc<egui::Galley>,
+    min: egui::Pos2,
+    color: egui::Color32,
+    scale: f32,
+) -> egui::epaint::TextShape {
+    let mut shape = egui::epaint::TextShape::new(egui::Pos2::ZERO, galley, color);
+    if scale != 1.0 {
+        shape.transform(egui::emath::TSTransform::from_scaling(scale));
+    }
+    shape.pos = min;
+    shape
+}
+
+/// A folder in no color of its own, for where one stands for the idea of a
+/// folder rather than for one on the disk.
+pub fn plain_folder(color: egui::Color32) -> Icon {
+    Icon {
+        glyph: GENERIC_DIR,
+        color,
+        mark: Mark::Folder,
     }
 }
 
@@ -1099,7 +1244,7 @@ mod glyph_tests {
     #[test]
     fn the_chrome_glyphs_all_render() {
         let ctx = egui::Context::default();
-        let nerd = super::install(&ctx);
+        let nerd = super::install(&ctx, None);
         let _ = ctx.run_ui(Default::default(), |_| {});
         let plain = [
             'Y', 'f', '⊞', '☰', '✓', '☐', '•', '◂', '▣', '▸', '›', '…', '×', '·', '→', '↑', '↓',
@@ -1159,7 +1304,7 @@ mod glyph_tests {
     fn with_a_nerd_font_the_icon_column_is_unchanged() {
         use df_core::fs::{Entry, Kind};
         let ctx = egui::Context::default();
-        if !super::install(&ctx) {
+        if !super::install(&ctx, None) {
             eprintln!("skipped: no Nerd Font on this machine");
             return;
         }

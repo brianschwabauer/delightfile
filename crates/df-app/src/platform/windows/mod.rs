@@ -29,6 +29,7 @@ pub mod pdfium;
 pub mod portal;
 pub mod print;
 pub mod process;
+pub mod style;
 mod titlebar;
 pub mod trash;
 pub mod window;

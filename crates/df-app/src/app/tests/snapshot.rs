@@ -69,7 +69,8 @@ impl Driver {
             egui_wgpu::Renderer::new(&device, FORMAT, egui_wgpu::RendererOptions::default());
         let mut app = app;
         // As `App::resumed` does, before the first frame.
-        app.nerd = crate::icons::install(&ctx);
+        let style = crate::platform::style::read();
+        app.nerd = crate::icons::install(&ctx, style.face.as_ref());
         app.snapshot_ctx = Some(ctx.clone());
         Driver {
             device,

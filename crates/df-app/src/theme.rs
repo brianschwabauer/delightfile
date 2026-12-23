@@ -102,27 +102,19 @@ pub struct Palette {
     /// card's detail column, a count, an empty state, a greyed menu row and
     /// its keys, a line number — everything that is read, but read second.
     ///
-    /// `overlay0` on a dark palette, exactly as it always was (3.4:1 on
-    /// mocha's `base`, 3.8:1 on a card's `crust`). On a light one it is the
-    /// first step of the ramp from `overlay0` towards `text` that reaches
-    /// [`FAINT_CONTRAST`] on the palette's `base` — on latte that is
-    /// `overlay2`, 3.5:1, where latte's `overlay0` is 2.3:1 and `overlay1`
-    /// 2.8:1. Measured when the palette is resolved rather than named here,
-    /// so a `[palette.light]` override that moves `base` or the ramp moves
-    /// this with it. Not for a line: a rule is [`hairline`]'s, and a mark is
-    /// its own colour.
+    /// `overlay0`, moved towards `text` as far as it takes to reach
+    /// [`FAINT_CONTRAST`] on the palette's `base`. Measured when the palette is
+    /// resolved rather than named here, so a `[palette]` override that moves
+    /// `base` or the ramp moves this with it. Not for a line: a rule is
+    /// [`hairline`]'s, and a mark is its own colour.
     pub faint: egui::Color32,
     /// Quiet text, a step louder than [`Palette::faint`]: a hint with an
     /// instruction in it, a card's detail line, a status, a code comment, a
     /// row's size column, an inactive tab's title — read second, but read
     /// through.
     ///
-    /// `overlay1` on a dark palette, exactly as it always was (4.4:1 on
-    /// mocha's `base`). On a light one it is the first step of the ramp from
-    /// `overlay1` towards `text` that is louder than `faint` and reaches
-    /// [`QUIET_CONTRAST`] on `base` — on latte that is `subtext0`, 4.4:1,
-    /// where latte's `overlay1` is 2.8:1. Measured when the palette is
-    /// resolved, as `faint` is.
+    /// `overlay1`, moved towards `text` until it reaches [`QUIET_CONTRAST`] on
+    /// `base`.
     pub quiet: egui::Color32,
     /// The accents as the ink of text on this palette ([`ink`]), worked out
     /// once when the palette is resolved: on a dark palette each accent is its
@@ -130,17 +122,15 @@ pub struct Palette {
     inks: [(egui::Color32, egui::Color32); 11],
 }
 
-/// The contrast a light palette's [`Palette::faint`] has to reach on its
-/// `base`: 3:1, WCAG's floor for text that is not body copy and for the
-/// parts of a control that have to be seen — which is what secondary text in
-/// a file manager is, and what mocha's `overlay0` already gives (3.4:1).
-pub const FAINT_CONTRAST: f32 = 3.0;
+/// The contrast [`Palette::faint`] has to reach on its `base`: 4.5:1, WCAG's
+/// line for text to be read. It was 3:1, the line for a mark, on the argument
+/// that secondary text is glanced at; but a file's size, an empty folder's
+/// label and a count are read, and at 3.4:1 they were read by leaning in.
+pub const FAINT_CONTRAST: f32 = 4.5;
 
-/// The contrast a light palette's [`Palette::quiet`] has to reach on its
-/// `base`: 4:1, what mocha's `overlay1` gives on its own `base` (4.4:1) —
-/// quiet text is read through, a sentence at a time, and has to sit near the
-/// line body copy is held to rather than at the floor faint text is.
-pub const QUIET_CONTRAST: f32 = 4.0;
+/// The contrast [`Palette::quiet`] has to reach on its `base`: a full step
+/// louder than faint, so that the two are still two.
+pub const QUIET_CONTRAST: f32 = 5.5;
 
 impl Palette {
     /// Every name [`Palette::from_theme`] reads, in the order of the fields —
@@ -168,27 +158,12 @@ impl Palette {
         };
         let (base, text) = (pick("base"), pick("text"));
         let light = luminance(base) > luminance(text);
-        // The dark side's faint and quiet text are `overlay0` and `overlay1`,
-        // untouched. The light side's are measured along the ramp towards
-        // `text`: faint is the first step that reads on `base`, quiet the
-        // first after it that reads through (see [`Palette::faint`] and
-        // [`Palette::quiet`]), and `text` itself when the ramp runs out.
-        let (faint, quiet) = if light {
-            let ramp = [
-                "overlay0", "overlay1", "overlay2", "subtext0", "subtext1", "text",
-            ]
-            .map(|name| if name == "text" { text } else { pick(name) });
-            let reads = |from: usize, floor: f32| {
-                (from..ramp.len())
-                    .find(|&i| contrast(ramp[i], base) >= floor)
-                    .unwrap_or(ramp.len() - 1)
-            };
-            let faint = reads(0, FAINT_CONTRAST);
-            let quiet = reads((faint + 1).clamp(1, ramp.len() - 1), QUIET_CONTRAST);
-            (ramp[faint], ramp[quiet])
-        } else {
-            (pick("overlay0"), pick("overlay1"))
-        };
+        // Both sides' quiet ends are measured rather than named (see
+        // [`Palette::faint`] and [`Palette::quiet`]): the flavours put their
+        // greys where they look right as greys, which is short of where a
+        // small word can be read.
+        let faint = lifted(pick("overlay0"), text, base, FAINT_CONTRAST);
+        let quiet = lifted(pick("overlay1"), text, base, QUIET_CONTRAST);
         // The accents, and what each is as type on this side ([`ink`]).
         let accents = [
             "blue", "sky", "red", "yellow", "mauve", "green", "peach", "teal", "lavender",
@@ -596,17 +571,14 @@ pub fn ink(palette: &Palette, accent: egui::Color32) -> egui::Color32 {
 /// files, a bulk rename's old name changed and unchanged, a chip at rest and
 /// under the pointer — and have to stay two.
 ///
-/// `subtext0` on a dark palette, as those places always had it. On latte
-/// `quiet` *is* `subtext0`, so the louder of the pair is the next step,
-/// `subtext1` (5.5:1 on `base`).
+/// The first step of the ramp above it that is loud enough to tell: `subtext0`
+/// on mocha, and on latte, whose ramp is nearly spent by then, `text`.
 pub fn louder(palette: &Palette) -> egui::Color32 {
-    if palette.quiet == palette.subtext0 {
-        palette.subtext1
-    } else if palette.quiet == palette.subtext1 {
-        palette.text
-    } else {
-        palette.subtext0
-    }
+    let quiet = contrast(palette.quiet, palette.base);
+    [palette.subtext0, palette.subtext1]
+        .into_iter()
+        .find(|ink| contrast(*ink, palette.base) >= quiet + 1.0)
+        .unwrap_or(palette.text)
 }
 
 /// [`Palette::quiet`] for text on `fill`: itself wherever it can be read, and
@@ -615,15 +587,45 @@ pub fn louder(palette: &Palette) -> egui::Color32 {
 /// Quiet is measured against the pane. The cursor's fill is several steps
 /// brighter, and there mocha's came to 1.8:1: the size of the one row being
 /// looked at was the one that could not be read. A hovered row keeps quiet as
-/// it is (3.4:1), so the number does not change color under a passing pointer.
+/// it is (4.1:1), so the number does not change color under a passing pointer.
 pub fn quiet_on(palette: &Palette, fill: egui::Color32) -> egui::Color32 {
-    if contrast(palette.quiet, fill) >= FAINT_CONTRAST {
+    const ENOUGH: f32 = 4.0;
+    if contrast(palette.quiet, fill) >= ENOUGH {
         return palette.quiet;
     }
     [palette.subtext0, palette.subtext1]
         .into_iter()
-        .find(|ink| contrast(*ink, fill) >= 3.5)
+        .find(|ink| contrast(*ink, fill) >= ENOUGH)
         .unwrap_or(palette.text)
+}
+
+/// `from` moved towards `text` by the least that makes it read at `floor` on
+/// `base`, or `text` itself when nothing short of it does.
+fn lifted(
+    from: egui::Color32,
+    text: egui::Color32,
+    base: egui::Color32,
+    floor: f32,
+) -> egui::Color32 {
+    (0..64)
+        .map(|step| mix(from, text, step as f32 / 64.0))
+        .find(|ink| contrast(*ink, base) >= floor)
+        .unwrap_or(text)
+}
+
+/// `ink` mixed `mute` of the way back into the `ground` it is on, for a row
+/// that is there as context: but never past where it can be read
+/// ([`FAINT_CONTRAST`]). A colour that did not read to begin with is a mark
+/// rather than a word, and takes the whole step.
+pub fn muted(ink: egui::Color32, ground: egui::Color32, mute: f32) -> egui::Color32 {
+    let whole = mix(ink, ground, mute);
+    if contrast(ink, ground) < FAINT_CONTRAST {
+        return whole;
+    }
+    (0..=16)
+        .map(|step| mix(ink, ground, mute * (1.0 - step as f32 / 16.0)))
+        .find(|ink| contrast(*ink, ground) >= FAINT_CONTRAST)
+        .unwrap_or(ink)
 }
 
 /// A one-point rule: a card's edge, a menu's separators, the hairline between
@@ -711,90 +713,65 @@ mod tests {
         }
     }
 
-    /// Faint text is `overlay0` on every dark flavour — so the dark side paints
-    /// every place it is used exactly as before — and on latte the first step
-    /// of the ramp that reads at 3:1 on `base`, which is `overlay2`.
+    /// Faint and quiet text read on every flavour's own ground, faint at
+    /// 4.5:1, quiet a step past it and the step after that apart from both;
+    /// and neither is lifted further than it has to be.
     #[test]
-    fn faint_text_is_overlay0_in_the_dark_and_reads_in_the_light() {
-        for flavour in [
-            "catppuccin-mocha",
-            "catppuccin-macchiato",
-            "catppuccin-frappe",
-        ] {
+    fn faint_and_quiet_text_read_on_every_flavour() {
+        for flavour in df_core::config::flavor_names() {
             let (theme, _) = Theme::parse(
                 &format!("[flavor]\ndark = \"{flavour}\"\n"),
                 std::path::Path::new("theme.toml"),
             );
-            let dark = Palette::from_theme(&theme, Appearance::Dark);
-            assert_eq!(dark.faint, dark.overlay0, "{flavour}");
+            let p = Palette::from_theme(&theme, Appearance::Dark);
+            let on = |ink| contrast(ink, p.base);
+            assert!(
+                (4.5..4.7).contains(&on(p.faint)),
+                "{flavour} {}",
+                on(p.faint)
+            );
+            assert!(
+                (5.5..5.7).contains(&on(p.quiet)),
+                "{flavour} {}",
+                on(p.quiet)
+            );
+            assert!(on(louder(&p)) >= on(p.quiet) + 1.0, "{flavour}");
+            assert_eq!(quiet_on(&p, p.base), p.quiet, "the pane's own grey");
+            let cursor = cursor_fill(&p);
+            // …or the loudest ink there is, on a flavour (frappé) whose own
+            // text is 3.6:1 on its cursor.
+            let sized = quiet_on(&p, cursor);
+            assert!(
+                contrast(sized, cursor) >= 4.0 || sized == p.text,
+                "{flavour}"
+            );
+            // A row muted as context keeps its words and loses only loudness.
+            for ink in [p.text, p.quiet, p.blue] {
+                let ink = ink_on_base(&p, ink);
+                let quieter = muted(ink, p.base, 0.3);
+                assert!(on(quieter) >= 4.5 && on(quieter) <= on(ink), "{flavour}");
+            }
         }
-        let l = latte();
-        assert_eq!(l.faint, l.overlay2);
-        assert!(contrast(l.faint, l.base) >= FAINT_CONTRAST);
-        // …and it is the *first* that does: the two quieter steps do not.
-        assert!(contrast(l.overlay0, l.base) < FAINT_CONTRAST);
-        assert!(contrast(l.overlay1, l.base) < FAINT_CONTRAST);
-        // The measurement, as the docs quote it.
-        let at = |a, b| (contrast(a, b) * 100.0).round() / 100.0;
-        assert_eq!(at(Palette::default().faint, Palette::default().base), 3.36);
-        assert_eq!(at(l.faint, l.base), 3.49);
-
-        // Measured, not named: a light side whose ground is darker needs a
-        // stronger step to read on it, and gets one.
+        // Measured, not named: a ground that is darker for a light side needs
+        // a stronger grey to read on it, and gets one.
         let (theme, warnings) = Theme::parse(
-            "[palette.light]\nbase = \"#c0c4d0\"\n",
+            "[palette.light]\nbase = \"#d4d8e4\"\n",
             std::path::Path::new("theme.toml"),
         );
         assert!(warnings.is_empty(), "{warnings:?}");
         let grey = Palette::from_theme(&theme, Appearance::Light);
         assert!(grey.light);
         assert!(contrast(grey.faint, grey.base) >= FAINT_CONTRAST);
-        assert_ne!(grey.faint, l.faint);
+        assert_ne!(grey.faint, latte().faint);
     }
 
-    /// Quiet text is `overlay1` on every dark flavour, and on latte the first
-    /// step louder than faint that reads at 4:1 on `base`, which is
-    /// `subtext0`; the step above it keeps a pair of states apart on both.
-    #[test]
-    fn quiet_text_is_overlay1_in_the_dark_and_reads_in_the_light() {
-        for flavour in [
-            "catppuccin-mocha",
-            "catppuccin-macchiato",
-            "catppuccin-frappe",
-        ] {
-            let (theme, _) = Theme::parse(
-                &format!("[flavor]\ndark = \"{flavour}\"\n"),
-                std::path::Path::new("theme.toml"),
-            );
-            let dark = Palette::from_theme(&theme, Appearance::Dark);
-            assert_eq!(dark.quiet, dark.overlay1, "{flavour}");
-            assert_eq!(louder(&dark), dark.subtext0, "{flavour}");
+    /// An accent as the ink it is on `p`, which is what a row paints with.
+    fn ink_on_base(p: &Palette, color: egui::Color32) -> egui::Color32 {
+        if color == p.blue {
+            ink(p, color)
+        } else {
+            color
         }
-        let l = latte();
-        assert_eq!(l.quiet, l.subtext0);
-        assert!(contrast(l.quiet, l.base) >= QUIET_CONTRAST);
-        assert!(contrast(l.quiet, l.base) > contrast(l.faint, l.base));
-        // overlay2 is louder than faint's step only by being faint's step.
-        assert!(contrast(l.overlay2, l.base) < QUIET_CONTRAST);
-        assert_eq!(louder(&l), l.subtext1);
-        let at = |a, b| (contrast(a, b) * 100.0).round() / 100.0;
-        assert_eq!(at(Palette::default().quiet, Palette::default().base), 4.44);
-        for p in [&Palette::default(), &l] {
-            assert_eq!(quiet_on(p, p.base), p.quiet, "the pane's own grey");
-            let cursor = cursor_fill(p);
-            assert!(contrast(quiet_on(p, cursor), cursor) >= 3.5, "{cursor:?}");
-        }
-        assert_eq!(at(l.quiet, l.base), 4.37);
-
-        // A light ground dark enough that faint is already `subtext1`
-        // leaves quiet the only louder step there is.
-        let (theme, _) = Theme::parse(
-            "[palette.light]\nbase = \"#c0c4d0\"\n",
-            std::path::Path::new("theme.toml"),
-        );
-        let grey = Palette::from_theme(&theme, Appearance::Light);
-        assert_eq!(grey.faint, grey.subtext1);
-        assert_eq!(grey.quiet, grey.text);
     }
 
     /// A `[palette]` override in `theme.toml` reaches the painter, on both
@@ -843,7 +820,6 @@ mod tests {
             egui::Color32::from_black_alpha(crate::chrome::HELP_SCRIM)
         );
         assert_eq!(ink(&p, p.yellow), p.yellow);
-        assert_eq!(p.faint, p.overlay0);
         assert_eq!(hairline(&p), p.surface1);
         assert_eq!(thumb(&p, 0.0), p.overlay0);
         assert_eq!(thumb(&p, 1.0), p.overlay1);
@@ -989,7 +965,7 @@ mod tests {
         assert!(edge.a() < egui::Color32::from_black_alpha(153).a());
         assert!(lum(edge) < lum(l.surface1), "{edge:?}");
         assert!(lum(ink(&l, l.yellow)) < lum(l.yellow));
-        assert_eq!(l.faint, l.overlay2);
+        assert!(contrast(l.faint, l.base) >= FAINT_CONTRAST);
         assert_eq!(hairline(&l), l.surface2);
         assert_eq!(thumb(&l, 0.0), l.overlay1);
         assert_eq!(select_fill(&l, l.base), mix(l.base, l.yellow, 0.10));

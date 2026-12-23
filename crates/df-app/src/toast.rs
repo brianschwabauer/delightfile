@@ -373,7 +373,11 @@ impl Toasts {
                 bottom,
                 toast,
                 alpha,
-                RISE_DISTANCE * t,
+                if crate::motion::reduced() {
+                    0.0
+                } else {
+                    RISE_DISTANCE * t
+                },
                 (0.0, 0.0),
             );
         }

@@ -2805,7 +2805,7 @@ mod tests {
         let ctx = egui::Context::default();
         // Whether a Nerd Font is installed decides which family the row painter
         // asks for, so the test runs against whatever this machine has.
-        let nerd = crate::icons::install(&ctx);
+        let nerd = crate::icons::install(&ctx, None);
         let _ = ctx.run_ui(Default::default(), |ui| {
             let palette = crate::theme::Palette::default();
             let theme = df_core::config::Theme::default();
@@ -2913,7 +2913,7 @@ mod tests {
         ];
 
         let ctx = egui::Context::default();
-        let nerd = crate::icons::install(&ctx);
+        let nerd = crate::icons::install(&ctx, None);
         let _ = ctx.run_ui(Default::default(), |ui| {
             let palette = crate::theme::Palette::default();
             let theme = df_core::config::Theme::default();
@@ -3442,7 +3442,7 @@ mod tests {
     #[test]
     fn the_faces_kern_as_the_summed_width_assumes() {
         let ctx = egui::Context::default();
-        let _ = crate::icons::install(&ctx);
+        let _ = crate::icons::install(&ctx, None);
         let _ = ctx.run_ui(Default::default(), |ui| {
             let palette = crate::theme::Palette::default();
             let painter = ui.painter();
@@ -3478,7 +3478,7 @@ mod tests {
     #[test]
     fn summed_widths_are_never_narrower_than_the_layout() {
         let ctx = egui::Context::default();
-        let _ = crate::icons::install(&ctx);
+        let _ = crate::icons::install(&ctx, None);
         let _ = ctx.run_ui(Default::default(), |ui| {
             let palette = crate::theme::Palette::default();
             let painter = ui.painter();

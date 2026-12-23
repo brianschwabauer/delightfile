@@ -31,8 +31,8 @@ use crate::ripple::Ripples;
 use crate::theme::mix;
 use crate::ui::{Control, Painting, ROW_RADIUS};
 
-/// A dialog row's height. The same 20 pt every other card list uses.
-pub(crate) const ROW: f32 = 20.0;
+/// A dialog row's height: every other card list's.
+pub(crate) const ROW: f32 = chrome::CARD_ROW;
 
 /// The action buttons' height. Taller than a row: they are the things being
 /// pressed, and `delightful-ui` §1 wants a real hit target under them.
@@ -1051,7 +1051,7 @@ pub fn paint_confirm(
 // ── Bulk rename (PLAN §5) ───────────────────────────────────────────────────
 
 /// The gap between the two columns of the diff, where the arrow goes.
-const BULK_ARROW: f32 = 22.0;
+const BULK_ARROW: f32 = 24.0;
 /// The old-name column's share of the list's width.
 const BULK_SPLIT: f32 = 0.42;
 /// One editable line's height. Taller than a body row: it is a *field*, and a

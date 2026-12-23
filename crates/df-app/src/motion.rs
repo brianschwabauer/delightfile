@@ -21,6 +21,7 @@
 // originals they were checked against.
 #![allow(dead_code)]
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 /// The two curves PLAN §8 names.
@@ -39,6 +40,30 @@ pub enum Easing {
     /// be shaped (a decay already given its shape elsewhere, a test) can say so
     /// rather than borrowing one of the two above.
     Linear,
+    /// [`Easing::OutQuint`]'s shape for a value that is only ever an opacity.
+    /// Its own name because a fade is what is left of an animation for
+    /// somebody who has asked for less motion ([`set_reduced`]).
+    Fade,
+}
+
+thread_local! {
+    static REDUCED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Draw without movement from here on: the desktop's reduced-motion setting,
+/// read once as the window starts ([`crate::style`]).
+///
+/// Everything that moves in this program goes through one of the curves below
+/// or a [`Spring`], so this is the one place that has to know. The curves are
+/// at their end from the first frame, so a thing is where it is going and a
+/// fade beside it still fades; what is being *dragged* follows the hand as it
+/// did. Per thread, and only the window's paints.
+pub fn set_reduced(reduced: bool) {
+    REDUCED.set(reduced);
+}
+
+pub fn reduced() -> bool {
+    REDUCED.get()
 }
 
 impl Easing {
@@ -48,7 +73,8 @@ impl Easing {
     pub fn apply(self, t: f32) -> f32 {
         let t = t.clamp(0.0, 1.0);
         match self {
-            Easing::OutQuint => cubic_bezier(0.22, 1.0, 0.36, 1.0, t),
+            Easing::OutQuint | Easing::BackOut if reduced() => 1.0,
+            Easing::OutQuint | Easing::Fade => cubic_bezier(0.22, 1.0, 0.36, 1.0, t),
             Easing::BackOut => cubic_bezier(0.34, 1.30, 0.55, 1.0, t),
             Easing::Linear => t,
         }
@@ -319,7 +345,7 @@ impl Spring {
     /// second, and from then on for good. The `animating()` half of PLAN §1's
     /// idle-cost rule, as [`Tween::finished`] is.
     pub fn finished(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.t0) >= self.settles_after
+        reduced() || now.saturating_duration_since(self.t0) >= self.settles_after
     }
 
     /// When it comes to rest.
@@ -331,6 +357,22 @@ impl Spring {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With less motion asked for a thing is where it is going from its first
+    /// frame, and only an opacity still takes its time.
+    #[test]
+    fn reduced_motion_leaves_only_the_fades() {
+        let t0 = Instant::now();
+        let long = Duration::from_millis(200);
+        set_reduced(true);
+        for easing in [Easing::OutQuint, Easing::BackOut] {
+            assert_eq!(Tween::new(0.0, 10.0, long, easing, t0).value(t0), 10.0);
+        }
+        let fade = Tween::new(0.0, 1.0, long, Easing::Fade, t0);
+        let half = fade.value(t0 + long / 2);
+        set_reduced(false);
+        assert!(half > 0.0 && half < 1.0, "{half}");
+    }
 
     #[test]
     fn easing_curves_start_at_zero_and_end_at_one() {

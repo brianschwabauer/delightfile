@@ -65,8 +65,12 @@ const CARD_ALPHA: u8 = 255;
 /// text: this is the frame, not the content.
 pub const FONT: f32 = 12.5;
 
-/// A line of a card's list.
-pub const CARD_ROW: f32 = 20.0;
+/// A line of a card's list. Twenty-four, because the lines are pressed: the
+/// least a thing under a pointer or a finger can be (`delightful-ui` §1).
+pub const CARD_ROW: f32 = 24.0;
+
+/// A line of a tooltip, which nothing presses.
+const TIP_LINE: f32 = 20.0;
 
 /// Horizontal padding inside a bar or a chip.
 pub const PAD_X: f32 = 8.0;
@@ -210,7 +214,7 @@ pub fn tab_widths(painter: &egui::Painter, titles: &[String]) -> Vec<f32> {
         .iter()
         .map(|title| {
             let text = text_width(painter, title, egui::FontId::proportional(FONT));
-            (PAD_X + FONT + text + PAD_X).clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH)
+            (TAB_LEAD + text + PAD_X).clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH)
         })
         .collect()
 }
@@ -280,18 +284,21 @@ pub fn tab_new_rect(strip: egui::Rect, widths: &[f32]) -> egui::Rect {
     )
 }
 
+/// The column at a chip's leading end, for its numeral and the `×` that takes
+/// the numeral's place: as wide as the least a target should be
+/// (`delightful-ui` §1). The numeral was the width of the hit once, half that,
+/// and a press that missed it switched tabs instead of closing one.
+const TAB_LEAD: f32 = 24.0;
+
 /// The chip's numeral slot, the full height of the chip: where its `×`
 /// ([`Control::TabClose`]) is drawn and hit.
 ///
-/// The numeral's own column and nothing wider, so the `×` takes the number's
-/// place without the title beside it moving a point. Held inside the chip, for
-/// a strip squeezed so tight the column no longer fits.
+/// The title starts where it ends, so the `×` takes the number's place without
+/// moving it. Held inside the chip, for a strip squeezed so tight the column
+/// no longer fits.
 pub fn tab_close_rect(chip: egui::Rect) -> egui::Rect {
-    egui::Rect::from_min_max(
-        egui::pos2(chip.left() + PAD_X, chip.top()),
-        egui::pos2(chip.left() + PAD_X + FONT, chip.bottom()),
-    )
-    .intersect(chip)
+    egui::Rect::from_min_max(chip.min, egui::pos2(chip.left() + TAB_LEAD, chip.bottom()))
+        .intersect(chip)
 }
 
 /// What in the strip a point is over, if anything: a chip's `×`, the rest of
@@ -749,8 +756,8 @@ fn tab_chip(
     // back as the pointer leaves rather than snapping in behind it.
     let hover = hover.clamp(0.0, 1.0);
     inside.text(
-        egui::pos2(rect.left() + PAD_X, rect.center().y),
-        egui::Align2::LEFT_CENTER,
+        tab_close_rect(rect).center(),
+        egui::Align2::CENTER_CENTER,
         format!("{}", index + 1),
         key_font(FONT - 1.0),
         fade(palette.faint, 1.0 - hover),
@@ -764,7 +771,7 @@ fn tab_chip(
             fade(mix(palette.faint, palette.text, close), hover),
         );
     }
-    let text_left = rect.left() + PAD_X + FONT;
+    let text_left = rect.left() + TAB_LEAD;
     truncated(
         &inside,
         egui::pos2(text_left, rect.center().y),
@@ -1748,7 +1755,7 @@ pub fn tip(
     let width = lines.iter().fold(0.0f32, |m, line| {
         m.max(text_width(painter, line, font.clone()))
     }) + CARD_PAD * 2.0;
-    let height = lines.len() as f32 * CARD_ROW + CARD_PAD * 2.0;
+    let height = lines.len() as f32 * TIP_LINE + CARD_PAD * 2.0;
     let card_rect = tip_rect(area, rect, width, height);
     card(paint, card_rect, warm);
     for (i, line) in lines.iter().enumerate() {
@@ -1758,7 +1765,7 @@ pub fn tip(
             painter,
             egui::pos2(
                 card_rect.left() + CARD_PAD,
-                card_rect.top() + CARD_PAD + i as f32 * CARD_ROW + CARD_ROW / 2.0,
+                card_rect.top() + CARD_PAD + i as f32 * TIP_LINE + TIP_LINE / 2.0,
             ),
             line,
             fade(
@@ -4399,19 +4406,15 @@ mod tests {
         let rects = tab_rects(strip, &widths);
         for (index, chip) in rects.iter().enumerate() {
             let close = tab_close_rect(*chip);
-            assert!((close.left() - chip.left() - PAD_X).abs() < 1e-3);
-            assert!(
-                (close.width() - FONT).abs() < 1e-3,
-                "not the numeral's width"
-            );
+            assert_eq!(close.left(), chip.left());
+            assert!(close.width() >= 24.0, "a target the hand has to aim at");
             assert_eq!((close.top(), close.bottom()), (chip.top(), chip.bottom()));
             for y in [chip.top() + 1.0, chip.center().y, chip.bottom() - 1.0] {
                 let at = egui::pos2(close.center().x, y);
                 assert_eq!(tab_at(strip, &widths, at), Some(Control::TabClose(index)));
             }
-            // Either side of the slot is the chip: the pad before it, and the
-            // title after it.
-            for x in [chip.left() + 1.0, close.right() + 1.0, chip.right() - 1.0] {
+            // The rest is the chip, from the title on.
+            for x in [close.right() + 1.0, chip.right() - 1.0] {
                 let at = egui::pos2(x, chip.center().y);
                 assert_eq!(tab_at(strip, &widths, at), Some(Control::Tab(index)));
             }

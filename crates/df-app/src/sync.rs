@@ -841,7 +841,7 @@ pub const SWITCH_KEYS: [char; 3] = ['m', 'v', 'c'];
 /// the status's text did.
 const SWITCH_PAD: f32 = 6.0;
 /// A switch's plate: a row's height, centred on the buttons' line.
-const SWITCH_HEIGHT: f32 = 22.0;
+const SWITCH_HEIGHT: f32 = 24.0;
 /// Between two switches, with the `·` in the middle of it.
 const SWITCH_GAP: f32 = 10.0;
 

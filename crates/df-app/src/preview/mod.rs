@@ -1273,6 +1273,9 @@ impl Pane {
             return;
         }
         // …and only while the keyboard is here.
+        // …and not for somebody who asked for less motion: it still turns by
+        // hand.
+        let turning = turning && !crate::motion::reduced();
         if turntable && turning && view.meta.is_some() && view.spinning_since.is_none() {
             view.spinning_since = Some(now);
         }
@@ -1891,7 +1894,7 @@ fn body_from_listing(listing: listing::Listing) -> Body {
 
 pub fn fade(at: Instant, now: Instant) -> f32 {
     let t = now.saturating_duration_since(at).as_secs_f32() / CROSSFADE.as_secs_f32();
-    crate::motion::Easing::OutQuint.apply(t.clamp(0.0, 1.0))
+    crate::motion::Easing::Fade.apply(t.clamp(0.0, 1.0))
 }
 
 /// Put decoded pixels on the GPU.

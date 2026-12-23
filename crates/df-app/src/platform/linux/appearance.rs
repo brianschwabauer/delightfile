@@ -511,7 +511,7 @@ fn add_match(bus: &mut Bus) -> Result<(), String> {
 /// warning in the log on every start about a setup that is working as
 /// intended. Here that session is an error from `StartServiceByName`, and the
 /// caller hears it as dark, quietly.
-fn start_portal(bus: &mut Bus) -> Result<(), String> {
+pub(super) fn start_portal(bus: &mut Bus) -> Result<(), String> {
     let name = marshal_body("s", &[Value::Str(PORTAL.to_string())])?;
     let running = bus.call(
         BUS_DRIVER,
