@@ -661,6 +661,42 @@ impl ViewScale {
     }
 }
 
+/// What the left pane shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum Sidebar {
+    /// Home, the folders everybody has in it, the pins, the drives and the
+    /// trash: somewhere to go in one click, and somewhere to drop files.
+    #[default]
+    Places,
+    /// The folder this one is in, as Miller columns have it.
+    Parent,
+}
+
+impl Sidebar {
+    pub fn from_name(name: &str) -> Option<Sidebar> {
+        match name {
+            "places" => Some(Sidebar::Places),
+            "parent" => Some(Sidebar::Parent),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Sidebar::Places => "places",
+            Sidebar::Parent => "parent",
+        }
+    }
+
+    /// The other one. What the toggle does.
+    pub fn toggled(self) -> Sidebar {
+        match self {
+            Sidebar::Places => Sidebar::Parent,
+            Sidebar::Parent => Sidebar::Places,
+        }
+    }
+}
+
 /// PLAN §2's layout and sorting.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MgrConfig {
@@ -684,6 +720,17 @@ pub struct MgrConfig {
     /// A *list* step only: `grid` parses as a name but is refused as this
     /// default, with a warning, as it has been since the ladder was added.
     pub view_scale: ViewScale,
+    /// What the left pane shows until the View menu says otherwise, which is
+    /// remembered ([`crate::state::Choices`]) and wins from then on.
+    pub sidebar: Sidebar,
+    /// Whether typing a letter in the list jumps to a file whose name starts
+    /// with it, instead of running that letter's command.
+    ///
+    /// Off, because the letters are what makes the program quick for a hand
+    /// that knows them. On, every command is still on its `Ctrl` key, its
+    /// function key or the menus. Like [`MgrConfig::sidebar`], the menu's
+    /// answer is remembered over this one.
+    pub type_to_jump: bool,
     /// Whether directories get a recursive size in the size column (PLAN §7.3).
     ///
     /// On, because a size column that says nothing for half its rows is a
@@ -741,6 +788,8 @@ impl Default for MgrConfig {
             show_symlink: true,
             scrolloff: DEFAULT_SCROLLOFF,
             view_scale: ViewScale::default(),
+            sidebar: Sidebar::default(),
+            type_to_jump: false,
             folder_sizes: true,
             folder_size_ttl: DEFAULT_FOLDER_SIZE_TTL,
             trash_keep_days: DEFAULT_TRASH_KEEP_DAYS,
@@ -1031,6 +1080,8 @@ impl Config {
                         |name| ViewScale::from_name(name).filter(|s| !s.is_grid()),
                         &mut config.mgr.view_scale,
                     ),
+                    "sidebar" => read_enum(value, Sidebar::from_name, &mut config.mgr.sidebar),
+                    "type_to_jump" => read_bool(value, &mut config.mgr.type_to_jump),
                     "folder_sizes" => read_bool(value, &mut config.mgr.folder_sizes),
                     "folder_size_ttl" => {
                         let mut seconds = config.mgr.folder_size_ttl as usize;

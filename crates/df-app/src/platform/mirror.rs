@@ -388,6 +388,7 @@ mod tests {
             picker: false,
             local: true,
             targets: 1,
+            paste: true,
             clipboard: true,
             scale: ViewScale::Comfortable,
             hidden: false,
@@ -395,6 +396,7 @@ mod tests {
             sort: SortBy::Natural,
             reverse: false,
             parent_open: true,
+            type_to_jump: false,
             preview_open: true,
             appearance: ThemeMode::Auto,
         }
@@ -543,6 +545,8 @@ mod tests {
                 "Search everywhere by name…",
                 "Search everywhere inside files…",
                 "Filter this folder…",
+                "—",
+                "Typing jumps to a name",
             ]
         );
         assert_eq!(

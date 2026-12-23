@@ -106,6 +106,10 @@ commands! {
     PageUp => "page-up",
     PageDown => "page-down",
     Leave => "leave",
+    // The same way up, for the hands that press Backspace and the toolbar's
+    // arrow. Apart from `Leave` because of the grid, where `←` is the tile to
+    // the left and these still mean the folder above.
+    GoUp => "go-up",
     // `→`. A directory is a place and an archive is a place; a file is not, so
     // on one this does nothing at all (PLAN §2.1). It is deliberately not
     // "open": `→` is a navigation key, and a navigation key that could launch
@@ -127,6 +131,11 @@ commands! {
     FollowSymlink => "follow-symlink",
     FuzzyJump => "fuzzy-jump",
     ZoxideJump => "zoxide-jump",
+
+    // `F5`: read the folder again. The watcher keeps a local folder current by
+    // itself; this is for the ones nothing watches — a server, a network
+    // share — and for the hand that presses it anyway.
+    Refresh => "refresh",
 
     // ── Selection ─────────────────────────────────────────────────────────
     ToggleSelect => "toggle-select",
@@ -168,6 +177,9 @@ commands! {
     Trash => "trash",
     DeletePermanently => "delete-permanently",
     Create => "create",
+    // `Ctrl+Shift+N`: the same prompt, making a folder of whatever name it is
+    // given, so nobody has to know that `a` makes one of a name ending in `/`.
+    NewFolder => "new-folder",
     Rename => "rename",
     RenameEmptyStem => "rename-empty-stem",
     // `T`: the `Tags:` prompt over the selection or the row under the cursor
@@ -264,6 +276,13 @@ commands! {
     ToggleParent => "toggle-parent",
     TogglePreview => "toggle-preview",
     ResetPanes => "reset-panes",
+    // What the left pane shows: the places, or the folder this one is in.
+    // Remembered, and **unbound by default** for the reason the rows above are.
+    ToggleSidebar => "toggle-sidebar",
+    // Whether an unmodified letter is a command or the start of a file's name
+    // (`[mgr] type_to_jump`). Remembered too, and reached from the app menu's
+    // Find list and the palette, which both work whichever way it is set.
+    ToggleTypeToJump => "toggle-type-to-jump",
     // Light or dark for this session, over `[flavor] mode`: follow the
     // desktop, or hold one side whatever it says. **Unbound by default**, as
     // the panes' rows are — they are the app menu's Appearance radios — and
@@ -441,8 +460,7 @@ commands! {
     InputPaste => "input-paste",
     // Its other half: the field's selection, or the whole text when nothing
     // is selected, handed to the system clipboard, which the editor does not
-    // own either. Bound on macOS to Cmd+C (05-defaults-and-config.md §3);
-    // unbound on Linux and Windows, where Ctrl+c in a field cancels it.
+    // own either. Ctrl+c, and Cmd+C on macOS.
     InputCopy => "input-copy",
 }
 

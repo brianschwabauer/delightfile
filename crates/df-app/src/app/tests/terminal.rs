@@ -195,7 +195,7 @@ fn the_folder_menu_opens_a_terminal_and_greys_it_in_the_trash() {
         .collect();
     assert_eq!(
         labels,
-        ["New file…", "New folder…", "Open terminal here", "Paste"]
+        ["New folder…", "New file…", "Open terminal here", "Paste"]
     );
     let terminal = row(&app, "Open terminal here");
     assert!(terminal.enabled && terminal.gap_before);

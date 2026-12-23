@@ -51,6 +51,10 @@ pub struct Desktop {
     /// The sequence number the mirror was last taken at; `None` before the
     /// first poll, so the first poll always mirrors.
     seen: Cell<Option<u32>>,
+    /// The number after a copy of our own, and what it was offered as. The
+    /// clipboard hands back only the types it knows, and this window's mark
+    /// ([`crate::dnd::self_mime`]) is not one of them.
+    ours: RefCell<Option<(u32, Vec<String>)>>,
     looked: Cell<Option<Instant>>,
 }
 
@@ -66,7 +70,11 @@ impl Desktop {
     #[must_use]
     pub fn set_selection(&self, mimes: Vec<String>, bytes: Vec<u8>) -> bool {
         let ok = match super::clipboard::copy(copied_as(&mimes), &bytes) {
-            Ok(_) => true,
+            Ok(_) => {
+                let copy = (super::clipboard::sequence(), mimes);
+                *self.ours.borrow_mut() = Some(copy);
+                true
+            }
             Err(error) => {
                 log::info!("clipboard: the copy was refused: {error}");
                 false
@@ -117,7 +125,10 @@ impl Desktop {
             if self.seen.get() != Some(sequence) {
                 self.seen.set(Some(sequence));
                 events.push(Event::Selection {
-                    mimes: super::clipboard::offered_types().unwrap_or_default(),
+                    mimes: match &*self.ours.borrow() {
+                        Some((at, mimes)) if *at == sequence => mimes.clone(),
+                        _ => super::clipboard::offered_types().unwrap_or_default(),
+                    },
                 });
             }
         }
@@ -150,6 +161,7 @@ pub fn start(_event_loop: &ActiveEventLoop, window: &Window, waker: Waker) -> Op
         waker,
         answers: RefCell::new(Vec::new()),
         seen: Cell::new(None),
+        ours: RefCell::new(None),
         looked: Cell::new(None),
     })
 }

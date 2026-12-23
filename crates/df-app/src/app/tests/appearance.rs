@@ -198,6 +198,9 @@ fn until_link(app: &mut App, link: Link) {
     loop {
         app.poll_workers();
         if app.desktop.as_ref().map(Desktop::link) == Some(link) {
+            // The watcher says what it heard before it changes its link, but
+            // it can do both after the poll above: take that in as well.
+            app.poll_workers();
             return;
         }
         assert!(

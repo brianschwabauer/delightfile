@@ -249,6 +249,7 @@ const FIRST: &[Command] = &[
     Command::SearchName,
     Command::SearchContent,
     Command::Rename,
+    Command::NewFolder,
     Command::Create,
     Command::Yank,
     Command::YankCut,
@@ -273,6 +274,7 @@ fn goes_last(command: Command) -> bool {
             | Command::PageUp
             | Command::PageDown
             | Command::Leave
+            | Command::GoUp
             | Command::EnterDirectory
             | Command::SeekPreviewUp
             | Command::SeekPreviewDown
@@ -725,6 +727,9 @@ mod tests {
             .into_iter()
             .map(|binding| row(binding.command))
             .collect();
+        // A command with two keys is one row, as the palette has it.
+        let mut seen = std::collections::HashSet::new();
+        rows.retain(|row| seen.insert(row.label.clone()));
         in_order(&mut rows, &Mru::default());
         let ids: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
         let at = |command: Command| ids.iter().position(|id| *id == command.id());

@@ -469,6 +469,23 @@ impl Registry {
         before - self.bindings.len()
     }
 
+    /// Drop every key the file list answers to that is a bare letter or digit,
+    /// or a chord that starts with one: the keymap while typing jumps to a
+    /// name (`type-to-jump`), where those keys are the name.
+    ///
+    /// Dropped rather than shadowed, so the menus, the help and the tooltips
+    /// teach the keys that work: `Rename` is `F2` there and never `r`. The
+    /// Global rows go too, the transport's `j` `k` `l` among them; the cards'
+    /// own tables are left alone, since nothing is typed into a list there.
+    pub fn unbind_letters(&mut self) -> usize {
+        let before = self.bindings.len();
+        self.bindings.retain(|b| {
+            !(matches!(b.context, Context::Files | Context::Global)
+                && b.seq.first().is_some_and(|c| c.letter().is_some()))
+        });
+        before - self.bindings.len()
+    }
+
     /// Every binding reachable right now, most-specific context first and in
     /// declaration order within a context. This is the `?` help browser and the
     /// command palette, in one function.

@@ -17,9 +17,8 @@ use df_core::keymap::Chord;
 
 /// What the prompt is being typed into, which is also what its title says.
 ///
-/// Titles are yazi's, verbatim (PLAN §3: the defaults *are* the yazi config) —
-/// they are the words the muscle memory expects to see at the bottom of the
-/// window.
+/// Titles say what `Enter` will do in the words a person would use for it:
+/// `New folder:` rather than yazi's `Create:`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptKind {
     /// `f` — narrows the listing as you type.
@@ -32,6 +31,9 @@ pub enum PromptKind {
     HelpFilter,
     /// `a` — a name, with a trailing `/` for a directory.
     Create,
+    /// `Ctrl+Shift+n`, and every "New folder" in the window: a folder's name,
+    /// with no `/` to know about.
+    NewFolder,
     /// `r` — the whole name, caret before the extension.
     Rename,
     /// `R` — the extension only, caret at the start.
@@ -71,7 +73,8 @@ impl PromptKind {
             PromptKind::FindNext => "Find next:",
             PromptKind::FindPrev => "Find previous:",
             PromptKind::HelpFilter => "Filter help:",
-            PromptKind::Create => "Create:",
+            PromptKind::Create => "New file:",
+            PromptKind::NewFolder => "New folder:",
             PromptKind::Rename | PromptKind::RenameEmptyStem => "Rename:",
             PromptKind::Shell => "Shell:",
             PromptKind::ShellBlock => "Shell (block):",
@@ -165,6 +168,7 @@ pub fn click_outside_action(kind: PromptKind) -> ClickOutside {
     match kind {
         PromptKind::Path
         | PromptKind::Create
+        | PromptKind::NewFolder
         | PromptKind::Rename
         | PromptKind::RenameEmptyStem
         | PromptKind::Shell
@@ -530,6 +534,7 @@ mod tests {
             (PromptKind::FindPrev, Commit),
             (PromptKind::HelpFilter, Keep),
             (PromptKind::Create, Cancel),
+            (PromptKind::NewFolder, Cancel),
             (PromptKind::Rename, Cancel),
             (PromptKind::RenameEmptyStem, Cancel),
             (PromptKind::Shell, Cancel),

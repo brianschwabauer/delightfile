@@ -438,7 +438,7 @@ fn the_row_menu_offers_compress() {
         has_row: true,
         is_dir: false,
         targets: 1,
-        clipboard: false,
+        paste: false,
         archive,
         archives: usize::from(archive),
         trash: false,

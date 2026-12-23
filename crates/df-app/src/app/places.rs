@@ -68,13 +68,18 @@ pub(super) struct Places {
 impl Places {
     /// The table for `config` and `pins`, and the keymap with the pins' keys
     /// in it. `base` is the keymap the app would have had without them.
-    pub(super) fn start(base: Registry, config: &[Bookmark], pins: &[Pin]) -> (Registry, Places) {
+    pub(super) fn start(
+        base: Registry,
+        config: &[Bookmark],
+        pins: &[Pin],
+        typing: bool,
+    ) -> (Registry, Places) {
         let mut places = Places {
             base,
             table: Vec::new(),
             keying: None,
         };
-        let keymap = places.rebuild(config, pins);
+        let keymap = places.rebuild(config, pins, typing);
         (keymap, places)
     }
 
@@ -83,8 +88,9 @@ impl Places {
         &self.table
     }
 
-    /// The table again, and the keymap again from its base.
-    pub(super) fn rebuild(&mut self, config: &[Bookmark], pins: &[Pin]) -> Registry {
+    /// The table again, and the keymap again from its base — without its
+    /// letters while `typing` is on and they are names instead.
+    pub(super) fn rebuild(&mut self, config: &[Bookmark], pins: &[Pin], typing: bool) -> Registry {
         self.table = goto_table(config, pins, home().as_deref());
         let first = config.len().min(self.table.len());
         let mut keymap = self.base.clone();
@@ -93,6 +99,9 @@ impl Places {
             // key, or a state file edited by hand. The pin is still on the
             // list; its key waits until nothing else holds it.
             log::debug!("a pin's key is held by something else: {refused}");
+        }
+        if typing {
+            keymap.unbind_letters();
         }
         keymap
     }
@@ -501,16 +510,25 @@ impl App {
     /// sheet if it is, whose lines are read out of that keymap: a view the
     /// new count moves is the sheet laid out again, not scrolled.
     fn pins_changed(&mut self, now: Instant) {
-        self.keymap = self.places.rebuild(&self.config.goto, self.state.pins());
-        if let Some(help) = &mut self.help {
-            help.lines_changed();
-        }
+        self.rebuild_keymap();
         self.state_changed(now);
         if self.mounts.is_some() {
             let places = self.card_places();
             if let Some(card) = &mut self.mounts {
                 card.set_places(places);
             }
+        }
+    }
+
+    /// The keymap again, from the pins and from whether letters are names, and
+    /// the help sheet with it if it is up.
+    pub(super) fn rebuild_keymap(&mut self) {
+        self.keymap =
+            self.places
+                .rebuild(&self.config.goto, self.state.pins(), self.mgr.type_to_jump);
+        self.keys.cancel();
+        if let Some(help) = &mut self.help {
+            help.lines_changed();
         }
     }
 
@@ -758,7 +776,7 @@ mod tests {
         let mut base = Registry::defaults();
         let warnings = base.apply_bookmarks(&config, Path::new("delightfile.toml"));
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        let (keymap, places) = Places::start(base, &config, &[pin("/p", Some("p"))]);
+        let (keymap, places) = Places::start(base, &config, &[pin("/p", Some("p"))], false);
         assert_eq!(keymap.binding_label(Command::PinToggle), None);
         assert_eq!(
             keymap.binding_label(Command::Goto(0)).as_deref(),
@@ -1042,7 +1060,7 @@ mod tests {
         for (key, said) in [
             ("w", elsewhere.as_str()),
             ("g", "g g is already Go to top"),
-            ("space", "g Space is already Jump interactively"),
+            ("space", "g Space is already Choose a place to go to"),
             ("ab", "ab is not a key — one key, like w or space"),
         ] {
             s.answer(key);

@@ -28,13 +28,15 @@
 //! /home/brian/src\tsort=mtime\tsort_reverse=1\tt=1756598000
 //! !tabs\t0=/home/brian\t1=/tmp\tactive=1\tt=1756598400
 //! !panes\tratio=0.125,0.5,0.375\tparent_collapsed=0\tpreview_collapsed=0\tparent_before=0.125\tpreview_before=0.375
+//! !choices\tsidebar=parent\ttype_to_jump=1
 //! !pin\tpath=~/Work\tkey=w
 //! !tag\tname=work
 //! ```
 //!
 //! - Fields are separated by **tabs**. The first field is the record's key: an
 //!   absolute path, `!tabs` for the one tab record, `!panes` for the panes'
-//!   widths ([`panes`]), `!pin` for each pinned place ([`pins`]), or `!tag`
+//!   widths ([`panes`]), `!choices` for the settings the menus keep
+//!   ([`choices`]), `!pin` for each pinned place ([`pins`]), or `!tag`
 //!   for each known tag ([`tags`]). Paths are absolute and `!` is not a path,
 //!   so the two can never collide.
 //! - Every later field is `key=value`, split at the **first** `=` so a value may
@@ -85,9 +87,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::config::{LineMode, SortBy};
 use crate::{DfError, Result};
 
+pub mod choices;
 pub mod panes;
 pub mod pins;
 pub mod tags;
+pub use choices::Choices;
 pub use panes::{Panes, Side};
 pub use pins::{Pin, PinRefusal};
 
@@ -220,6 +224,8 @@ pub struct StateStore {
     /// The panes' widths as they were last left ([`panes`]), or `None` while
     /// they are the config's.
     panes: Option<Panes>,
+    /// What the menus' own settings were last put to ([`choices`]).
+    choices: Choices,
     /// Every tag the prompt has applied, oldest first ([`tags`]).
     tags: Vec<String>,
     dirty: bool,
@@ -291,6 +297,7 @@ impl StateStore {
             tabs_touched: 0,
             pins: Vec::new(),
             panes: None,
+            choices: Choices::default(),
             tags: Vec::new(),
             dirty: false,
         }
@@ -537,6 +544,7 @@ impl StateStore {
         // Beside the tabs: the other record about the window rather than
         // about a directory in it.
         self.render_panes(&mut out);
+        self.render_choices(&mut out);
         // In the order they were pinned — a record kind whose order is data
         // rather than something to sort for stability.
         self.render_pins(&mut out);
@@ -567,6 +575,10 @@ impl StateStore {
             }
             if key.as_slice() == panes::PANES_KEY.as_bytes() {
                 self.parse_panes(fields, index + 1);
+                continue;
+            }
+            if key.as_slice() == choices::CHOICES_KEY.as_bytes() {
+                self.parse_choices(fields, index + 1);
                 continue;
             }
             if key.as_slice() == pins::PIN_KEY.as_bytes() {

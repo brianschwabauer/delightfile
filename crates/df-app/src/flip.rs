@@ -381,6 +381,7 @@ mod tests {
             C::LinemodeNone,
             // Navigation replaces the listing outright.
             C::Leave,
+            C::GoUp,
             C::EnterDirectory,
             C::HistoryBack,
             C::HistoryForward,

@@ -240,9 +240,9 @@ mod tests {
     #[test]
     fn a_named_chord_is_written_the_platforms_way() {
         let (stop, other) = if cfg!(target_os = "macos") {
-            ("⌘s", "⌘N")
+            ("⌘s", "⇧⌘n")
         } else {
-            ("Ctrl+s", "Ctrl+N")
+            ("Ctrl+s", "Ctrl+Shift+n")
         };
         assert_eq!(written("ctrl+s"), stop);
         assert!(std::ptr::eq(written("ctrl+s"), written("ctrl+s")));

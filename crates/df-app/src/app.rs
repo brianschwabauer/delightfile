@@ -99,6 +99,8 @@ mod tags;
 /// The trash's weight (its chip, the Empty trash card) and its clock
 /// (`[mgr] trash_keep_days`).
 mod trash;
+/// `type-to-jump`: letters typed into the list go to a name.
+mod typing;
 
 /// Opening size, in logical pixels. Wide enough for the `[1, 4, 3]` miller
 /// columns (PLAN §2) to each be usable at once — the middle column is the one
@@ -1097,6 +1099,13 @@ struct PressStart {
     /// While it is set, nothing but the field answers the pointer
     /// ([`select::Gesture::Text`]).
     in_prompt: Option<FieldPress>,
+    /// A plain press on a row that was already selected, which keeps the whole
+    /// selection in case it is about to be dragged. Let go without a drag, it
+    /// was a click on that one row after all, and the selection is put down.
+    settles: bool,
+    /// The press had no modifier and visual mode was off, so a band drawn from
+    /// it starts a selection of its own rather than adding to the last one.
+    fresh: bool,
     /// The press landed in the bulk rename card's template field or on one of
     /// its rows, with this many clicks of a quick run (1, 2 or 3).
     ///
@@ -1590,6 +1599,8 @@ pub struct App {
     /// order stays put while it is scrolled.
     seed: u64,
     keymap: Registry,
+    /// The name being typed, while typing jumps to one ([`typing`]).
+    typeahead: typing::Typeahead,
     /// The goto table `[goto]` and the keyed pins make, and the keymap from
     /// before the pins that each change to them rebuilds from.
     places: places::Places,
@@ -1713,6 +1724,9 @@ pub struct App {
     /// button went down, and the band it is dragging.
     clicks: crate::mouse::Clicks<Control>,
     press: Option<PressStart>,
+    /// The row the mouse last named by itself, for the `Ctrl`-click that may
+    /// follow ([`App::take_clicked_row`]).
+    clicked: Option<PathBuf>,
     band: Option<select::Band>,
     /// The menu that is up — the right-click one or the app menu, one at a
     /// time — or fading (see [`menu::Menu`]).
@@ -2075,6 +2089,10 @@ pub struct App {
     /// mirror being empty means "we have not been told", not "the clipboard is
     /// empty" — and a paste guesses wrong either way, so it shells out instead.
     clipboard_seen: bool,
+    /// Whether the system clipboard took the files this one holds
+    /// ([`App::mirror_clipboard`]). While it has, the two are one clipboard,
+    /// and files copied in another program replace what is carried here.
+    clipboard_mirrored: bool,
     /// Copies waiting on the compositor's answer, oldest first. A copy is not
     /// a copy until it has answered (see [`crate::platform::desktop`]).
     ///
@@ -2360,7 +2378,9 @@ struct PendingTextPaste {
 /// end: [`App::copy_answered`] retries through `wl-copy`, and it needs the
 /// bytes to retry with. They are held for one round trip and then dropped.
 struct PendingCopy {
-    message: String,
+    /// What to say when it lands. `None` for the mirror of a `y`
+    /// ([`App::mirror_clipboard`]), which has already said it.
+    message: Option<String>,
     mime: Option<String>,
     bytes: Vec<u8>,
     /// When the command went into the wayland thread's channel. See
@@ -2541,6 +2561,9 @@ impl App {
         let panes = state.panes().unwrap_or(home_panes);
 
         let mut mgr = config.mgr.clone();
+        // What the menus were last told wins over what the config opens with.
+        let choices = state.choices();
+        mgr.type_to_jump = choices.type_to_jump.unwrap_or(mgr.type_to_jump);
         // A file dialog that offered type filters opens on its active one with
         // the dotfiles hidden, whatever `show_hidden` says ([`Showing`]'s first
         // rung). Set here, before the first listing is built from `mgr`, so
@@ -2588,7 +2611,8 @@ impl App {
         }
         watcher.watch(tab.watched());
         // The pins' `g` keys, laid over the keymap as it arrived.
-        let (keymap, places) = places::Places::start(keymap, &config.goto, state.pins());
+        let (keymap, places) =
+            places::Places::start(keymap, &config.goto, state.pins(), mgr.type_to_jump);
         // Until the desktop says otherwise, `auto` is dark (see
         // [`crate::appearance`]); [`App::new`] starts asking.
         let side = match theme.mode {
@@ -2704,6 +2728,7 @@ impl App {
             path_lines: 1,
             dividers: Dividers::new(panes, home_panes, now),
             pending_keys: Vec::new(),
+            typeahead: typing::Typeahead::default(),
             style: None,
             modifiers: ModifiersState::empty(),
             window_focused: true,
@@ -2716,6 +2741,7 @@ impl App {
             visual: None,
             clicks: crate::mouse::Clicks::new(),
             press: None,
+            clicked: None,
             band: None,
             menu: None,
             menu_button: egui::Rect::NOTHING,
@@ -2753,6 +2779,7 @@ impl App {
             data_device: None,
             clipboard_types: Vec::new(),
             clipboard_seen: false,
+            clipboard_mirrored: false,
             pending_copy: std::collections::VecDeque::new(),
             pending_paste: None,
             pending_text_paste: None,
@@ -5343,6 +5370,89 @@ impl App {
             None => format!("{verb} {}", plural(n, "item", "items")),
         };
         self.toasts.notice(message, now);
+        self.mirror_clipboard(now);
+    }
+
+    /// Offer what is carried to every other program too, as the list of files
+    /// a file manager offers.
+    ///
+    /// A copy here is a copy everywhere: the letter goes in the message being
+    /// written in the browser, and the photo goes in the other window of this
+    /// program. What another program does with a cut is copy it, since only a
+    /// paste here knows to take the original away.
+    ///
+    /// Only over the desktop's own protocol, and with nothing said when it is
+    /// refused. The clipboard in this window works either way, so there is
+    /// nothing for the user to do about it, and a `wl-copy` started for every
+    /// `b` down a listing would be a process a keystroke.
+    ///
+    /// Files on a server have no name another program could open, so a carry
+    /// with any of those in it stays here.
+    fn mirror_clipboard(&mut self, now: Instant) {
+        self.clipboard_mirrored = false;
+        let local: Vec<PathBuf> = self
+            .clipboard
+            .paths
+            .iter()
+            .filter(|path| path.is_absolute())
+            .cloned()
+            .collect();
+        if local.is_empty() || local.len() < self.clipboard.len() {
+            return;
+        }
+        let list = crate::clipboard::uri_list(&local);
+        let mimes = vec![
+            "text/uri-list".to_string(),
+            crate::dnd::self_mime().to_string(),
+        ];
+        let taken = self
+            .data_device
+            .as_ref()
+            .is_some_and(|device| device.ready() && device.set_selection(mimes, list.into_bytes()));
+        if taken {
+            self.pending_copy.push_back(PendingCopy {
+                message: None,
+                mime: None,
+                bytes: Vec::new(),
+                asked: now,
+            });
+        }
+    }
+
+    /// The system clipboard has something new on it, or the window has the
+    /// focus again and is told what is there.
+    ///
+    /// The last copy wins, as it does everywhere else: files copied in another
+    /// program since ours were offered are what the next paste means, so what
+    /// is carried here is let go of. Our own offer comes back with our mark on
+    /// it. Text and pictures leave it alone, because copying a sentence
+    /// somewhere is not changing one's mind about which files to move.
+    fn clipboard_offered(&mut self, mimes: Vec<String>) {
+        let files = crate::clipboard::choose_offer(&mimes) == Some(crate::clipboard::Offer::Files);
+        self.clipboard_types = mimes;
+        self.clipboard_seen = true;
+        if files && self.clipboard_mirrored && !self.clipboard_is_ours() {
+            self.clipboard_mirrored = false;
+            self.clipboard.clear();
+            self.clamp_tray();
+        }
+    }
+
+    /// Whether what the system clipboard holds is this window's own offer.
+    fn clipboard_is_ours(&self) -> bool {
+        let mine = crate::dnd::self_mime();
+        self.clipboard_types.iter().any(|mime| mime == mine)
+    }
+
+    /// Whether a paste has anything to paste, for the menus to be grey or not
+    /// by: something carried here, or something another program copied. Before
+    /// the desktop has said what is on the clipboard it might have, and the
+    /// paste finds out ([`App::paste_system`]).
+    fn can_paste(&self) -> bool {
+        !self.clipboard.is_empty()
+            || !self.clipboard_seen
+            || (!self.clipboard_is_ours()
+                && crate::clipboard::choose_offer(&self.clipboard_types).is_some())
     }
 
     /// Put the selection down once a gesture has taken what it said to take:
@@ -7515,7 +7625,13 @@ impl App {
                     .and_then(|text| text.chars().next())
                     .and_then(Chord::from_char)
             });
-            let Some(chord) = chord else { continue };
+            let Some(chord) = chord else {
+                // `é` has no chord to its name, and is a letter all the same.
+                if let Some(text) = press.text.as_deref() {
+                    self.type_to_name(text, now);
+                }
+                continue;
+            };
             self.route_chord(chord, page, now);
         }
 
@@ -7577,6 +7693,11 @@ impl App {
         // pane-focus half away). Recomputed per keystroke rather than per
         // frame, because a keystroke can move the cursor onto a clip and the
         // *next* keystroke in the same frame has to see that.
+        if let Some(typed) = chord.typed() {
+            if self.type_to_name(typed.encode_utf8(&mut [0; 4]), now) {
+                return;
+            }
+        }
         let flags = WhenFlags {
             media_hovered: self.media_hovered(),
         };
@@ -9213,6 +9334,7 @@ impl App {
             )
         };
         self.toasts.notice(message, now);
+        self.mirror_clipboard(now);
         // Advance the cursor like `Space` does: `b b b` down a listing is the
         // gesture, and stopping to move the cursor between each would make it
         // six keystrokes instead of three.
@@ -10508,6 +10630,17 @@ impl App {
                 None
             }
             PromptKind::Create => self.create(&text, now).err(),
+            // A folder whatever is typed: a name that already ends in `/` is
+            // the same folder, and a blank one is refused by `create`.
+            PromptKind::NewFolder => {
+                let name = text.trim().trim_end_matches('/');
+                let name = if name.is_empty() {
+                    String::new()
+                } else {
+                    format!("{name}/")
+                };
+                self.create(&name, now).err()
+            }
             // A key that cannot be had is said in a toast and the field
             // stays as typed, as a refused save name is.
             PromptKind::Pin => {
@@ -11264,8 +11397,8 @@ impl App {
 
     /// Close the tab at `index` — a chip's `×`, or a middle click on it.
     ///
-    /// `Ctrl+c` for a tab that need not be the one on screen. Closing the one
-    /// on screen is exactly `Ctrl+c`, the quit on the last tab included. Any
+    /// `Ctrl+w` for a tab that need not be the one on screen. Closing the one
+    /// on screen is exactly `Ctrl+w`, the quit on the last tab included. Any
     /// other leaves the window showing what it was showing, so none of
     /// [`App::tab_changed`] applies: the player and the preview belong to the
     /// tab still on screen, and the watcher only ever follows that tab.
@@ -11464,6 +11597,41 @@ impl App {
         None
     }
 
+    /// The folder above, or the way out of the place on screen that is not a
+    /// folder: `←`, Backspace and the toolbar's arrow.
+    fn go_up(&mut self, now: Instant) {
+        // A search's hits are one level: `←` is back to the folder the
+        // search ran in, the cursor where it was (PLAN §7.2).
+        if self.tab().hits.is_some() {
+            self.leave_hits(now);
+            return;
+        }
+        // At a snapshot's root, `←` comes back to the live folder it
+        // is a copy of, not up into the folder that keeps snapshots.
+        if self.snapshot_leave(now) {
+            return;
+        }
+        // `←` on a remote service walks up the remote tree, and at the
+        // service root walks *out* — back to the local directory the
+        // session started in (`crate::remote::leave`).
+        if let Some(at) = self.remote_at() {
+            let origin = self.local_origin();
+            match crate::remote::leave(&at, &origin) {
+                crate::remote::Leave::Up(up) => self.enter_remote(up, now),
+                crate::remote::Leave::Out(home) => self.navigate(home, now),
+            }
+            return;
+        }
+        // The trash has no inside, so `←` is the only way out of it.
+        if let Some(origin) = self.tab().trash.as_ref().map(|v| v.origin.clone()) {
+            self.navigate(origin, now);
+            return;
+        }
+        if let Some(parent) = self.tab().cwd.path().parent().map(Path::to_path_buf) {
+            self.navigate(parent, now);
+        }
+    }
+
     fn run(&mut self, command: Command, page: usize, now: Instant) {
         use Command as C;
         // A command that shuffles the rows you are looking at gets a FLIP
@@ -11508,6 +11676,7 @@ impl App {
             }
 
             // ── Moving between directories ──────────────────────────────────
+            C::GoUp => self.go_up(now),
             C::Leave => {
                 // In a grid, `←` is "the previous tile" — the tiles are one
                 // sequence read like a page (PLAN §2, `grid::step`). It only
@@ -11519,36 +11688,7 @@ impl App {
                     self.apply_visual();
                     return;
                 }
-                // A search's hits are one level: `←` is back to the folder the
-                // search ran in, the cursor where it was (PLAN §7.2).
-                if self.tab().hits.is_some() {
-                    self.leave_hits(now);
-                    return;
-                }
-                // At a snapshot's root, `←` comes back to the live folder it
-                // is a copy of, not up into the folder that keeps snapshots.
-                if self.snapshot_leave(now) {
-                    return;
-                }
-                // `←` on a remote service walks up the remote tree, and at the
-                // service root walks *out* — back to the local directory the
-                // session started in (`crate::remote::leave`).
-                if let Some(at) = self.remote_at() {
-                    let origin = self.local_origin();
-                    match crate::remote::leave(&at, &origin) {
-                        crate::remote::Leave::Up(up) => self.enter_remote(up, now),
-                        crate::remote::Leave::Out(home) => self.navigate(home, now),
-                    }
-                    return;
-                }
-                // The trash has no inside, so `←` is the only way out of it.
-                if let Some(origin) = self.tab().trash.as_ref().map(|v| v.origin.clone()) {
-                    self.navigate(origin, now);
-                    return;
-                }
-                if let Some(parent) = self.tab().cwd.path().parent().map(Path::to_path_buf) {
-                    self.navigate(parent, now);
-                }
+                self.go_up(now);
             }
             C::EnterDirectory => {
                 // The mirror of `Leave` above: in a grid `→` is the next tile,
@@ -11892,7 +12032,7 @@ impl App {
                 if self.tabs.close_active() {
                     self.tab_changed(now);
                 } else {
-                    // The last tab: `Ctrl+c` is a quit, and a quit writes the
+                    // The last tab: `Ctrl+w` is a quit, and a quit writes the
                     // cwd-file (PLAN §4.1).
                     self.quit = Some(Quit::WriteCwd);
                 }
@@ -11994,6 +12134,13 @@ impl App {
             C::SymlinkRelative => self.link(Some(LinkKind::Relative), now),
             C::Hardlink => self.link(None, now),
             C::Create => self.open_prompt(PromptKind::Create),
+            C::NewFolder => self.open_prompt(PromptKind::NewFolder),
+            // The watcher keeps every folder on this disk current by itself.
+            // `F5` is for the ones it cannot: a network mount, a server, a
+            // drive whose changes nobody announces — and for a person who
+            // wants to be sure.
+            C::Refresh => self.refresh_all(now),
+            C::ToggleTypeToJump => self.toggle_type_to_jump(now),
             // `r` in the trash is the same verb as `Enter`: a restore *is* the
             // move back to the name it had, which is the closest thing to a
             // rename the view has.
@@ -14227,10 +14374,11 @@ impl App {
                     // Ctrl-click: this row alone, on or off, leaving the rest
                     // of the selection exactly as it is — or, in a one-file
                     // dialog, moving the one mark there (see `toggle_row`).
+                    self.take_clicked_row(index);
                     self.toggle_row(index);
                     self.dir().set_cursor(index);
                 } else {
-                    self.dir().set_cursor(index);
+                    self.point_at(index);
                     self.apply_visual();
                     if double {
                         // The second click *opens*, and opening is the openers
@@ -14530,6 +14678,7 @@ impl App {
                     .unwrap_or(egui::Rect::ZERO);
                 self.clipboard.remove(self.tray_first + index);
                 self.clamp_tray();
+                self.mirror_clipboard(now);
                 // A name gone from the list is not a scroll, however far the
                 // view moves for it ([`crate::scrollbar::Linger`]).
                 self.tray_bar = crate::scrollbar::Linger::default();
@@ -14556,6 +14705,60 @@ impl App {
                 .as_ref()
                 .and_then(|o| o.rect_of(control))
                 .unwrap_or(egui::Rect::ZERO),
+        }
+    }
+
+    /// The mouse has named one row, with no modifier: a plain click, or a
+    /// right click. The cursor goes to it, and a selection it is **not** part
+    /// of is put down — what every other list does, and what makes the verbs
+    /// that follow be about the row that was clicked.
+    ///
+    /// A row that *is* in the selection leaves it alone, because the press may
+    /// be the start of dragging all of it, or the menu about all of it. The
+    /// click that turns out to be only a click puts it down on the release
+    /// ([`PressStart::settles`]). While visual mode is on the selection is the
+    /// run's, and moving the cursor is how it is drawn, so nothing is put
+    /// down here.
+    ///
+    /// The keyboard's cursor never does this: `Space` down a list marks files
+    /// while the cursor keeps moving, and that has to keep working.
+    fn point_at(&mut self, index: usize) {
+        if self.visual.is_none() && !self.row_selected(index) {
+            self.dir().clear_selection();
+        }
+        self.dir().set_cursor(index);
+        self.clicked = self
+            .tab()
+            .cwd
+            .dir
+            .row(index)
+            .map(|entry| entry.path.clone());
+    }
+
+    /// Whether the list's row `index` is in the selection.
+    fn row_selected(&self, index: usize) -> bool {
+        let dir = &self.tab().cwd.dir;
+        dir.row(index)
+            .is_some_and(|entry| dir.is_selected(&entry.name))
+    }
+
+    /// `Ctrl`-click on `index`, before it is toggled: with nothing selected
+    /// yet, the row clicked just before it joins the selection first.
+    ///
+    /// The hand that clicked one file and then `Ctrl`-clicked another means
+    /// both. The first is only the cursor here, not a selected row, so without
+    /// this it would be left behind. Only a row the *mouse* put the cursor on:
+    /// where the keyboard left it says nothing about what is wanted.
+    fn take_clicked_row(&mut self, index: usize) {
+        let clicked = self.clicked.take();
+        if self.single_pick() || self.visual.is_some() {
+            return;
+        }
+        let dir = self.dir();
+        let cursor = dir.cursor();
+        let on_it = dir.cursor_entry().map(|entry| &entry.path) == clicked.as_ref();
+        if clicked.is_some() && on_it && cursor != index && dir.selected_count() == 0 {
+            dir.toggle_selected(cursor);
         }
     }
 
@@ -14691,8 +14894,10 @@ impl App {
             return;
         };
         // The menu is about the row it opened on, so the row becomes the
-        // cursor first — otherwise "Rename" would rename something else.
-        self.dir().set_cursor(index);
+        // cursor first — otherwise "Rename" would rename something else — and
+        // a selection it is not part of is put down, or "Move to trash" would
+        // be about files the hand is nowhere near.
+        self.point_at(index);
         self.apply_visual();
         self.open_menu(at);
     }
@@ -14702,6 +14907,7 @@ impl App {
     /// the folder. Built from the state it opens on, as the app menu is.
     fn open_folder_menu(&mut self, at: egui::Pos2) {
         let facts = menu::FolderFacts {
+            paste: self.can_paste(),
             clipboard: !self.clipboard.is_empty(),
             rows: !self.tab().cwd.dir.is_empty(),
             scale: self.scale_here(),
@@ -14745,7 +14951,7 @@ impl App {
             has_row: entry.is_some(),
             is_dir: entry.as_ref().is_some_and(|entry| entry.is_dir()),
             targets: self.targets().len(),
-            clipboard: !self.clipboard.is_empty(),
+            paste: self.can_paste(),
             trash: self.tab().trash.is_some(),
             trashed: self
                 .tab()
@@ -14829,6 +15035,7 @@ impl App {
             // `GotoPath`'s own refusal, in `run`.
             local: self.tab().virtual_kind().is_none_or(Virtual::real_rows),
             targets: self.targets().len(),
+            paste: self.can_paste(),
             clipboard: !self.clipboard.is_empty(),
             scale: self.scale_here(),
             hidden: self.mgr.show_hidden,
@@ -14837,6 +15044,7 @@ impl App {
             reverse: self.mgr.sort_reverse,
             parent_open: !self.dividers.collapsed(Side::Parent),
             preview_open: self.preview_open(),
+            type_to_jump: self.mgr.type_to_jump,
             appearance: self.theme_mode,
         };
         let mut items = menu::app_items(facts, self.type_items(), &self.keymap, |command| {
@@ -15095,11 +15303,6 @@ impl App {
             }
             A::FileType(index) => self.choose_type(index),
             A::AllFiles => self.set_showing(Showing::AllFiles),
-            // `a`'s prompt with the `/` that makes the name a folder already
-            // typed, and the caret before it: what is typed next is the name.
-            A::CreateFolder => {
-                self.open_prompt_with(PromptKind::Create, InputBuffer::new("/", 0));
-            }
             A::OpenWith(index) => {
                 let Some(entry) = self.tab().cwd.dir.cursor_entry().cloned() else {
                     return;
@@ -15555,6 +15758,12 @@ impl App {
             if self.single_pick() {
                 self.clicks.reset();
                 return;
+            }
+            // A plain band is a new selection. From the list's own empty space
+            // the press has put the old one down already; from the panes beside
+            // it, where a press alone says nothing about the list, this does.
+            if press.fresh {
+                self.dir().clear_selection();
             }
             self.band = Some(select::Band::new(press.at, press.list_scroll, now));
             // A band is not a click. The press that began it — a `Ctrl`-press
@@ -16535,8 +16744,7 @@ impl App {
                     self.targets.tick(None, None, now);
                 }
                 crate::platform::desktop::Event::Selection { mimes } => {
-                    self.clipboard_types = mimes;
-                    self.clipboard_seen = true;
+                    self.clipboard_offered(mimes);
                 }
                 crate::platform::desktop::Event::Copied { ok } => self.copy_answered(ok, now),
                 crate::platform::desktop::Event::Pasted { seq, bytes } => {
@@ -16604,6 +16812,7 @@ impl App {
     /// `pending_copy` entry nothing will ever pop, and a clipboard that has
     /// stopped working without saying so.
     fn clipboard_thread_gone(&mut self, now: Instant) {
+        self.clipboard_mirrored = false;
         let waiting = self.pending_copy.len()
             + usize::from(self.pending_paste.is_some())
             + usize::from(self.pending_text_paste.is_some());
@@ -16613,7 +16822,10 @@ impl App {
         log::info!("clipboard: the wayland thread stopped with {waiting} request(s) in flight");
         let stranded: Vec<PendingCopy> = self.pending_copy.drain(..).collect();
         for copy in stranded {
-            self.copy_via_wl_copy(copy.mime.as_deref(), &copy.bytes, &copy.message, now);
+            let Some(message) = copy.message else {
+                continue;
+            };
+            self.copy_via_wl_copy(copy.mime.as_deref(), &copy.bytes, &message, now);
         }
         if let Some(pending) = self.pending_paste.take() {
             self.paste_via_wl_paste(pending, now);
@@ -16647,7 +16859,7 @@ impl App {
             // Popped through the ordinary "the compositor said no" path, which
             // is what a silence of ten seconds amounts to: it falls back to
             // `wl-copy` and the user still gets their toast.
-            log::info!("clipboard: no answer to the copy in {CLIPBOARD_ANSWER:?}; trying wl-copy");
+            log::info!("clipboard: no answer to the copy in {CLIPBOARD_ANSWER:?}");
             self.copy_answered(false, now);
         }
         if self
@@ -16785,8 +16997,8 @@ impl App {
             }
             None => self.cwd(),
         };
-        let clip = Clipboard::yank(paths);
-        self.paste_into(&clip, dest, false, now);
+        // The trash among them, which files are not copied into.
+        self.drop_here(&paths, &dest, dnd::Verb::Copy, now);
     }
 
     /// Where an external drop at `at` lands.
@@ -16952,7 +17164,7 @@ impl App {
         });
         if taken {
             self.pending_copy.push_back(PendingCopy {
-                message,
+                message: Some(message),
                 mime: mime.map(str::to_string),
                 bytes: bytes.to_vec(),
                 asked: now,
@@ -17095,18 +17307,19 @@ impl App {
         let Some(pending) = self.pending_copy.pop_front() else {
             return;
         };
+        let Some(message) = pending.message else {
+            // The mirror of a `y`. The last one answered is the one being
+            // carried, unless it has been put down since.
+            self.clipboard_mirrored = ok && !self.clipboard.is_empty();
+            return;
+        };
         if ok {
             log::info!("clipboard: copied via wl_data_device");
-            self.toasts.notice(pending.message, now);
+            self.toasts.notice(message, now);
             return;
         }
         log::info!("clipboard: the compositor refused the selection; trying wl-copy");
-        self.copy_via_wl_copy(
-            pending.mime.as_deref(),
-            &pending.bytes,
-            &pending.message,
-            now,
-        );
+        self.copy_via_wl_copy(pending.mime.as_deref(), &pending.bytes, &message, now);
     }
 
     fn clip_failed(&mut self, error: crate::clipboard::ClipError, now: Instant) {
@@ -17164,19 +17377,21 @@ impl App {
 
     /// `p` with nothing yanked: whatever the *system* clipboard is holding.
     ///
-    /// **Precedence, stated once.** The internal clipboard always wins: `y`
-    /// then `p` must paste what `y` yanked, whatever some other application has
-    /// put on the system clipboard since. This is the fallback for the empty
-    /// case, which is also the case where the old behaviour was a notice saying
-    /// there was nothing to paste.
+    /// **Precedence, stated once.** What is carried here is pasted while there
+    /// is anything, and it is let go of when another program copies files
+    /// ([`App::clipboard_offered`]), so between the two the last copy is the
+    /// one pasted. Our own offer, still there after `X` or a cut that has been
+    /// pasted, is not something to paste.
     fn paste_system(&mut self, force: bool, now: Instant) {
         // The native path decides from the mirror and then *waits*: the read
         // is a pipe another application fills, and doing that here would park
         // the paint loop for as long as it felt like taking.
         let native = self.clipboard_seen && self.data_device.as_ref().is_some_and(|d| d.ready());
         if native {
-            let Some(offer) = crate::clipboard::choose_offer(&self.clipboard_types) else {
-                self.toasts.notice("Nothing yanked — y copies, x cuts", now);
+            let offer = crate::clipboard::choose_offer(&self.clipboard_types)
+                .filter(|_| !self.clipboard_is_ours());
+            let Some(offer) = offer else {
+                self.toasts.notice("Nothing copied yet", now);
                 return;
             };
             let mime = offer.mime().to_string();
@@ -18734,6 +18949,10 @@ impl App {
             Some((control, _)) => Some(control) == lit_half,
             None => false,
         };
+        // Asked before the click is answered, because a double click may answer
+        // it by going somewhere else ([`PressStart::settles`]).
+        let settles = matches!(over, Some((Control::Row(Column::List, index), _))
+            if self.row_selected(index));
         // The prompt's text is not a button, so it takes its press apart from
         // them: no ripple (a field acknowledges a click with the caret, which
         // is already under the pointer), and a click *count* rather than a
@@ -18836,11 +19055,15 @@ impl App {
         // of the bar's own drag, a menu's and the which-key card's as much
         // as a pane's.
         let on_bar = matches!(over, Some((Control::Bar(_), _)));
+        let fresh = !pointer.shift && !pointer.toggle && self.visual.is_none();
         if pointer.pressed && !dismissing && !scrubbing && (on_bar || (!menu_live && !on_which)) {
             let on_row = matches!(over, Some((Control::Row(Column::List, _), _)));
+            let settles = settles && fresh;
             self.press = pointer.at.map(|at| PressStart {
                 at,
                 on_row,
+                settles,
+                fresh,
                 // Read *now*, with the press, and never again: see the field.
                 band_on_row: on_row && (pointer.shift || pointer.toggle),
                 list_scroll: scroll_rows,
@@ -18878,6 +19101,15 @@ impl App {
                 },
                 dragging: false,
             });
+            // A plain press on the list's empty space puts the selection down,
+            // as it does on every desktop. On the press rather than the release,
+            // like every other click here.
+            let on_empty = self
+                .press
+                .is_some_and(|press| press.band_origin && layout.list.contains(press.at));
+            if fresh && on_empty {
+                self.dir().clear_selection();
+            }
         }
         // A divider let go keeps where it was left, and the state file hears
         // about it. Also when the button is simply no longer down — a release
@@ -18917,6 +19149,10 @@ impl App {
             // …but *not* the file drag: `tick_drag` reads the release as the
             // drop, and clearing the press here only stops the gesture
             // re-arming.
+            let settled = self.press.is_some_and(|p| p.settles && !p.dragging);
+            if settled && self.visual.is_none() {
+                self.dir().clear_selection();
+            }
             self.press = None;
             // The band commits as it goes, so releasing is only letting go.
             self.band = None;
@@ -21106,7 +21342,6 @@ fn menu_command(action: menu::Action) -> Option<Command> {
         A::Properties => C::Spot,
         A::Purge => C::DeletePermanently,
         // A folder is made by the same `Create` a file is, behind its gates.
-        A::CreateFolder => C::Create,
         // Pinning a row's folder is refused where pinning this one is: an
         // archive's folder is not somewhere to come back to.
         A::PinRow => C::PinToggle,
@@ -21191,6 +21426,7 @@ fn inert_in_trash(command: Command) -> bool {
             // something that has happened.
             | C::Trash
             | C::Create
+            | C::NewFolder
             | C::RenameEmptyStem
             | C::Shell
             | C::ShellBlock
@@ -23227,7 +23463,6 @@ mod tests {
         assert_eq!(menu_command(A::Rename), Some(C::Rename));
         assert_eq!(menu_command(A::Trash), Some(C::Trash));
         // The folder menu's New folder… is `a`, and is refused where `a` is.
-        assert_eq!(menu_command(A::CreateFolder), Some(C::Create));
         // The two rows that are not verbs the keymap has: the trash view gates
         // them itself, and mapping them to something they are not would be the
         // very drift this function exists to stop.
@@ -24329,7 +24564,7 @@ mod tests {
     }
 
     /// A right click on the list's empty space is about the folder: its menu
-    /// starts with New file…, greys Paste with nothing to paste, and leaves
+    /// starts with New folder…, greys Paste with nothing to paste, and leaves
     /// the cursor where the keyboard put it. A right click on a row is still
     /// about the row: Open first, and the row under the cursor.
     #[test]
@@ -24339,14 +24574,16 @@ mod tests {
         run_frame(&mut app, &ctx, Vec::new());
         app.dir().set_cursor(2);
         assert!(app.clipboard.is_empty());
+        // Nothing on the desktop's clipboard either.
+        app.clipboard_offered(Vec::new());
 
         let below = row_rect(&app, 2).center_bottom() + egui::vec2(0.0, 40.0);
         assert!(layout_of(&app).list.contains(below), "no empty space below");
         right_click_at(&mut app, &ctx, below);
         assert_eq!(live_menu(&app), Some(menu::Kind::Context));
         let items = &app.menu.as_ref().expect("up").items;
-        assert_eq!(items[0].label, "New file…");
-        assert_eq!(items[0].action, menu::Action::Run(Command::Create));
+        assert_eq!(items[0].label, "New folder…");
+        assert_eq!(items[0].action, menu::Action::Run(Command::NewFolder));
         let paste = items.iter().find(|i| i.label == "Paste").expect("Paste");
         assert!(!paste.enabled, "Paste is live with nothing to paste");
         assert_eq!(app.tab().cwd.dir.cursor(), 2, "the cursor moved");
@@ -24362,18 +24599,17 @@ mod tests {
         assert_eq!(app.tab().cwd.dir.cursor(), 0, "the row is the cursor");
     }
 
-    /// New folder… is `a`'s prompt with the `/` already typed and the caret
-    /// before it: a name and `Enter` make a folder.
+    /// New folder… asks for a name and nothing else: no `/` to know about,
+    /// and one typed anyway is no trouble.
     #[test]
-    fn new_folder_types_the_slash_for_you() {
+    fn new_folder_makes_a_folder_of_any_name() {
         let mut app = Fixture::new("menu-new-folder", &["a.txt"]);
         let ctx = egui::Context::default();
         run_frame(&mut app, &ctx, Vec::new());
-        app.menu_action(menu::Action::CreateFolder, 10, Instant::now());
+        app.run(Command::NewFolder, 10, Instant::now());
         let prompt = app.prompt.as_ref().expect("a prompt");
-        assert_eq!(prompt.kind, PromptKind::Create);
-        assert_eq!(prompt.buffer.text(), "/");
-        assert_eq!(prompt.buffer.cursor(), 0);
+        assert_eq!(prompt.kind, PromptKind::NewFolder);
+        assert_eq!(prompt.buffer.text(), "");
 
         app.prompt_text("docs");
         press_key(&mut app, &ctx, Key::Enter);
@@ -24414,7 +24650,9 @@ mod tests {
         assert_eq!(empty.action, menu::Action::EmptyTrash);
         assert!(empty.enabled, "there are two items to empty");
         assert!(
-            items.iter().all(|i| i.action != menu::Action::CreateFolder),
+            items
+                .iter()
+                .all(|i| i.action != menu::Action::Run(Command::NewFolder)),
             "the folder menu opened in the trash"
         );
         assert_eq!(app.tab().cwd.dir.cursor(), 1, "the cursor moved");
@@ -24459,6 +24697,7 @@ mod tests {
     fn the_app_menu_reads_the_state_it_opens_on() {
         let mut app = Fixture::new("menu-state", &["a.txt", "b.txt"]);
         let ctx = egui::Context::default();
+        app.clipboard_offered(Vec::new());
         run_frame(&mut app, &ctx, Vec::new());
         // `, S` switches the linemode to size, so the linemode comes after.
         app.run(Command::SortSizeReverse, 10, Instant::now());
@@ -24590,8 +24829,8 @@ mod tests {
         assert_eq!(
             rows,
             [
-                ("New file…", true),
                 ("New folder…", true),
+                ("New file…", true),
                 ("Open terminal here", true),
                 ("Paste", true),
                 ("Sync here…", true),
@@ -27430,7 +27669,7 @@ mod tests {
     /// A press on a chip's `×` closes that tab — not the one on screen, which
     /// stays on screen — and picks nothing up: pulled away with the button
     /// still down, it neither carries a chip nor detaches one. The `×` on the
-    /// tab on screen is `Ctrl+c`, and the tab beside it takes over.
+    /// tab on screen is `Ctrl+w`, and the tab beside it takes over.
     #[test]
     fn a_press_on_a_chip_s_close_closes_that_tab_and_picks_nothing_up() {
         let ctx = egui::Context::default();

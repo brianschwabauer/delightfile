@@ -1,7 +1,7 @@
 //! The shipped keymap — PLAN §4.1–4.3.
 //!
 //! **Defaults ARE Brian's yazi config** (PLAN §3), so this table is his
-//! `~/.config/yazi/keymap.toml` ported binding-for-binding, with the three
+//! `~/.config/yazi/keymap.toml` ported binding-for-binding, with the four
 //! changes the plan calls for:
 //!
 //! 1. `hjkl` navigation is gone (PLAN's opening paragraph). Arrows move the
@@ -12,6 +12,12 @@
 //!    swaps stay on `{`/`}` (PLAN §2).
 //! 3. Four commands yazi did not have: `u` undo and `U` redo (PLAN §5),
 //!    `Ctrl+p` command palette (§4.4), and a `Ctrl+n` new window (§2).
+//!
+//! 4. The keys every other program has for what a file manager does, beside
+//!    yazi's letters: `Ctrl+c`/`x`/`v`/`z`/`f`/`w`, `Delete`, `F2`, `F5`,
+//!    `Backspace`, `Home` and `End`. Three of them were yazi's for something
+//!    else: `Ctrl+c` closed the tab (`Ctrl+w` does), `Ctrl+f` paged down
+//!    (`PgDn` does) and `Ctrl+Shift+z` undid (it redoes, as everywhere).
 //!
 //! **Row order is the which-key order** (PLAN §4), so the `g`, `m`, `c` and `,`
 //! chords are grouped the way a person would want to read them, not sorted.
@@ -70,7 +76,6 @@ pub(super) fn build() -> Registry {
         // The key that opens a program's menu in GTK, Qt and Windows alike —
         // and one no file-manager habit has a claim on.
         (Global, "f10",          C::AppMenu,        "Open the app menu",     Always),
-        (Global, "ctrl+shift+z", C::Undo,           "Undo last operation",   Always),
 
         // ── Transport, on the hovered media file, from anywhere (§4.3) ──────
         // Reserved keys, so Global is the only context they may live in — and
@@ -124,7 +129,9 @@ pub(super) fn build() -> Registry {
         // ── Files: quitting ─────────────────────────────────────────────────
         (Files, "q",      C::Quit,          "Quit",                                 Always),
         (Files, "Q",      C::QuitNoCwdFile, "Quit without writing cwd-file",        Always),
-        (Files, "ctrl+c", C::CloseTab,      "Close tab, or quit if it is the last", Always),
+        // Not `Ctrl+c`, which was yazi's: a hand that means "copy" and closes
+        // the window instead has lost its place for the oldest habit there is.
+        (Files, "ctrl+w", C::CloseTab,      "Close tab, or quit if it is the last", Always),
 
         // ── Files: the cursor ───────────────────────────────────────────────
         (Files, "up",             C::CursorUp,       "Previous file",                     Always),
@@ -132,34 +139,40 @@ pub(super) fn build() -> Registry {
         (Files, "ctrl+u",         C::HalfPageUp,     "Half page up",                      Always),
         (Files, "ctrl+d",         C::HalfPageDown,   "Half page down",                    Always),
         (Files, "ctrl+b",         C::PageUp,         "Page up",                           Always),
-        (Files, "ctrl+f",         C::PageDown,       "Page down",                         Always),
+        // `Ctrl+f` was the other half of this pair. It is "find" in every other
+        // program, and `PgDn` was always the key for the page.
         (Files, "pageup",         C::PageUp,         "Page up",                           Always),
         (Files, "pagedown",       C::PageDown,       "Page down",                         Always),
         (Files, "shift+pageup",   C::HalfPageUp,     "Half page up",                      Always),
         (Files, "shift+pagedown", C::HalfPageDown,   "Half page down",                    Always),
         (Files, "g g",            C::CursorTop,      "Go to top",                         Always),
         (Files, "G",              C::CursorBottom,   "Go to bottom",                      Always),
-        (Files, "left",           C::Leave,          "Back to the parent directory",      Always),
+        (Files, "home",           C::CursorTop,      "Go to top",                         Always),
+        (Files, "end",            C::CursorBottom,   "Go to bottom",                      Always),
+        (Files, "left",           C::Leave,          "Up to the parent folder",           Always),
+        (Files, "alt+up",         C::GoUp,           "Up to the parent folder",           Always),
+        (Files, "backspace",      C::GoUp,           "Up to the parent folder",           Always),
         // `→` enters a directory (and an archive, §7.3). On a plain file there
         // is nothing to the right to go into, so it does nothing at all.
-        (Files, "right",          C::EnterDirectory, "Enter directory",                   Always),
-        (Files, "alt+left",       C::HistoryBack,    "Back to previous directory",        Always),
-        (Files, "alt+right",      C::HistoryForward, "Forward to next directory",         Always),
+        (Files, "right",          C::EnterDirectory, "Open the folder",                   Always),
+        (Files, "alt+left",       C::HistoryBack,    "Back to the previous folder",       Always),
+        (Files, "alt+right",      C::HistoryForward, "Forward to the next folder",        Always),
         // No yazi ancestor. `Ctrl+l` is the location bar in every browser and
         // in the GTK and KDE file dialogs, so it is the key a hand already
         // reaches for when it wants to type where to go.
         (Files, "ctrl+l",         C::GotoPath,       "Type a path to go to",              Always),
+        (Files, "f5",             C::Refresh,        "Read this folder again",            Always),
 
         // ── Files: selection ────────────────────────────────────────────────
         (Files, "space",  C::ToggleSelect,    "Toggle selection and advance", Always),
         (Files, "ctrl+a", C::SelectAll,       "Select all files",             Always),
         (Files, "ctrl+r", C::InvertSelection, "Invert the selection",         Always),
-        (Files, "v",      C::VisualMode,      "Visual (selection) mode",      Always),
-        (Files, "V",      C::VisualUnset,     "Visual (unset) mode",          Always),
+        (Files, "v",      C::VisualMode,      "Select as the cursor moves",   Always),
+        (Files, "V",      C::VisualUnset,     "Unselect as the cursor moves", Always),
         // yazi parity: nudge the preview without leaving the list.
         (Files, "K",      C::SeekPreviewUp,   "Seek preview up 5",            Always),
         (Files, "J",      C::SeekPreviewDown, "Seek preview down 5",          Always),
-        (Files, "tab",    C::Spot,            "Spot the hovered file",        Always),
+        (Files, "tab",    C::Spot,            "File info",                    Always),
         // No yazi ancestor: grid view is delightfile's own. ctrl+g is free in
         // yazi's mgr table, and g alone is the goto prefix — close cousins.
         (Files, "ctrl+g", C::ToggleView,      "Toggle list / grid view",      Always),
@@ -194,23 +207,32 @@ pub(super) fn build() -> Registry {
         (Files, "alt+enter",   C::Reveal,          "Go to this file's folder", Always),
 
         // ── Files: the clipboard and the file operations (§5) ────────────────
-        (Files, "y",      C::Yank,              "Yank (copy)",                         Always),
-        (Files, "x",      C::YankCut,           "Yank (cut)",                          Always),
+        // The letters are yazi's. The `Ctrl` keys beside them are everybody
+        // else's, and do the same things.
+        (Files, "y",      C::Yank,              "Copy",                                Always),
+        (Files, "ctrl+c", C::Yank,              "Copy",                                Always),
+        (Files, "x",      C::YankCut,           "Cut",                                 Always),
+        (Files, "ctrl+x", C::YankCut,           "Cut",                                 Always),
         (Files, "p",      C::Paste,             "Paste",                               Always),
+        (Files, "ctrl+v", C::Paste,             "Paste",                               Always),
         (Files, "P",      C::PasteForce,        "Paste, overwriting",                  Always),
-        (Files, "alt+p",  C::PasteSync,         "Sync what is yanked into this folder", Always),
-        (Files, "Y",      C::CopyToClipboard,   "Copy to the system clipboard",        Always),
-        (Files, "X",      C::Unyank,            "Cancel the yank",                     Always),
+        (Files, "alt+p",  C::PasteSync,         "Sync what was copied into this folder", Always),
+        (Files, "Y",      C::CopyToClipboard,   "Copy what is in the file",            Always),
+        (Files, "X",      C::Unyank,            "Forget what was copied",              Always),
         // No symlink or hardlink row. `-`/`_`/`Ctrl+-` were yazi's, and all
         // three are worth more as the view-scale ladder and the preview's zoom
         // than as an operation somebody performs deliberately once a month.
         // `symlink-absolute`, `symlink-relative` and `hardlink` are still
         // commands — a `keymap.toml` line puts any of them on any key.
-        (Files, "d",      C::Trash,             "Trash",                               Always),
+        (Files, "d",      C::Trash,             "Move to trash",                       Always),
+        (Files, "delete", C::Trash,             "Move to trash",                       Always),
         (Files, "D",      C::DeletePermanently, "Delete permanently",                  Always),
-        (Files, "a",      C::Create,            "Create (trailing / for a directory)", Always),
+        (Files, "shift+delete", C::DeletePermanently, "Delete permanently",            Always),
+        (Files, "a",      C::Create,            "New file, or a folder with / at the end", Always),
+        (Files, "ctrl+shift+n", C::NewFolder,   "New folder",                          Always),
         (Files, "r",      C::Rename,            "Rename",                              Always),
-        (Files, "R",      C::RenameEmptyStem,   "Rename with an empty stem",           Always),
+        (Files, "f2",     C::Rename,            "Rename",                              Always),
+        (Files, "R",      C::RenameEmptyStem,   "Rename, keeping the extension",       Always),
         // `T` for tags, beside `t` for a tab: yazi leaves it free, and the
         // shifted letter is the one a less frequent verb gets here (`D`, `R`).
         (Files, "T",      C::Tag,               "Tags…",                               Always),
@@ -219,14 +241,17 @@ pub(super) fn build() -> Registry {
         // No yazi ancestor: yazi *is* the terminal. `t` is a new tab, so the
         // terminal is its Ctrl, which no other table in Files claims.
         (Files, "ctrl+t", C::TerminalHere,      "Open a terminal here",                Always),
-        (Files, "u",      C::Undo,              "Undo last operation",                 Always),
+        (Files, "u",      C::Undo,              "Undo",                                Always),
+        (Files, "ctrl+z", C::Undo,              "Undo",                                Always),
         (Files, "U",      C::Redo,              "Redo",                                Always),
+        (Files, "ctrl+shift+z", C::Redo,        "Redo",                                Always),
+        (Files, "ctrl+y", C::Redo,              "Redo",                                Always),
         (Files, "w",      C::TasksShow,         "Task manager",                        Always),
         // Still `mount-manager` by id, so a keymap that names it keeps working;
         // what it opens is every place that is not this folder, drives first.
         (Files, "M",      C::MountManager,      "Places: drives, phones, network and pins", Always),
-        (Files, "b",      C::YankToggle,        "Add to the yank, or take back out",   Always),
-        (Files, "B",      C::YankShow,          "Show what is yanked",                 Always),
+        (Files, "b",      C::YankToggle,        "Add to what is copied, or take back out", Always),
+        (Files, "B",      C::YankShow,          "Show what is copied",                 Always),
         (Files, "e",      C::ArchiveExtractHere,      "Extract here",                  Always),
         (Files, "E",      C::ArchiveExtractSubfolder, "Extract to folder",             Always),
         (Files, "A",      C::ArchiveCreate,           "Archive the selection",         Always),
@@ -235,22 +260,23 @@ pub(super) fn build() -> Registry {
         (Files, "C",      C::Permissions,             "Permissions…",                  Always),
 
         // ── Files: what is shown ────────────────────────────────────────────
-        (Files, ".",   C::ToggleHidden,        "Toggle hidden files",   Always),
-        (Files, "m s", C::LinemodeSize,        "Linemode: size",        Always),
-        (Files, "m p", C::LinemodePermissions, "Linemode: permissions", Always),
-        (Files, "m b", C::LinemodeBtime,       "Linemode: created",     Always),
-        (Files, "m m", C::LinemodeMtime,       "Linemode: modified",    Always),
-        (Files, "m o", C::LinemodeOwner,       "Linemode: owner",       Always),
-        (Files, "m t", C::LinemodeTags,        "Linemode: tags",        Always),
-        (Files, "m n", C::LinemodeNone,        "Linemode: none",        Always),
+        (Files, ".",      C::ToggleHidden,     "Show or hide hidden files", Always),
+        (Files, "ctrl+h", C::ToggleHidden,     "Show or hide hidden files", Always),
+        (Files, "m s", C::LinemodeSize,        "Show sizes", Always),
+        (Files, "m p", C::LinemodePermissions, "Show permissions", Always),
+        (Files, "m b", C::LinemodeBtime,       "Show dates created", Always),
+        (Files, "m m", C::LinemodeMtime,       "Show dates modified", Always),
+        (Files, "m o", C::LinemodeOwner,       "Show owners", Always),
+        (Files, "m t", C::LinemodeTags,        "Show tags", Always),
+        (Files, "m n", C::LinemodeNone,        "Show names only", Always),
         (Files, "m u", C::DiskUsage,           "Show disk usage",       Always),
 
         // ── Files: copy the path, four ways, and the contents ───────────────
         (Files, "c c", C::CopyPath,     "Copy the file path",                      Always),
-        (Files, "c d", C::CopyDirname,  "Copy the directory path",                 Always),
+        (Files, "c d", C::CopyDirname,  "Copy the folder's path",                 Always),
         (Files, "c f", C::CopyFilename, "Copy the filename",                       Always),
         (Files, "c n", C::CopyStem,     "Copy the filename without extension",     Always),
-        (Files, "c t", C::CopyFileText, "Copy the text contents (yank if binary)", Always),
+        (Files, "c t", C::CopyFileText, "Copy the text in the file", Always),
 
         // ── Files: filter, find, search, jump ───────────────────────────────
         (Files, "f",      C::Filter,        "Filter this folder, hide the rest", Always),
@@ -263,10 +289,11 @@ pub(super) fn build() -> Registry {
         (Files, "n",      C::FindArrowNext, "Next match",                        Always),
         (Files, "N",      C::FindArrowPrev, "Previous match",                    Always),
         (Files, "s",      C::SearchName,    "Search everywhere by name",         Always),
+        (Files, "ctrl+f", C::SearchName,    "Search everywhere by name",         Always),
         (Files, "S",      C::SearchContent, "Search everywhere inside files",    Always),
         (Files, "ctrl+s", C::CancelSearch,  "Cancel the search",                 Always),
-        (Files, "z",      C::FuzzyJump,     "Jump to a file or directory",       Always),
-        (Files, "Z",      C::ZoxideJump,    "Jump by frecency (zoxide)",         Always),
+        (Files, "z",      C::FuzzyJump,     "Jump to a file or folder",       Always),
+        (Files, "Z",      C::ZoxideJump,    "Jump to a folder you use often",         Always),
 
         // ── Files: sort. The time and size sorts also switch the linemode, as
         // in the yazi config this is ported from — the column you just sorted
@@ -288,12 +315,12 @@ pub(super) fn build() -> Registry {
         // ── Files: the goto chords that are not bookmarks. The bookmark rows
         // (`g h`, `g w`, …) are registered from the config table below, so the
         // paths stay editable in one place (PLAN §3).
-        (Files, "g r",     C::GotoGitRoot,     "Go to the git root",           Always),
-        (Files, "g space", C::GotoInteractive, "Jump interactively",           Always),
+        (Files, "g r",     C::GotoGitRoot,     "Go to the top of the git project",           Always),
+        (Files, "g space", C::GotoInteractive, "Choose a place to go to",           Always),
         // `b` for bookmark. A `[goto]` row that takes `b` wins it, and this one
         // is left without a key (see `Registry::apply_bookmarks`).
         (Files, "g b",     C::PinToggle,       "Pin this folder, or unpin it", Always),
-        (Files, "g f",     C::FollowSymlink,   "Follow the hovered symlink",   Always),
+        (Files, "g f",     C::FollowSymlink,   "Go to what this link points to",   Always),
         // yazi binds `g t` to `/tmp`; PLAN §4.1 dropped that row, so the slot is
         // free and the trash — which PLAN §7.4 wants a virtual location for —
         // takes it. `t` for trash, one key from a list, next to the other places.
@@ -332,7 +359,8 @@ pub(super) fn build() -> Registry {
         // does move an editing key — and a chord with no row here falls back to
         // [`crate::input::InputBuffer::binding`], which is where the readline
         // vocabulary and "a printable key is text" live.
-        (Input, "ctrl+c",      C::OverlayClose,          "Cancel input",                       Always),
+        // Copy, as a hand that has just selected a name means it. `Esc` cancels.
+        (Input, "ctrl+c",      C::InputCopy,             "Copy",                               Always),
         (Input, "enter",       C::OverlaySubmit,         "Submit",                             Always),
         (Input, "esc",         C::Escape,                "Cancel",                             Always),
         (Input, "left",        C::InputMoveLeft,         "Back a character",                   Always),
@@ -439,9 +467,9 @@ pub(super) fn build() -> Registry {
         (Tasks, "x",      C::TaskCancel,   "Cancel the task",        Always),
 
         // ── Spot (`Tab`) ────────────────────────────────────────────────────
-        (Spot, "esc",    C::OverlayClose,  "Close the spot panel",       Always),
-        (Spot, "ctrl+c", C::OverlayClose,  "Close the spot panel",       Always),
-        (Spot, "tab",    C::OverlayClose,  "Close the spot panel",       Always),
+        (Spot, "esc",    C::OverlayClose,  "Close file info",            Always),
+        (Spot, "ctrl+c", C::OverlayClose,  "Close file info",            Always),
+        (Spot, "tab",    C::OverlayClose,  "Close file info",            Always),
         (Spot, "up",     C::OverlayPrev,   "Previous line",              Always),
         (Spot, "down",   C::OverlayNext,   "Next line",                  Always),
         (Spot, "left",   C::SpotSwipePrev, "Swipe to the previous file", Always),

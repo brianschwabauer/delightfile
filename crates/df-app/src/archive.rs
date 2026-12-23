@@ -490,6 +490,7 @@ pub fn inert_in_archive(command: df_core::keymap::Command) -> bool {
             | C::Trash
             | C::DeletePermanently
             | C::Create
+            | C::NewFolder
             | C::Rename
             | C::RenameEmptyStem
             | C::Shell
@@ -1005,6 +1006,7 @@ mod tests {
             C::Open,
             C::EnterDirectory,
             C::Leave,
+            C::GoUp,
             C::CursorDown,
             C::ToggleSelect,
             C::SortSize,

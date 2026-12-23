@@ -159,11 +159,6 @@ pub enum Action {
     FileType(usize),
     /// …or every file, whatever the dialog's filters say.
     AllFiles,
-    /// The folder menu's "New folder…": the `Create:` prompt `a` opens, with
-    /// the trailing `/` that makes the name a folder already typed and the
-    /// caret in front of it. Not a [`Command`]: the keyboard's way to a folder
-    /// is `a` and a name ending in `/`, which has no command of its own.
-    CreateFolder,
     /// A row that does nothing itself: the app menu's parents — "Go", "Find",
     /// "Edit", "View", "Sort" and "File type" — which are only the lists they
     /// fly out, and "Reverse" while the sort has no direction to reverse.
@@ -257,14 +252,10 @@ pub struct Facts {
     /// How many files an operation would act on: the selection, or the cursor
     /// row.
     pub targets: usize,
-    /// Is there anything on the internal clipboard?
-    ///
-    /// **Only the internal one.** `p` also falls back to the *system*
-    /// clipboard (PLAN §7.4), but finding out what that is holding means
-    /// shelling out to `wl-paste`, and doing that on every right-click would
-    /// put a process spawn in the path of opening a menu. So the row reports
-    /// what this program is carrying, and the fallback is a thing `p` does.
-    pub clipboard: bool,
+    /// Would a paste put anything down: what is carried here, or what another
+    /// program copied? The desktop says what its clipboard holds as it
+    /// changes, so asking costs nothing ([`crate::app::App`]'s `can_paste`).
+    pub paste: bool,
     /// Whether the cursor row is an archive something on this machine can
     /// extract (PLAN §7.3) — by the reader here, or by 7-Zip or `bsdtar`.
     ///
@@ -332,7 +323,7 @@ pub fn items(facts: Facts, openers: &[String]) -> Vec<Item> {
         .with_submenu(open_with),
         Item::new("Copy", "y", Action::Yank, acts).after_gap(),
         Item::new("Cut", "x", Action::Cut, acts),
-        Item::new("Paste", "p", Action::Paste, facts.clipboard),
+        Item::new("Paste", "p", Action::Paste, facts.paste),
         Item::new("Rename", "r", Action::Rename, facts.has_row),
         // Greyed by the app where the gate would refuse it — an archive, a
         // cloud remote — as the pin row is: whether it can act is a question
@@ -449,8 +440,9 @@ pub struct AppFacts {
     /// How many files an operation would act on: the selection, or the cursor
     /// row.
     pub targets: usize,
-    /// Is there anything on the internal clipboard? The same question, and the
-    /// same deliberately narrow answer, as [`Facts::clipboard`].
+    /// The same question [`Facts::paste`] answers.
+    pub paste: bool,
+    /// Is anything carried here, for "Sync here", which takes only that?
     pub clipboard: bool,
     /// Where this directory is on the view-scale ladder (PLAN §4.1).
     pub scale: ViewScale,
@@ -461,6 +453,9 @@ pub struct AppFacts {
     /// Whether the parent and the preview are open, for View's two ticks.
     pub parent_open: bool,
     pub preview_open: bool,
+    /// Whether the left pane shows the places rather than the parent folder.
+    /// Whether letters typed into the list jump to a name.
+    pub type_to_jump: bool,
     /// Which side this session asked for, for Appearance's radios: the
     /// session's own `theme-*` choice, or `[flavor] mode` until it has made
     /// one.
@@ -675,6 +670,9 @@ pub fn app_items(
         run("Search everywhere by name…", C::SearchName, true),
         run("Search everywhere inside files…", C::SearchContent, true),
         run("Filter this folder…", C::Filter, true),
+        run("Typing jumps to a name", C::ToggleTypeToJump, true)
+            .check(facts.type_to_jump)
+            .after_gap(),
     ];
     let edit = vec![
         run("Undo", C::Undo, true),
@@ -684,12 +682,13 @@ pub fn app_items(
         run("Invert selection", C::InvertSelection, true),
         run("Copy", C::Yank, acts).after_gap(),
         run("Cut", C::YankCut, acts),
-        run("Paste", C::Paste, facts.clipboard),
+        run("Paste", C::Paste, facts.paste),
         run("Sync here…", C::PasteSync, facts.clipboard),
         run("Rename", C::Rename, acts),
         run("Permissions…", C::Permissions, acts),
         run("Tags…", C::Tag, acts),
-        run("New file or folder…", C::Create, true),
+        run("New folder…", C::NewFolder, true).after_gap(),
+        run("New file…", C::Create, true),
         run("Move to trash", C::Trash, acts),
         run("Compress…", C::ArchiveCreate, acts),
         // The `print` opener's door for the selection, unbound by default;
@@ -739,8 +738,9 @@ pub fn app_items(
 /// a row in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FolderFacts {
-    /// Is there anything on the internal clipboard? The same question, and the
-    /// same deliberately narrow answer, as [`Facts::clipboard`].
+    /// The same question [`Facts::paste`] answers.
+    pub paste: bool,
+    /// Is anything carried here, for "Sync here", which takes only that?
     pub clipboard: bool,
     /// Does the listing have any rows, for "Select all" to select?
     pub rows: bool,
@@ -768,11 +768,8 @@ pub fn folder_items(
     };
     let key = |command: Command| keymap.binding_label(command).unwrap_or_default();
     vec![
+        run("New folder…", C::NewFolder, true),
         run("New file…", C::Create, true),
-        // No key of its own: the keyboard's folder is `a` and a name ending
-        // in `/`, and drawing `a` here would teach it as a key that makes a
-        // folder, which on its own it does not.
-        Item::new("New folder…", "", Action::CreateFolder, !refused(C::Create)),
         // A group of its own: it makes nothing here and puts nothing down,
         // it leaves the window for a shell in the folder.
         run("Open terminal here", C::TerminalHere, true).after_gap(),
@@ -780,7 +777,7 @@ pub fn folder_items(
             "Paste",
             &key(C::Paste),
             Action::Paste,
-            facts.clipboard && !refused(C::Paste),
+            facts.paste && !refused(C::Paste),
         )
         .after_gap(),
         run("Sync here…", C::PasteSync, facts.clipboard),
@@ -1834,6 +1831,7 @@ mod tests {
     const CTRL_T: &str = if MAC { "⌘t" } else { "Ctrl+t" };
     const CTRL_N: &str = if MAC { "⌘n" } else { "Ctrl+n" };
     const CTRL_P: &str = if MAC { "⌘p" } else { "Ctrl+p" };
+    const CTRL_SHIFT_N: &str = if MAC { "⇧⌘n" } else { "Ctrl+Shift+n" };
     const CTRL_A: &str = if MAC { "⌘a" } else { "Ctrl+a" };
     const CTRL_R: &str = if MAC { "⌘r" } else { "Ctrl+r" };
     const ALT_P: &str = if MAC { "⌥p" } else { "Alt+p" };
@@ -1845,7 +1843,7 @@ mod tests {
             has_row: true,
             is_dir: false,
             targets: 1,
-            clipboard: true,
+            paste: true,
             archive: false,
             archives: 0,
             trash: false,
@@ -1959,7 +1957,7 @@ mod tests {
             has_row: false,
             is_dir: false,
             targets: 0,
-            clipboard: true,
+            paste: true,
             archive: false,
             archives: 0,
             trash: false,
@@ -1972,7 +1970,7 @@ mod tests {
         assert_eq!(enabled(empty, &[], Action::Properties), Some(false));
         // An empty clipboard greys exactly one row.
         let nothing_yanked = Facts {
-            clipboard: false,
+            paste: false,
             ..facts()
         };
         assert_eq!(
@@ -2284,7 +2282,7 @@ mod tests {
             has_row: false,
             is_dir: false,
             targets: 0,
-            clipboard: true,
+            paste: true,
             archive: false,
             archives: 0,
             trash: false,
@@ -2731,6 +2729,7 @@ mod tests {
             picker: false,
             local: true,
             targets: 1,
+            paste: true,
             clipboard: true,
             scale: ViewScale::Compact,
             hidden: false,
@@ -2739,6 +2738,7 @@ mod tests {
             reverse: false,
             parent_open: true,
             preview_open: true,
+            type_to_jump: false,
             appearance: ThemeMode::Auto,
         }
     }
@@ -2874,6 +2874,7 @@ mod tests {
                 ("Search everywhere by name…", "s", false),
                 ("Search everywhere inside files…", "S", false),
                 ("Filter this folder…", "f", false),
+                ("Typing jumps to a name", "", true),
             ]
         );
         assert_eq!(
@@ -2891,7 +2892,8 @@ mod tests {
                 ("Rename", "r", false),
                 ("Permissions…", "C", false),
                 ("Tags…", "T", false),
-                ("New file or folder…", "a", false),
+                ("New folder…", CTRL_SHIFT_N, true),
+                ("New file…", "a", false),
                 ("Move to trash", "d", false),
                 ("Compress…", "A", false),
                 ("Print…", "", false),
@@ -2914,7 +2916,8 @@ mod tests {
         assert_eq!(command("Copy"), C::Yank);
         assert_eq!(command("Cut"), C::YankCut);
         assert_eq!(command("Sync here…"), C::PasteSync);
-        assert_eq!(command("New file or folder…"), C::Create);
+        assert_eq!(command("New folder…"), C::NewFolder);
+        assert_eq!(command("New file…"), C::Create);
         assert_eq!(command("Permissions…"), C::Permissions);
         assert_eq!(command("Tags…"), C::Tag);
         assert_eq!(command("Print…"), C::Print);
@@ -2939,7 +2942,7 @@ mod tests {
             "everything can act here"
         );
         // View ends with a group of its own for the panes: the two side
-        // panes as ticks, and the reset.
+        // panes and what the left one lists as ticks, and the reset.
         let view = row(&rows, "View").submenu.as_ref().expect("a list");
         let tail: Vec<(&str, bool)> = view[view.len() - 3..]
             .iter()
@@ -3017,7 +3020,9 @@ mod tests {
 
         let mut keymap = Registry::defaults();
         keymap.unbind(Context::Files, &parse_sequence("t").expect("parses"));
-        keymap.unbind(Context::Files, &parse_sequence("y").expect("parses"));
+        for keys in ["y", "ctrl+c"] {
+            keymap.unbind(Context::Files, &parse_sequence(keys).expect("parses"));
+        }
         let rows = app_items(app_facts(), Vec::new(), &keymap, |_| false);
         assert_eq!(anywhere(&rows, "New tab").keys, "");
         assert_eq!(anywhere(&rows, "Copy").keys, "", "Edit ▸ Copy");
@@ -3048,6 +3053,7 @@ mod tests {
         let enabled = |facts: AppFacts, label: &str| anywhere(&app(facts), label).enabled;
         let empty = AppFacts {
             targets: 0,
+            paste: false,
             clipboard: false,
             ..app_facts()
         };
@@ -3060,7 +3066,8 @@ mod tests {
         }
         for label in [
             "New tab",
-            "New file or folder…",
+            "New folder…",
+            "New file…",
             "Select all",
             "Undo",
             "Go",
@@ -3127,7 +3134,13 @@ mod tests {
         let trash_like = |command: Command| {
             matches!(
                 command,
-                C::Yank | C::YankCut | C::Paste | C::Trash | C::Create | C::OpenTrash
+                C::Yank
+                    | C::YankCut
+                    | C::Paste
+                    | C::Trash
+                    | C::NewFolder
+                    | C::Create
+                    | C::OpenTrash
             )
         };
         let rows = app_items(app_facts(), Vec::new(), &Registry::defaults(), trash_like);
@@ -3136,7 +3149,8 @@ mod tests {
             "Cut",
             "Paste",
             "Move to trash",
-            "New file or folder…",
+            "New folder…",
+            "New file…",
             "Trash",
         ] {
             assert!(!anywhere(&rows, label).enabled, "{label} would be refused");
@@ -3152,6 +3166,7 @@ mod tests {
 
     fn folder_facts() -> FolderFacts {
         FolderFacts {
+            paste: true,
             clipboard: true,
             rows: true,
             scale: ViewScale::Compact,
@@ -3188,8 +3203,15 @@ mod tests {
         assert_eq!(
             got,
             vec![
+                (
+                    "New folder…",
+                    CTRL_SHIFT_N,
+                    Action::Run(C::NewFolder),
+                    true,
+                    false,
+                    None
+                ),
                 ("New file…", "a", Action::Run(C::Create), true, false, None),
-                ("New folder…", "", Action::CreateFolder, true, false, None),
                 (
                     "Open terminal here",
                     CTRL_T,
@@ -3265,6 +3287,7 @@ mod tests {
 
         let nothing = folder_items(
             FolderFacts {
+                paste: false,
                 clipboard: false,
                 rows: false,
                 ..folder_facts()
@@ -3276,8 +3299,12 @@ mod tests {
         assert!(!enabled(&nothing, "Select all"), "Select all with no rows");
         assert!(enabled(&nothing, "New file…") && enabled(&nothing, "New folder…"));
 
-        let trash_like =
-            |command: Command| matches!(command, C::Create | C::Paste | C::TerminalHere);
+        let trash_like = |command: Command| {
+            matches!(
+                command,
+                C::NewFolder | C::Create | C::Paste | C::TerminalHere
+            )
+        };
         let refused = folder_items(folder_facts(), &keymap, trash_like);
         for label in ["New file…", "New folder…", "Open terminal here", "Paste"] {
             assert!(!enabled(&refused, label), "{label} would be refused");
@@ -3311,6 +3338,7 @@ mod tests {
             hidden: true,
             linemode: LineMode::Mtime,
             preview_open: false,
+            type_to_jump: false,
             ..app_facts()
         });
         let view = row(&rows, "View").submenu.as_ref().expect("a list");

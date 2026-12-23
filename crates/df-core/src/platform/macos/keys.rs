@@ -38,7 +38,7 @@ mod tests {
         let label = |text: &str| parse_chord(text).expect("chord").label();
         assert_eq!(label("alt+left"), "⌥←");
         assert_eq!(label("ctrl+p"), "⌘p");
-        assert_eq!(label("ctrl+shift+z"), "⌘Z");
+        assert_eq!(label("ctrl+shift+z"), "⇧⌘z");
         assert_eq!(label("ctrl+shift+left"), "⇧⌘←");
         assert_eq!(label("ctrl+alt+shift+tab"), "⌥⇧⌘Tab");
         assert_eq!(label("G"), "G");

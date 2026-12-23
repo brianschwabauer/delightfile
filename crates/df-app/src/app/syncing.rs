@@ -1121,6 +1121,7 @@ mod tests {
         };
         let folder = |app: &App| {
             let facts = menu::FolderFacts {
+                paste: true,
                 clipboard: !app.clipboard.is_empty(),
                 rows: true,
                 scale: app.scale_here(),

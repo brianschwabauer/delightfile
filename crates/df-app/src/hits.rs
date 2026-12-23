@@ -532,7 +532,11 @@ pub fn refusal(command: Command) -> Option<&'static str> {
         // never be one of these rows, so nobody would see it land. Extract to
         // folder is also the gate for "all into one folder" (the menu's row)
         // and for the `builtin:extract…` openers `O` offers (`App::launch`).
-        C::Create | C::ArchiveCreate | C::ArchiveExtractHere | C::ArchiveExtractSubfolder => {
+        C::Create
+        | C::NewFolder
+        | C::ArchiveCreate
+        | C::ArchiveExtractHere
+        | C::ArchiveExtractSubfolder => {
             "Search results are not a folder — ← goes back to make something there"
         }
         C::Paste

@@ -388,6 +388,10 @@ everything the portal said about the dialog, written for each dialog into
 
 ## Keys
 
+The keys every other program uses work here too: `Ctrl+c` `Ctrl+x` `Ctrl+v` `Ctrl+z`,
+`Delete`, `F2`, `F5`, `Backspace`, `Home`, `End`, `Ctrl+f`, `Ctrl+w`. The letters beside
+them are yazi's.
+
 Arrow keys navigate. `hjkl` does not, and that is the one deliberate break from yazi:
 `j`, `k` and `l` are the video transport, globally, so you can arrow onto a video and play
 it without leaving the list.
@@ -395,8 +399,9 @@ it without leaving the list.
 | | |
 |---|---|
 | `↑` `↓` `←` `→` | move, leave, enter |
-| `g g` `G` | top, bottom |
-| `Ctrl+u` `Ctrl+d` | half page |
+| `Backspace` `Alt+↑` | up to the folder above, in the grid as well |
+| `Home` `End`, `g g` `G` | top, bottom |
+| `PgUp` `PgDn`, `Ctrl+u` `Ctrl+d` | page, half page |
 | `Alt+←` `Alt+→` | history back, forward |
 | `Ctrl+l` | type a path to go to |
 | `Enter` `o` | open. `O` picks the opener |
@@ -404,20 +409,22 @@ it without leaving the list.
 | `Ctrl+t` | open a terminal here (the `terminal-here` opener) |
 | `Ctrl+Enter` | in a file dialog: its Select / Choose folder / Save button |
 | `Space` `v` `Ctrl+a` | select, visual mode, all |
-| `y` `x` `p` `P` | yank, cut, paste, paste over |
-| `Y` `c t` | copy the file to the clipboard, copy its text |
-| `d` `D` | trash, delete for good |
-| `a` `r` `R` | create, rename, rename the stem |
+| `y` `x` `p`, `Ctrl+c` `Ctrl+x` `Ctrl+v` | copy, cut, paste. `P` pastes over what is there |
+| `Y` `c t` | copy what is in the file (a picture, or text), copy its text |
+| `d` `Delete`, `D` `Shift+Delete` | trash, delete for good |
+| `Ctrl+Shift+n` | new folder |
+| `a` `r` `F2` `R` | create, rename, rename the stem |
 | `C` | permissions: the selection's nine bits, or everything inside a folder |
 | `T` | tags, comma-separated. `Tab` completes one |
-| `u` `U` | undo, redo |
+| `u` `Ctrl+z`, `U` `Ctrl+Shift+z` | undo, redo |
 | `f` `/` `n` `N` | filter, find, next, previous. `f #red` filters by tag |
-| `s` `S` | search names (`fd`), search contents (`rg`). `s #red` searches by tag |
+| `s` `Ctrl+f`, `S` | search names (`fd`), search contents (`rg`). `s #red` searches by tag |
 | `m t` | tag names in the right-hand column (`m` picks what the column says) |
 | `z` `Z` | fuzzy jump, zoxide jump |
-| `t` `1`–`9` `Alt+[` `Alt+]` | new tab, switch, previous, next |
-| `Tab` | the spot panel: metadata, EXIF, checksum |
-| `-` `=` | walk this tab's density ladder: Compact, Comfortable, Roomy, Grid |
+| `t` `Ctrl+w` `1`–`9` `Alt+[` `Alt+]` | new tab, close, switch, previous, next |
+| `Tab` | file info: metadata, EXIF, checksum |
+| `-` `=` | smaller, bigger: Compact, Comfortable, Roomy, Grid, for this tab |
+| `Ctrl+h` `.` `F5` | show hidden files, read the folder again |
 | `j` `k` `l` | video shuttle, anywhere |
 | `Ctrl+←` `Ctrl+→` | frame step or page turn in the preview |
 | `M` `w` `g t` | places (drives, phones, network, pins), tasks, trash |

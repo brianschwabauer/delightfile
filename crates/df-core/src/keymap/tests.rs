@@ -44,22 +44,29 @@ fn the_files_table_is_the_muscle_memory_contract() {
     for (keys, expected) in [
         ("q", Command::Quit),
         ("Q", Command::QuitNoCwdFile),
-        // On a Mac Cmd+C copies, and Cmd+W closes the tab instead
-        // (`platform::defaults::KEYMAP_OVERRIDES`).
-        (
-            "ctrl+c",
-            if cfg!(target_os = "macos") {
-                Command::CopyToClipboard
-            } else {
-                Command::CloseTab
-            },
-        ),
+        // The keys every other program has for these, beside the letters.
+        // On a Mac they are Cmd's.
+        ("ctrl+c", Command::Yank),
+        ("ctrl+v", Command::Paste),
+        ("ctrl+x", Command::YankCut),
+        ("ctrl+z", Command::Undo),
+        ("ctrl+shift+z", Command::Redo),
+        ("ctrl+w", Command::CloseTab),
+        ("ctrl+shift+n", Command::NewFolder),
+        ("ctrl+f", Command::SearchName),
+        ("delete", Command::Trash),
+        ("f2", Command::Rename),
+        ("f5", Command::Refresh),
+        ("home", Command::CursorTop),
+        ("end", Command::CursorBottom),
+        ("backspace", Command::GoUp),
+        ("alt+up", Command::GoUp),
         ("up", Command::CursorUp),
         ("down", Command::CursorDown),
         ("ctrl+u", Command::HalfPageUp),
         ("ctrl+d", Command::HalfPageDown),
         ("ctrl+b", Command::PageUp),
-        ("ctrl+f", Command::PageDown),
+        ("pagedown", Command::PageDown),
         ("g g", Command::CursorTop),
         ("G", Command::CursorBottom),
         ("left", Command::Leave),
@@ -232,7 +239,7 @@ fn pending_lists_continuations_in_declaration_order() {
     let labels: Vec<String> = continuations.iter().map(|c| c.next.label()).collect();
     assert_eq!(labels, vec!["s", "p", "b", "m", "o", "t", "n", "u"]);
     // Every row carries the description the which-key card prints.
-    assert_eq!(continuations[0].description, "Linemode: size");
+    assert_eq!(continuations[0].description, "Show sizes");
     assert_eq!(continuations[0].command, Command::LinemodeSize);
     assert!(continuations[0].rest.is_empty());
 
@@ -773,7 +780,7 @@ fn overrides_replace_rebind_and_unbind() {
         "q" = ""                  # unbind a default
         "d" = "delete-permanently" # replace a default
         [global]
-        "f5" = "help"
+        "f6" = "help"
         "#,
         Path::new("keymap.toml"),
     );
@@ -789,7 +796,7 @@ fn overrides_replace_rebind_and_unbind() {
         Dispatch::Match(Command::DeletePermanently)
     );
     assert_eq!(
-        press(&km, &stack, WhenFlags::NONE, "f5"),
+        press(&km, &stack, WhenFlags::NONE, "f6"),
         Dispatch::Match(Command::Help)
     );
     // A rebound row inherits the command's description, so which-key does not
@@ -1192,12 +1199,15 @@ fn the_pick_cards_page_and_go_to_either_end() {
     ] {
         assert_eq!(km.binding_label(command).as_deref(), Some(label));
     }
-    assert_eq!(km.binding_label(Command::CursorTop).as_deref(), Some("g g"));
+    assert_eq!(
+        km.binding_label(Command::CursorTop).as_deref(),
+        Some("Home")
+    );
     // The browser's own keys are the listing's still, and Global's
     // `Ctrl+↑` is still the preview's.
     for (keys, command) in [
         ("ctrl+u", Command::HalfPageUp),
-        ("ctrl+f", Command::PageDown),
+        ("ctrl+b", Command::PageUp),
         ("pagedown", Command::PageDown),
         ("ctrl+up", Command::PreviewUp),
     ] {
@@ -1216,7 +1226,10 @@ fn the_pick_cards_page_and_go_to_either_end() {
 #[test]
 fn advertised_labels_are_what_the_hand_does() {
     let km = Registry::defaults();
-    assert_eq!(km.binding_label(Command::CursorTop).as_deref(), Some("g g"));
+    assert_eq!(
+        km.binding_label(Command::CursorTop).as_deref(),
+        Some("Home")
+    );
     assert_eq!(km.binding_label(Command::Quit).as_deref(), Some("q"));
     assert_eq!(
         km.binding_label(Command::DeletePermanently).as_deref(),
@@ -1228,6 +1241,6 @@ fn advertised_labels_are_what_the_hand_does() {
     // function key is the cheaper of the two and the one the sheet teaches.
     // Both work, which is the point of binding both.
     assert_eq!(km.binding_label(Command::Help).as_deref(), Some("F1"));
-    // Undo is on `u` and on Ctrl+Shift+z; the cheap one is what gets taught.
+    // Undo is on `u` and on Ctrl+z; the cheap one is what gets taught.
     assert_eq!(km.binding_label(Command::Undo).as_deref(), Some("u"));
 }

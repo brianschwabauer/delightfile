@@ -316,16 +316,39 @@ impl Chord {
         })
     }
 
+    /// The character this press would type into a text field, or `None` for a
+    /// key with a modifier that makes it a shortcut and for the named keys.
+    pub fn typed(&self) -> Option<char> {
+        if self.mods != Mods::NONE && self.mods != Mods::SHIFT {
+            return None;
+        }
+        match self.key {
+            Key::Space => Some(' '),
+            Key::Char(c) if self.mods.shift => self.key.shifted_glyph().or(Some(c)),
+            Key::Char(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// [`Chord::typed`], when it is a letter or a digit.
+    pub fn letter(&self) -> Option<char> {
+        self.typed().filter(|c| c.is_alphanumeric())
+    }
+
     /// Human-readable, and **the case is the key you press**: a letter prints
     /// lowercase unless the binding carries Shift, in which case the capital
     /// *is* the Shift and the prefix comes off. Shifted punctuation prints its
-    /// shifted glyph for the same reason — `<`, not `Shift+,`.
+    /// shifted glyph for the same reason — `<`, not `Shift+,`. Under another
+    /// modifier a letter's Shift is said: `Ctrl+N` is how the rest of the
+    /// world writes the chord without one.
     ///
     /// The modifiers are written the platform's way
     /// ([`crate::platform::keys::LABELS`]): `Ctrl+Alt+x` on Linux and
     /// Windows, `⌥⌘x` on a Mac, where the `ctrl` role is Command.
     pub fn label(&self) -> String {
-        let glyph = if self.mods.shift {
+        let said = matches!(self.key, Key::Char(c) if c.is_alphabetic())
+            && (self.mods.ctrl || self.mods.alt || self.mods.super_key);
+        let glyph = if self.mods.shift && !said {
             self.key.shifted_glyph()
         } else {
             None
@@ -496,13 +519,13 @@ mod tests {
         );
         // Written the platform's way: Command's `⌘` on a Mac (M2.21).
         let (z, minus) = if cfg!(target_os = "macos") {
-            ("⌘Z", "⌘-")
+            ("⇧⌘z", "⌘-")
         } else {
-            ("Ctrl+Z", "Ctrl+-")
+            ("Ctrl+Shift+z", "Ctrl+-")
         };
         assert_eq!(
             parse_chord("ctrl+shift+z").expect("parses").label(),
-            // The capital *is* the Shift, even with a Ctrl in front of it.
+            // Said, where a letter alone has its capital to say it.
             z
         );
         assert_eq!(parse_chord("f1").expect("parses").key, Key::F(1));

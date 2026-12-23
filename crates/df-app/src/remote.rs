@@ -1373,6 +1373,7 @@ mod tests {
             C::Create,
             C::Open,
             C::Leave,
+            C::GoUp,
             C::EnterDirectory,
             C::CommandPalette,
             C::SortSize,

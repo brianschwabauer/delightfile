@@ -137,6 +137,10 @@ pub struct Desktop {
     /// The change count the mirror was last taken at; `None` before the
     /// first poll, so the first poll always mirrors.
     seen: Cell<Option<isize>>,
+    /// The number after a copy of our own, and what it was offered as. The
+    /// clipboard hands back only the types it knows, and this window's mark
+    /// ([`crate::dnd::self_mime`]) is not one of them.
+    ours: RefCell<Option<(isize, Vec<String>)>>,
     looked: Cell<Option<Instant>>,
     /// winit's view and the drag source, or `None` off the main thread,
     /// where there is no drag to begin.
@@ -160,6 +164,7 @@ impl Desktop {
             waker,
             answers,
             seen: Cell::new(None),
+            ours: RefCell::new(None),
             looked: Cell::new(None),
             dragging,
         }
@@ -176,7 +181,11 @@ impl Desktop {
     #[must_use]
     pub fn set_selection(&self, mimes: Vec<String>, bytes: Vec<u8>) -> bool {
         let ok = match super::clipboard::copy(copied_as(&mimes), &bytes) {
-            Ok(_) => true,
+            Ok(_) => {
+                let copy = (super::clipboard::change_count(), mimes);
+                *self.ours.borrow_mut() = Some(copy);
+                true
+            }
             Err(error) => {
                 log::info!("clipboard: the pasteboard refused the copy: {error}");
                 false
@@ -288,7 +297,10 @@ impl Desktop {
             if self.seen.get() != Some(count) {
                 self.seen.set(Some(count));
                 events.push(Event::Selection {
-                    mimes: super::clipboard::offered_types().unwrap_or_default(),
+                    mimes: match &*self.ours.borrow() {
+                        Some((at, mimes)) if *at == count => mimes.clone(),
+                        _ => super::clipboard::offered_types().unwrap_or_default(),
+                    },
                 });
             }
         }
