@@ -364,3 +364,46 @@ fn ctrl_t_is_refused_in_a_search_s_hits_and_a_folder_row_s_terminal_is_not() {
         "still the hits"
     );
 }
+
+/// A program opened on a file is told the listing it came from: the files on
+/// screen, in their order, without the folders and without what is filtered
+/// away.
+#[cfg(unix)]
+#[test]
+fn an_opened_program_gets_the_rows_on_screen() {
+    let mut app = Fixture::new("opener-rows", &["cat a.txt", "cat b.txt", "dog.txt"]);
+    std::fs::create_dir(app.files.join("cat c")).expect("a folder");
+    let ctx = egui::Context::default();
+    run_frame(&mut app, &ctx, Vec::new());
+    let mut sort = app.tab().cwd.dir.sort_options();
+    sort.reverse = !sort.reverse;
+    app.dir().set_sort(sort);
+    app.dir().set_filter("cat");
+
+    let out = app.files.parent().expect("a sandbox").join("rows.out");
+    let choice = open::Choice {
+        name: "viewer".to_string(),
+        command: format!(
+            r#"tr '\0' '\n' < "$DELIGHTFILE_ROWS" > '{0}.new'; mv '{0}.new' '{0}'"#,
+            out.display()
+        ),
+        block: false,
+        description: "Open".to_string(),
+    };
+    let text = app.files.join("cat a.txt");
+    app.launch(&choice, vec![text.clone()], Instant::now());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !out.exists() {
+        assert!(Instant::now() < deadline, "the opener never ran");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let rows: Vec<PathBuf> = std::fs::read_to_string(&out)
+        .expect("rows")
+        .lines()
+        .map(PathBuf::from)
+        .collect();
+    assert_eq!(rows, [app.files.join("cat b.txt"), text]);
+    // What is not on screen has no listing to walk.
+    assert_eq!(app.rows_for(&[app.files.join("dog.txt")]), None);
+    let _ = std::fs::remove_file(open::rows_file());
+}

@@ -88,6 +88,40 @@ pub fn failure_text(label: &str, command: &str, code: i32) -> String {
     }
 }
 
+/// The environment variable an opener's program finds the listing in: the path
+/// of a file [`write_rows`] wrote.
+pub const ROWS_ENV: &str = "DELIGHTFILE_ROWS";
+
+/// Where this process leaves the listing for the programs it opens. One file,
+/// written over by the next open: a program that wants it reads it as it
+/// starts.
+pub fn rows_file() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join("delightfile")
+        .join(format!("rows-{}", std::process::id()))
+}
+
+/// Write `rows` for the program about to be opened, so that a viewer walks the
+/// files on screen, in the order they are in: each path ends in a NUL, the one
+/// byte no path has in it.
+///
+/// Written beside and renamed, so a program started by the open before this one
+/// reads a whole listing or the other.
+pub fn write_rows(rows: &[&std::path::Path], file: &std::path::Path) -> std::io::Result<()> {
+    let mut bytes = Vec::with_capacity(rows.len() * 64);
+    for row in rows {
+        bytes.extend_from_slice(row.as_os_str().as_encoded_bytes());
+        bytes.push(0);
+    }
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let beside = file.with_extension("new");
+    std::fs::write(&beside, bytes)?;
+    std::fs::rename(&beside, file)
+}
+
 /// Start `line` over `paths` from `cwd`, and do not wait for it.
 pub fn spawn(
     line: Line,
@@ -97,7 +131,7 @@ pub fn spawn(
     failed: Failed,
 ) -> std::io::Result<()> {
     match line {
-        Line::Opener => spawn_detached(text, paths, cwd, failed),
+        Line::Opener => spawn_detached(text, paths, cwd, None, failed),
         Line::Typed => spawn_typed(text, paths, cwd, failed),
     }
 }

@@ -63,13 +63,23 @@ fn command_from(argv: &[String], cwd: &Path) -> Option<Command> {
 
 /// Start an opener's `snippet` and do not wait for it. `failed` is told when it
 /// ends badly soon after ([`crate::open::watch`]).
+///
+/// `rows` is the file the listing's order is in ([`crate::open::write_rows`]).
 pub fn spawn_detached(
     snippet: &str,
     paths: &[PathBuf],
     cwd: &Path,
+    rows: Option<&Path>,
     failed: Failed,
 ) -> std::io::Result<()> {
-    start(&opener_shell(shell_program()), snippet, paths, cwd, failed)
+    start(
+        &opener_shell(shell_program()),
+        snippet,
+        paths,
+        cwd,
+        rows,
+        failed,
+    )
 }
 
 fn start(
@@ -77,6 +87,7 @@ fn start(
     snippet: &str,
     paths: &[PathBuf],
     cwd: &Path,
+    rows: Option<&Path>,
     failed: Failed,
 ) -> std::io::Result<()> {
     let argv = detached_argv(shell_argv(shell, snippet, paths));
@@ -86,6 +97,9 @@ fn start(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    if let Some(rows) = rows {
+        command.env(crate::open::ROWS_ENV, rows);
+    }
     detach(&mut command);
     crate::open::watch(command.spawn()?, failed);
     Ok(())
@@ -113,7 +127,7 @@ pub fn spawn_typed(
     cwd: &Path,
     failed: Failed,
 ) -> std::io::Result<()> {
-    start(&shell_program(), line, paths, cwd, failed)
+    start(&shell_program(), line, paths, cwd, None, failed)
 }
 
 /// A typed `:` line: a snippet as a blocking opener is, in the user's own shell.

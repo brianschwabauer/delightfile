@@ -440,9 +440,12 @@ Hold a prefix key and a which-key card lists what follows it.
 
 `~/.config/delightfile/delightfile.toml`, `keymap.toml` and `theme.toml`. All three are
 optional. The defaults are a port of my yazi config: its opener rules (with delightfile's
-own edits), the same `[1, 4, 3]` column ratio, catppuccin-mocha, and the nineteen custom
-directory icons. The one thing yazi never had is a light side, and that follows the
-desktop.
+own edits), the same `[1, 4, 3]` column ratio and the nineteen custom directory icons. The dark
+side is Tokyo Night, and the one thing yazi never had, a light side, follows the desktop.
+
+A program opened on a file also gets `DELIGHTFILE_ROWS`: the path of a file with the
+listing in it, as it is sorted, filtered or searched on screen, each path ending in a NUL.
+delightviewer reads it, so its `←`/`→` walk the same files in the same order.
 
 On Linux each opener runs the first of its programs that is installed (Zed, then whatever
 `xdg-open` picks; `$TERMINAL`, then the terminals it knows), and one with none of them is

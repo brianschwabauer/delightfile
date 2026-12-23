@@ -71,6 +71,7 @@ mod tests {
             r#"cat /proc/$$/stat > "$1"; exit 3"#,
             std::slice::from_ref(&note),
             &dir,
+            None,
             Box::new(move |code| tx.send(code).expect("sent")),
         )
         .expect("spawned");

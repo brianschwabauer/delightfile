@@ -53,6 +53,7 @@ mod tests {
             r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; sleep 1"#,
             std::slice::from_ref(&note),
             &dir,
+            None,
             Box::new(|_| {}),
         )
         .expect("spawned");

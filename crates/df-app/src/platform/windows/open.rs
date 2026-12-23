@@ -83,13 +83,19 @@ fn opener(command: &str, paths: &[PathBuf], cwd: &Path) -> io::Result<Command> {
 
 /// Start an opener and do not wait for it: its own process group, no
 /// standard streams.
+///
+/// `rows` is the file the listing's order is in ([`crate::open::write_rows`]).
 pub fn spawn_detached(
     command: &str,
     paths: &[PathBuf],
     cwd: &Path,
+    rows: Option<&Path>,
     failed: Failed,
 ) -> io::Result<()> {
     let mut command = opener(command, paths, cwd)?;
+    if let Some(rows) = rows {
+        command.env(crate::open::ROWS_ENV, rows);
+    }
     command
         .creation_flags(CREATE_NEW_PROCESS_GROUP)
         .stdin(Stdio::null())

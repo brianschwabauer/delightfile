@@ -7192,8 +7192,36 @@ impl App {
             return;
         }
         let failed = self.launch_failure(&choice.description, &choice.command);
-        if let Err(e) = open::spawn_detached(&choice.command, &paths, &cwd, failed) {
+        let rows = self.rows_for(&paths);
+        if let Err(e) = open::spawn_detached(&choice.command, &paths, &cwd, rows.as_deref(), failed)
+        {
             self.toasts.error(format!("{}: {e}", choice.name), now);
+        }
+    }
+
+    /// The file with the listing `paths` was opened from, for a viewer to walk:
+    /// the files on screen as they are sorted, filtered and searched. `None`
+    /// when what is opened is not one of them (a download, a folder's menu).
+    fn rows_for(&self, paths: &[PathBuf]) -> Option<PathBuf> {
+        let opened = paths.first()?;
+        let rows: Vec<&Path> = self
+            .tab()
+            .cwd
+            .dir
+            .rows()
+            .filter(|(entry, _)| !entry.is_dir())
+            .map(|(entry, _)| entry.path.as_path())
+            .collect();
+        if !rows.contains(&opened.as_path()) {
+            return None;
+        }
+        let file = open::rows_file();
+        match open::write_rows(&rows, &file) {
+            Ok(()) => Some(file),
+            Err(e) => {
+                log::warn!("no listing for the program opened: {e}");
+                None
+            }
         }
     }
 
@@ -9115,7 +9143,7 @@ impl App {
                 };
                 let cwd = self.child_cwd();
                 let failed = self.launch_failure("The terminal", &terminal);
-                match open::spawn_detached(&terminal, &[PathBuf::from(url)], &cwd, failed) {
+                match open::spawn_detached(&terminal, &[PathBuf::from(url)], &cwd, None, failed) {
                     Ok(()) => self
                         .toasts
                         .notice("Enter your credentials in the terminal", now),
@@ -22634,6 +22662,7 @@ impl App {
             let swept = self.temps.clear();
             log::info!("removed {swept} of {held} temporary remote file(s)");
         }
+        let _none_opened = std::fs::remove_file(open::rows_file());
         // The folder printing made its PDFs in, each of which went once it
         // was printed: `remove_dir`, so one a print still running holds stays.
         let _ = std::fs::remove_dir(crate::print::scratch());
