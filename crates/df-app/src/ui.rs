@@ -481,10 +481,18 @@ pub enum Control {
     /// width between them, double-clicked to fold the side pane away or open
     /// it again.
     Divider(crate::divider::Divider),
+    /// A row of the left pane's places ([`crate::sidebar`]), by its index in
+    /// the column, and the eject button on one.
+    Place(usize),
+    PlaceEject(usize),
+    /// A button of the top row's toolbar.
+    Tool(crate::chrome::Tool),
+    /// The "New folder" button an empty folder shows ([`EmptyGeom`]).
+    EmptyNewFolder,
     /// A chip in the tab strip, by tab index.
     Tab(usize),
     /// The `×` a chip wears in its numeral's slot while the pointer is on it,
-    /// by tab index: the pointer's `Ctrl+c` for *that* tab, which need not be
+    /// by tab index: the pointer's `Ctrl+w` for *that* tab, which need not be
     /// the one on screen. Its own variant rather than a part of [`Control::Tab`]
     /// so a press on it closes and never picks the chip up to drag.
     TabClose(usize),
@@ -1253,11 +1261,18 @@ pub struct ListView<'a> {
     /// column first — the three are the same strip of pixels and the one that
     /// was asked for most explicitly wins.
     pub folders: Option<&'a crate::folders::Folders>,
-    /// A quieter line under the pane's "empty", when the place has something
-    /// to say about why it is — the trash's clock (PLAN §7.4). Only under a
-    /// truly empty listing: "no matches" and "3 hidden" are about the filter
-    /// and `.`, not about the place.
-    pub empty_note: Option<&'a str>,
+    /// What the pane says when there is nothing in it at all: "No matches"
+    /// and "3 hidden" are about the filter and `.`, not about the place.
+    pub empty: Empty<'a>,
+    /// The folder something has just been dropped into, and how big its icon
+    /// is drawn while it takes it ([`crate::dnd::Landing`]).
+    pub bump: Option<(&'a std::path::Path, f32)>,
+}
+
+/// Whether a listing was read and there is nothing in it: not hidden, not
+/// filtered away, not still on its way.
+pub fn nothing_in(dir: &DirState) -> bool {
+    dir.state() == LoadState::Loaded && dir.total() == 0 && dir.filter().is_empty()
 }
 
 /// The shared state a paint pass needs. Bundled because every function below
@@ -1410,17 +1425,16 @@ impl Painting<'_> {
             notes,
             paths,
             folders,
-            empty_note,
+            empty,
+            bump,
         } = view;
         let content = content_rect(pane);
+        if nothing_in(dir) {
+            self.empty_state(content, &empty, hovers, ripples);
+            return;
+        }
         if let Some(message) = self.pane_state_message(dir, slow_load) {
-            // A search that found nothing did not find an empty folder.
-            let message = match message.as_str() {
-                "empty" if paths => "nothing found".to_string(),
-                _ => message,
-            };
             self.quiet_label(content, &message);
-            self.empty_note(content, dir, empty_note);
             return;
         }
         // Rows are clipped to the pane's content box so a row half-scrolled off
@@ -1600,6 +1614,8 @@ impl Painting<'_> {
                 paths,
                 folders,
                 columns,
+                bump.filter(|(path, _)| *path == entry.path)
+                    .map_or(1.0, |(_, scale)| scale),
             );
         }
         self.flip_ghosts(&painter, flip, content, ROW_RADIUS);
@@ -1655,6 +1671,8 @@ impl Painting<'_> {
         // What the right-hand columns keep whatever this row says, measured
         // once for the whole listing (see [`RowColumns`]).
         columns: RowColumns,
+        // How big the icon is drawn beside its usual size ([`ListView::bump`]).
+        bump: f32,
     ) {
         // How big this listing draws itself — measured once for the whole
         // pane and handed down with the column widths it produced.
@@ -1676,7 +1694,7 @@ impl Painting<'_> {
         // The icon family only exists when a patched font was found, and is
         // only asked then: without one the icon is drawn
         // ([`crate::icons::paint`], [`crate::marks`]).
-        crate::icons::paint(
+        crate::icons::paint_scaled(
             painter,
             egui::pos2(rect.left() + ROW_PAD_X, rect.center().y),
             egui::Align2::LEFT_CENTER,
@@ -1684,6 +1702,7 @@ impl Painting<'_> {
             egui::FontId::new(scale.icon, crate::icons::family()),
             self.nerd,
             fade(icon.color),
+            bump,
         );
 
         // The linemode is measured first: the name gets whatever is left, so a
@@ -2107,25 +2126,25 @@ impl Painting<'_> {
             LoadState::Failed => Some(
                 dir.error()
                     .map(readable_error)
-                    .unwrap_or_else(|| "could not read this directory".to_string()),
+                    .unwrap_or_else(|| "This folder can’t be read".to_string()),
             ),
             LoadState::Loading | LoadState::Idle if dir.is_empty() => {
                 // Blank until the caller says the read has been slow enough to
                 // admit to: the first batch arrives in a few milliseconds, and
                 // a label that flashed in and straight back out again would be
                 // worse than nothing at all.
-                slow_load.then(|| "loading…".to_string())
+                slow_load.then(|| "Loading…".to_string())
             }
-            _ if dir.is_empty() && !dir.filter().is_empty() => Some("no matches".to_string()),
+            _ if dir.is_empty() && !dir.filter().is_empty() => Some("No matches".to_string()),
             _ if dir.is_empty() && dir.total() > 0 => {
                 // Everything here is hidden — a `.git`-only directory with `.`
-                // off. Saying "empty" would be a lie you cannot act on.
+                // off. Saying it is empty would be a lie you cannot act on.
                 Some(format!(
                     "{} hidden",
                     df_core::text::grouped(dir.total() as u64)
                 ))
             }
-            _ if dir.is_empty() => Some("empty".to_string()),
+            _ if dir.is_empty() => Some("This folder is empty".to_string()),
             _ => None,
         }
     }
@@ -2357,41 +2376,130 @@ impl Painting<'_> {
         );
     }
 
-    /// The line under an empty pane's "empty", when the place has one
-    /// ([`ListView::empty_note`]): a step smaller and a row lower, in the same
-    /// quiet ink, so it reads as the footnote to the word above it. Nothing
-    /// under "loading…", "no matches", "3 hidden" or a failed read, which are
-    /// all about something other than the place.
-    pub fn empty_note(&self, content: egui::Rect, dir: &DirState, note: Option<&str>) {
-        let Some(note) = note else { return };
-        if dir.state() != LoadState::Loaded || dir.total() > 0 || !dir.filter().is_empty() {
-            return;
+    /// A folder with nothing in it, as something other than a blank
+    /// (`delightful-ui` §11): what it is, and, where files can be put, the two
+    /// ways to put some there.
+    ///
+    /// Every other thing a pane says when it has no rows ("Loading…", "No
+    /// matches", "3 hidden", a failed read) is one line and stays one: those
+    /// are about the listing, and this is about the place.
+    pub fn empty_state(
+        &self,
+        content: egui::Rect,
+        empty: &Empty<'_>,
+        hovers: &crate::hover::Hovers<Control>,
+        ripples: &crate::ripple::Ripples<Control>,
+    ) {
+        let painter = &self.painter.with_clip_rect(content);
+        let spots = EmptyGeom::new(content, empty.invite);
+        let width = (content.width() - ROW_PAD_X * 2.0).max(0.0);
+        if let Some(icon) = spots.icon {
+            // The mark of a folder rather than one in the folders' own blue:
+            // it is a picture of nothing, and must not look like a row.
+            crate::icons::paint_centered(
+                painter,
+                icon,
+                crate::icons::plain_folder(self.palette.surface2),
+                EMPTY_ICON,
+                self.nerd,
+                self.palette.surface2,
+                1.0,
+            );
         }
-        use egui::text::{LayoutJob, TextFormat, TextWrapping};
-        let color = self.palette.faint;
-        let mut job = LayoutJob::single_section(
-            note.to_string(),
-            TextFormat {
-                font_id: egui::FontId::proportional(FONT_SIZE - 1.0),
-                color,
-                ..Default::default()
-            },
-        );
-        // One line, cut short with `…` in a pane too narrow for it, rather
-        // than running out over the panes beside this one.
-        job.wrap = TextWrapping {
-            max_width: (content.width() - GAP * 2.0).max(0.0),
-            max_rows: 1,
-            break_anywhere: true,
-            overflow_character: Some('…'),
+        let line = |at: egui::Pos2, text: &str, size: f32, ink: egui::Color32| {
+            use egui::text::{LayoutJob, TextFormat, TextWrapping};
+            let mut job = LayoutJob::single_section(
+                text.to_string(),
+                TextFormat {
+                    font_id: egui::FontId::proportional(size),
+                    color: ink,
+                    ..Default::default()
+                },
+            );
+            // One line, cut short with `…` in a pane too narrow for it,
+            // rather than running out over the panes beside this one.
+            job.wrap = TextWrapping {
+                max_width: width,
+                max_rows: 1,
+                break_anywhere: true,
+                overflow_character: Some('…'),
+            };
+            let galley = painter.layout_job(job);
+            painter.galley(at - galley.size() / 2.0, galley, ink);
         };
-        let galley = self.painter.layout_job(job);
-        let centre = egui::pos2(
-            content.center().x,
-            content.top() + content.height() * crate::chrome::OPTICAL_BASELINE + FONT_SIZE * 1.6,
+        line(
+            spots.title,
+            empty.title,
+            FONT_SIZE + 1.0,
+            self.palette.subtext0,
         );
-        self.painter
-            .galley(centre - galley.size() / 2.0, galley, color);
+        let note = empty
+            .note
+            .or(empty.invite.then_some("Drop files here to add them"));
+        if let Some(note) = note {
+            line(spots.note, note, FONT_SIZE - 1.0, self.palette.faint);
+        }
+        if let Some(button) = spots.button {
+            crate::dialog::button(
+                self,
+                button,
+                "New folder",
+                false,
+                false,
+                Control::EmptyNewFolder,
+                hovers,
+                ripples,
+            );
+        }
+    }
+}
+
+/// What an empty listing says about itself ([`Painting::empty_state`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Empty<'a> {
+    /// "This folder is empty", or what the place is instead.
+    pub title: &'a str,
+    /// A quieter line under it, when the place has something to say about why
+    /// it is empty: the trash's clock (PLAN §7.4).
+    pub note: Option<&'a str>,
+    /// Whether files can be put here, so that it says how.
+    pub invite: bool,
+}
+
+/// How big the folder over the words is, and the button under them.
+const EMPTY_ICON: f32 = 52.0;
+const EMPTY_BUTTON: egui::Vec2 = egui::vec2(108.0, 28.0);
+
+/// Where [`Painting::empty_state`]'s parts stand. Worked out from the pane
+/// alone, so the hit test and the paint ask the same question.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EmptyGeom {
+    /// The middle of the picture, in a pane with the height for one.
+    pub icon: Option<egui::Pos2>,
+    pub title: egui::Pos2,
+    pub note: egui::Pos2,
+    pub button: Option<egui::Rect>,
+}
+
+impl EmptyGeom {
+    pub fn new(content: egui::Rect, invite: bool) -> EmptyGeom {
+        // The words sit where every other pane's one line does, and the
+        // picture and the button go above and below them.
+        let title = egui::pos2(
+            content.center().x,
+            content.top() + content.height() * crate::chrome::OPTICAL_BASELINE,
+        );
+        let button = egui::Rect::from_min_size(
+            egui::pos2(title.x - EMPTY_BUTTON.x / 2.0, title.y + 44.0),
+            EMPTY_BUTTON,
+        );
+        let icon = title - egui::vec2(0.0, 18.0 + EMPTY_ICON / 2.0);
+        EmptyGeom {
+            icon: (icon.y - EMPTY_ICON / 2.0 >= content.top()).then_some(icon),
+            title,
+            note: title + egui::vec2(0.0, 20.0),
+            button: (invite && content.contains_rect(button)).then_some(button),
+        }
     }
 }
 

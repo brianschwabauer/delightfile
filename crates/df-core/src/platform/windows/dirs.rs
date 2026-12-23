@@ -87,6 +87,20 @@ pub fn runtime_dir() -> Option<PathBuf> {
     temp_dir()
 }
 
+/// A folder the shell makes under the profile, wherever the user has moved it.
+pub fn user_folder(which: crate::path::UserFolder) -> Option<PathBuf> {
+    use super::known::{folder, Known};
+    use crate::path::UserFolder;
+    folder(match which {
+        UserFolder::Desktop => Known::Desktop,
+        UserFolder::Documents => Known::Documents,
+        UserFolder::Downloads => Known::Downloads,
+        UserFolder::Music => Known::Music,
+        UserFolder::Pictures => Known::Pictures,
+        UserFolder::Videos => Known::Videos,
+    })
+}
+
 /// `%TEMP%`, as `std` finds it.
 pub fn temp_dir() -> Option<PathBuf> {
     Some(std::env::temp_dir())

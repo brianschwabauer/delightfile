@@ -418,6 +418,62 @@ pub fn with_slashes(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// A folder every desktop makes for its user, under home or wherever they
+/// moved it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UserFolder {
+    Desktop,
+    Documents,
+    Downloads,
+    Music,
+    Pictures,
+    Videos,
+}
+
+impl UserFolder {
+    pub const ALL: [UserFolder; 6] = [
+        UserFolder::Desktop,
+        UserFolder::Documents,
+        UserFolder::Downloads,
+        UserFolder::Music,
+        UserFolder::Pictures,
+        UserFolder::Videos,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            UserFolder::Desktop => "Desktop",
+            UserFolder::Documents => "Documents",
+            UserFolder::Downloads => "Downloads",
+            UserFolder::Music => "Music",
+            UserFolder::Pictures => "Pictures",
+            UserFolder::Videos => "Videos",
+        }
+    }
+}
+
+/// The user's folders that are there, in the order the lists show them. One
+/// that is home itself is a folder turned off, and is left out, as is a
+/// second name for a place already listed.
+pub fn user_folders() -> Vec<(UserFolder, std::path::PathBuf)> {
+    let home = crate::platform::dirs::home();
+    let mut found: Vec<(UserFolder, std::path::PathBuf)> = Vec::new();
+    for which in UserFolder::ALL {
+        let Some(path) = crate::platform::dirs::user_folder(which) else {
+            continue;
+        };
+        // Component by component, so `/home/sam/` is `/home/sam`.
+        let path: std::path::PathBuf = path.components().collect();
+        if home.as_deref() != Some(path.as_path())
+            && !found.iter().any(|(_, there)| *there == path)
+            && path.is_dir()
+        {
+            found.push((which, path));
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

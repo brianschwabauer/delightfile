@@ -74,6 +74,7 @@ mod ripple;
 mod scrollbar;
 mod search;
 mod select;
+mod sidebar;
 mod spot;
 mod style;
 mod sync;

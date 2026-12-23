@@ -70,6 +70,50 @@ pub fn runtime_dir() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
 }
 
+/// A folder every desktop makes under home, wherever the user has put it:
+/// `user-dirs.dirs` beside the configuration, which `xdg-user-dirs` writes and
+/// every file manager reads, else its plain name under home. Linux's alone;
+/// a Mac's are always the plain names (`platform/macos/dirs.rs`).
+#[cfg(target_os = "linux")]
+pub fn user_folder(which: crate::path::UserFolder) -> Option<PathBuf> {
+    let home = home()?;
+    let text = config_dir()
+        .and_then(|dir| std::fs::read_to_string(dir.join("user-dirs.dirs")).ok())
+        .unwrap_or_default();
+    Some(user_folder_in(&text, which, &home).unwrap_or_else(|| home.join(which.name())))
+}
+
+/// The line of `user-dirs.dirs` that says where `which` is:
+/// `XDG_DOWNLOAD_DIR="$HOME/Downloads"`, or an absolute path — the two forms
+/// its own header allows.
+#[cfg(target_os = "linux")]
+fn user_folder_in(
+    text: &str,
+    which: crate::path::UserFolder,
+    home: &std::path::Path,
+) -> Option<PathBuf> {
+    use crate::path::UserFolder as F;
+    let key = match which {
+        F::Desktop => "XDG_DESKTOP_DIR=",
+        F::Documents => "XDG_DOCUMENTS_DIR=",
+        F::Downloads => "XDG_DOWNLOAD_DIR=",
+        F::Music => "XDG_MUSIC_DIR=",
+        F::Pictures => "XDG_PICTURES_DIR=",
+        F::Videos => "XDG_VIDEOS_DIR=",
+    };
+    let value = text
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix(key))?
+        .trim()
+        .trim_matches('"');
+    match value.strip_prefix("$HOME") {
+        // `"$HOME/"` is how a folder is turned off, and is home itself.
+        Some(rest) => Some(home.join(rest.trim_matches('/'))),
+        None if value.starts_with('/') => Some(PathBuf::from(value)),
+        None => None,
+    }
+}
+
 /// The system's temporary directory (`$TMPDIR`, else `/tmp`).
 pub fn temp_dir() -> Option<PathBuf> {
     Some(std::env::temp_dir())
@@ -78,6 +122,22 @@ pub fn temp_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `user-dirs.dirs` as `xdg-user-dirs` writes it, its two forms and the
+    /// way it turns a folder off.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_users_folders_are_where_the_desktop_put_them() {
+        use crate::path::UserFolder as F;
+        let text = "# written by xdg-user-dirs\nXDG_DESKTOP_DIR=\"$HOME/\"\n\
+                    XDG_DOWNLOAD_DIR=\"$HOME/In/Box\"\nXDG_MUSIC_DIR=\"/srv/music\"\n";
+        let home = std::path::Path::new("/home/sam");
+        let at = |which| user_folder_in(text, which, home);
+        assert_eq!(at(F::Downloads), Some(PathBuf::from("/home/sam/In/Box")));
+        assert_eq!(at(F::Music), Some(PathBuf::from("/srv/music")));
+        assert_eq!(at(F::Desktop), Some(home.join("")));
+        assert_eq!(at(F::Pictures), None);
+    }
 
     /// The state file's pure rule (kept for tests and df-app's portal) and the
     /// directory the store actually uses cannot drift apart.

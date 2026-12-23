@@ -679,6 +679,7 @@ mod tests {
                 reverse: false,
                 parent_open: true,
                 preview_open: false,
+                places: true,
                 type_to_jump: false,
                 appearance: df_core::config::ThemeMode::Dark,
             },

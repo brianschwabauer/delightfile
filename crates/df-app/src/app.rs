@@ -89,6 +89,8 @@ mod places;
 /// `print`: the print card — opening it, its keys and clicks, and the run of
 /// print jobs it starts.
 mod printing;
+/// The left pane's places, and typing a letter to jump to a name.
+mod sidebar;
 /// Earlier versions, from the snapshots the machine keeps (`g S`, `g V`, `r`
 /// in a snapshot): `plans/snapshots/`.
 mod snapshots;
@@ -1214,6 +1216,8 @@ struct Geom<'a> {
     /// hit test goes through (see [`crate::grid::pane_at`]).
     grid: Option<grid::Metrics>,
     parent: egui::Rect,
+    /// The left pane's places, where it shows them.
+    places: &'a crate::sidebar::Geometry,
     parent_scroll: f32,
     /// How many rows fit in the parent column: its page, as `page` is the
     /// list's.
@@ -1871,6 +1875,8 @@ pub struct App {
     /// resting state of a session that never asked about disks: no thread, no
     /// system-bus connection.
     udisks: Option<crate::mounts::Mounts>,
+    /// The left pane's places: what it lists and how far it is scrolled.
+    sidebar: sidebar::Places,
     /// The desktop's font and motion, asked for by [`App::new`] and taken as
     /// the window is made.
     style: Option<crate::style::Asked>,
@@ -2147,6 +2153,10 @@ pub struct App {
     /// The ghost's flight home after a cancelled drag. Outlives the drag it
     /// belongs to — that is the whole point of it.
     spring_back: Option<SpringHome>,
+    /// The ghost's way into what it was dropped on, and that folder's icon
+    /// taking it. Both outlive the drag; neither holds the files up.
+    landing: Option<Landing>,
+    bounce: Option<(PathBuf, dnd::Bounce)>,
     /// Highlight amounts for drop targets: one more "instant in, animated out"
     /// track (`delightful-ui` §3), so a ring snaps on as the drag arrives and
     /// fades as it leaves.
@@ -2167,7 +2177,8 @@ pub struct App {
 /// What one frame of a live drag hands the painter.
 struct DragFrame {
     at: egui::Pos2,
-    verb: dnd::Verb,
+    /// What letting go would do, in the ghost's words.
+    label: &'static str,
     /// The target under the pointer, and `None` when there is none *or* when
     /// the one there is would refuse the drop — an inert target must look
     /// inert (`delightful-ui` §6).
@@ -2283,6 +2294,13 @@ struct TabLanding {
 /// than as the drag being undone.
 struct SpringHome {
     spring: dnd::SpringBack,
+    label: String,
+    face: Face,
+}
+
+/// A drop on its way into a folder, wearing the face it was carried with.
+struct Landing {
+    flight: dnd::Landing,
     label: String,
     face: Face,
 }
@@ -2474,6 +2492,8 @@ impl App {
         // adapter, and the first frame is on the side the desktop is on.
         app.desktop_bus = Some(crate::platform::appearance::session());
         app.follow_desktop(true, Instant::now());
+        // The drives in the left pane, asked for once the first frame is up.
+        app.sidebar.listen = true;
         // gvfs's events, so a phone plugged in is heard with no card open
         // (PLAN §7.4). Not in a file dialog, which is somebody else's window
         // for a few seconds; and started here, on the event loop's thread,
@@ -2563,6 +2583,7 @@ impl App {
         let mut mgr = config.mgr.clone();
         // What the menus were last told wins over what the config opens with.
         let choices = state.choices();
+        mgr.sidebar = choices.sidebar.unwrap_or(mgr.sidebar);
         mgr.type_to_jump = choices.type_to_jump.unwrap_or(mgr.type_to_jump);
         // A file dialog that offered type filters opens on its active one with
         // the dotfiles hidden, whatever `show_hidden` says ([`Showing`]'s first
@@ -2613,6 +2634,7 @@ impl App {
         // The pins' `g` keys, laid over the keymap as it arrived.
         let (keymap, places) =
             places::Places::start(keymap, &config.goto, state.pins(), mgr.type_to_jump);
+        let sidebar = sidebar::Places::start(&config);
         // Until the desktop says otherwise, `auto` is dark (see
         // [`crate::appearance`]); [`App::new`] starts asking.
         let side = match theme.mode {
@@ -2706,6 +2728,7 @@ impl App {
             folders: crate::folders::Folders::default(),
             folders_sorted: None,
             udisks: None,
+            sidebar,
             mounts: None,
             connects: Vec::new(),
             gio: crate::platform::mounts::system_gio(),
@@ -2793,6 +2816,8 @@ impl App {
             tab_land: None,
             windows: crate::window::Windows::default(),
             spring_back: None,
+            landing: None,
+            bounce: None,
             targets: Hovers::new(),
             incoming: None,
             native_drops: Vec::new(),
@@ -5258,6 +5283,63 @@ impl App {
                 now,
             ),
         }
+    }
+
+    /// The left pane's tooltips: what the button on a drive does, and the
+    /// whole of a name the column cut short.
+    fn place_tips(
+        &self,
+        paint: &ui::Painting<'_>,
+        area: egui::Rect,
+        places: &crate::sidebar::Geometry,
+        items: &[crate::sidebar::Item],
+    ) {
+        for (index, (row, item)) in places.rows.iter().zip(items).enumerate() {
+            if let Some(button) = row.eject {
+                let warm = self.hovers.hover(Control::PlaceEject(index));
+                if warm > 0.0 {
+                    chrome::tip(paint, area, button, &["Eject".to_string()], 1, warm);
+                }
+            }
+            let warm = self.hovers.hover(Control::Place(index));
+            if warm > 0.0 && crate::sidebar::cut_short(paint.painter, row, item) {
+                chrome::tip(
+                    paint,
+                    area,
+                    row.rect,
+                    std::slice::from_ref(&item.label),
+                    1,
+                    warm,
+                );
+            }
+        }
+    }
+
+    /// What the list pane calls itself with nothing in it.
+    fn empty_title(&self) -> &'static str {
+        let tab = self.tab();
+        if tab.hits.is_some() {
+            // A search that found nothing did not find an empty folder.
+            "Nothing found"
+        } else if tab.trash.is_some() {
+            "The trash is empty"
+        } else {
+            "This folder is empty"
+        }
+    }
+
+    /// Whether an empty folder offers to stop being one: where a folder can be
+    /// made, files can be dropped.
+    fn empty_invites(&self) -> bool {
+        ui::nothing_in(&self.tab().cwd.dir) && self.refusal(Command::NewFolder).is_none()
+    }
+
+    /// The "New folder" button an empty folder shows, in the list pane whose
+    /// content box this is.
+    fn empty_button(&self, content: egui::Rect) -> Option<egui::Rect> {
+        self.empty_invites()
+            .then(|| ui::EmptyGeom::new(content, true).button)
+            .flatten()
     }
 
     /// The line under the list pane when it is the trash and the trash is
@@ -8875,7 +8957,7 @@ impl App {
     /// while the card was up. (A phone, and a share gvfs mounts or unmounts,
     /// are announced: [`App::gio_heard`] lists again for them.)
     fn refresh_mounts(&mut self) {
-        if self.mounts.is_some() {
+        if self.mounts.is_some() || self.sidebar.follows_drives() {
             self.udisks().ask(crate::mounts::Request::List);
         }
     }
@@ -9126,9 +9208,16 @@ impl App {
                     phones,
                     shares,
                 } => {
+                    self.sidebar.listed(&devices, &phones, &shares);
                     if let Some(card) = &mut self.mounts {
                         card.update(devices, phones, shares);
                     }
+                }
+                // Asked for the left pane, which then has no drives in it: a
+                // machine without udisks2 is not told so every time it opens
+                // a window.
+                Reply::Failed(message) if to == Request::List && self.mounts.is_none() => {
+                    log::info!("no drives to list: {message}");
                 }
                 Reply::Failed(message) if to == Request::List => {
                     self.toasts.error(message, now);
@@ -9156,18 +9245,23 @@ impl App {
                             card.finish();
                         }
                     }
+                    refresh = true;
+                    if let (Some(row), Reply::Mounted(path)) = (&row, &done) {
+                        if self.sidebar_mounted(row, path, now) {
+                            continue;
+                        }
+                    }
                     let said = match done {
                         Reply::Mounted(path) => format!("Mounted at {}", path.display()),
                         Reply::Ejected => "Safe to remove".to_string(),
                         _ => "Unmounted".to_string(),
                     };
                     self.toasts.notice(said, now);
-                    refresh = true;
                 }
             }
         }
-        if refresh && self.mounts.is_some() {
-            self.udisks().ask(Request::List);
+        if refresh {
+            self.refresh_mounts();
         }
         true
     }
@@ -12138,7 +12232,8 @@ impl App {
             // `F5` is for the ones it cannot: a network mount, a server, a
             // drive whose changes nobody announces — and for a person who
             // wants to be sure.
-            C::Refresh => self.refresh_all(now),
+            C::Refresh => self.refresh_shown(now),
+            C::ToggleSidebar => self.toggle_sidebar(now),
             C::ToggleTypeToJump => self.toggle_type_to_jump(now),
             // `r` in the trash is the same verb as `Enter`: a restore *is* the
             // move back to the name it had, which is the closest thing to a
@@ -13395,6 +13490,10 @@ impl App {
                 // while a modal card is up — the hit test above never
                 // produces them — and the `×` is closed by `click` itself.
                 Control::Row(..)
+                | Control::Place(_)
+                | Control::PlaceEject(_)
+                | Control::Tool(_)
+                | Control::EmptyNewFolder
                 | Control::Divider(_)
                 | Control::Tab(_)
                 | Control::TabClose(_)
@@ -13514,6 +13613,10 @@ impl App {
                 }
             }
             Control::Row(..)
+            | Control::Place(_)
+            | Control::PlaceEject(_)
+            | Control::Tool(_)
+            | Control::EmptyNewFolder
             | Control::Divider(_)
             | Control::Tab(_)
             | Control::TabClose(_)
@@ -13657,6 +13760,53 @@ impl App {
             pick: self.pick_button(),
             types: self.type_chip(),
             trash: self.trash_chip().or_else(|| self.snapshot_chip()),
+            tools: Some(self.tools()),
+        }
+    }
+
+    /// The toolbar's buttons as this tab has them: which would do something,
+    /// and which view the View button would go to.
+    fn tools(&self) -> chrome::Tools {
+        let tab = self.tab();
+        let can = |command| self.refusal(command).is_none();
+        chrome::Tools {
+            back: tab.history.can_go_back(),
+            forward: tab.history.can_go_forward(),
+            // Out of the trash, a search, an archive or a server is up too.
+            up: tab.virtual_kind().is_some() || tab.cwd.path().parent().is_some(),
+            search: can(Command::SearchName),
+            make: can(Command::NewFolder),
+            grid: self.view_of() == View::Grid,
+        }
+    }
+
+    /// What a toolbar button runs: the command its keys run, so that a refusal
+    /// and a toast are the key's.
+    fn tool_command(tool: chrome::Tool) -> Command {
+        match tool {
+            chrome::Tool::Back => Command::HistoryBack,
+            chrome::Tool::Forward => Command::HistoryForward,
+            chrome::Tool::Up => Command::GoUp,
+            chrome::Tool::Search => Command::SearchName,
+            chrome::Tool::View => Command::ToggleView,
+            chrome::Tool::NewFolder => Command::NewFolder,
+        }
+    }
+
+    /// A toolbar button's tooltip: what it does, and the key that does it.
+    fn tool_tip(&self, tool: chrome::Tool) -> String {
+        let words = match tool {
+            chrome::Tool::Back => "Back",
+            chrome::Tool::Forward => "Forward",
+            chrome::Tool::Up => "Up one folder",
+            chrome::Tool::Search => "Search",
+            chrome::Tool::View if self.view_of() == View::Grid => "List view",
+            chrome::Tool::View => "Grid view",
+            chrome::Tool::NewFolder => "New folder",
+        };
+        match self.keymap.binding_label(Self::tool_command(tool)) {
+            Some(key) => format!("{words} ({key})"),
+            None => words.to_string(),
         }
     }
 
@@ -13881,6 +14031,11 @@ impl App {
             if !self.preview.is_picture() {
                 self.preview.wheel(rows, now);
             }
+            return;
+        }
+        if layout.in_parent(at) && self.shows_places() {
+            // Held to its travel where it is laid out.
+            self.sidebar.scroll = (self.sidebar.scroll - points).max(0.0);
             return;
         }
         if layout.in_parent(at) {
@@ -14412,6 +14567,25 @@ impl App {
                 }
                 rect
             }
+            Control::Place(index) => {
+                let rect = geom
+                    .places
+                    .rows
+                    .get(index)
+                    .map_or(egui::Rect::ZERO, |row| row.rect);
+                self.open_sidebar_row(index, now);
+                rect
+            }
+            Control::PlaceEject(index) => {
+                let rect = geom
+                    .places
+                    .rows
+                    .get(index)
+                    .and_then(|row| row.eject)
+                    .unwrap_or(egui::Rect::ZERO);
+                self.eject_sidebar_row(index);
+                rect
+            }
             // A press on the track pages towards it, as every scrollbar does,
             // whichever bar it is. A press on the thumb does nothing yet: it
             // is the start of a drag, which the press site records
@@ -14611,6 +14785,15 @@ impl App {
                 self.open_app_menu();
                 geom.top.menu.unwrap_or(self.menu_button)
             }
+            Control::Tool(tool) => {
+                self.run(Self::tool_command(tool), geom.page, now);
+                geom.top.tool(tool).unwrap_or(egui::Rect::ZERO)
+            }
+            Control::EmptyNewFolder => {
+                let button = self.empty_button(geom.list);
+                self.run(Command::NewFolder, geom.page, now);
+                button.unwrap_or(egui::Rect::ZERO)
+            }
             Control::Action(_)
             | Control::PanelRow(_)
             | Control::RowButton(..)
@@ -14801,6 +14984,15 @@ impl App {
                 .as_ref()
                 .and_then(|parent| parent.dir.row(index))
                 .map(|entry| (entry.path.clone(), entry.is_dir())),
+            // A place on this disk; a server or the trash is a view of its own
+            // and not a folder a tab can be made on.
+            Control::Place(index) => self
+                .sidebar_items()
+                .into_iter()
+                .nth(index)
+                .and_then(|item| item.target)
+                .filter(|target| target.is_dir())
+                .map(|target| (target, true)),
             _ => None,
         };
         // A *file* opens a tab on the directory it is in, with the cursor on
@@ -15043,6 +15235,7 @@ impl App {
             reverse: self.mgr.sort_reverse,
             parent_open: !self.dividers.collapsed(Side::Parent),
             preview_open: self.preview_open(),
+            places: self.shows_places(),
             type_to_jump: self.mgr.type_to_jump,
             appearance: self.theme_mode,
         };
@@ -16438,15 +16631,31 @@ impl App {
         let lit = target.filter(|_| valid);
 
         // The hold-to-open timer, and the two panes' edge bands.
-        if let Some(drag) = self.drag.as_mut() {
-            drag.spring.aim(lit.filter(|t| t.is_row()), now);
-        }
-        let sprung = self
-            .drag
-            .as_mut()
-            .and_then(|drag| drag.spring.fired(now))
-            .and_then(|target| self.dest_of(target));
-        if let Some(dest) = sprung {
+        //
+        // A folder springs only where the files could be dropped: a hold over
+        // one being dragged into itself is going nowhere. Another tab springs
+        // whatever folder it shows, because going there is not dropping there:
+        // it may be the way to a folder inside it, or a tab of the folder the
+        // files came from.
+        let active = self.tabs.active_index();
+        let held = target.filter(|target| match target {
+            dnd::Target::Row(..) => valid,
+            // …the trash apart: a drop there is the end of the trip.
+            dnd::Target::Place(_) => {
+                valid && dest.as_deref() != Some(Path::new(crate::trashview::URL))
+            }
+            dnd::Target::Tab(index) => *index != active,
+            _ => false,
+        });
+        let sprung = self.drag.as_mut().and_then(|drag| {
+            drag.spring.aim(held, now);
+            drag.spring.fired(now)
+        });
+        if let Some(dnd::Target::Tab(index)) = sprung {
+            if self.tabs.switch_to(index) {
+                self.tab_changed(now);
+            }
+        } else if let Some(dest) = sprung.and_then(|target| self.dest_of(target)) {
             // macOS's spring-loaded folder: the pane you are dragging over
             // *goes there*, so a drag can reach anywhere without being let go.
             self.navigate(dest, now);
@@ -16463,15 +16672,25 @@ impl App {
             self.reattach_panes();
             self.targets.tick(None, None, now);
             match (drag, dest.filter(|_| valid)) {
-                (Some(_), Some(dest)) => self.drop_here(&paths, &dest, verb, now),
+                (Some(drag), Some(dest)) => {
+                    let into = target
+                        .and_then(|target| Some((target, zones.rect_of(target)?)))
+                        .map_or(at, |(target, rect)| self.landing_at(target, rect, at));
+                    self.land(drag, into, &dest, now);
+                    self.drop_here(&paths, &dest, verb, now);
+                }
                 (Some(drag), None) => self.spring_home(drag, now),
                 (None, _) => {}
             }
             return None;
         }
+        let label = match dest.as_deref().filter(|_| valid) {
+            Some(dest) if dest == Path::new(crate::trashview::URL) => "Move to trash",
+            _ => verb.label(),
+        };
         Some(DragFrame {
             at,
-            verb,
+            label,
             target: lit,
         })
     }
@@ -16501,6 +16720,7 @@ impl App {
                 .parent
                 .as_ref()
                 .map(|parent| parent.path().to_path_buf()),
+            dnd::Target::Place(index) => self.sidebar_drop(index),
             dnd::Target::Crumb(index) => self
                 .path_bar
                 .1
@@ -16575,6 +16795,12 @@ impl App {
     /// directory. Conflicts open the same dialog, the journal gets the same
     /// records, and `u` takes any of it back.
     fn drop_here(&mut self, paths: &[PathBuf], dest: &Path, verb: dnd::Verb, now: Instant) {
+        // The trash takes files by its own road, whatever is held: there is no
+        // copying or linking something into it.
+        if dest == Path::new(crate::trashview::URL) {
+            self.run_confirm(Confirm::new(ConfirmKind::Trash, paths.to_vec()), now);
+            return;
+        }
         // PLAN §7.1's target seam already hands this function a `Vec<PathBuf>`
         // and a destination, and PLAN §7.6's `p` already reads its meaning off
         // the two ends — so **dropping local files onto a remote pane uploads
@@ -16617,6 +16843,46 @@ impl App {
                 Some(LinkKind::Absolute),
                 now,
             ),
+        }
+    }
+
+    /// The middle of the picture a drop goes into: a row's icon, a tile's, a
+    /// chip. A pane's own background is where the hand already is.
+    fn landing_at(&self, target: dnd::Target, rect: egui::Rect, at: egui::Pos2) -> egui::Pos2 {
+        match target {
+            dnd::Target::Pane(_) => at,
+            dnd::Target::Row(Column::List, _) if self.view_of() == View::Grid => {
+                egui::pos2(rect.center().x, rect.center().y - grid::TILE_LABEL / 2.0)
+            }
+            dnd::Target::Row(..) | dnd::Target::Place(_) => egui::pos2(
+                // Near enough for a place too, whose icons are one size.
+                rect.left() + ui::ROW_PAD_X + self.scale.icon / 2.0,
+                rect.center().y,
+            ),
+            dnd::Target::Crumb(_) | dnd::Target::Tab(_) => rect.center(),
+        }
+    }
+
+    /// A drop that is going somewhere: the ghost goes in, and the folder gives.
+    /// With less motion asked for the ghost is gone at once, as it was before
+    /// there was any of this, and the ring fading says where.
+    fn land(&mut self, drag: Drag, into: egui::Pos2, dest: &Path, now: Instant) {
+        if crate::motion::reduced() {
+            return;
+        }
+        self.landing = Some(Landing {
+            flight: dnd::Landing::new(drag.at, into, drag.paths.len(), now),
+            label: drag.label,
+            face: drag.face,
+        });
+        self.bounce_at(dest, now + dnd::LANDING);
+    }
+
+    /// The folder's own half of it, which a drop from another application has
+    /// too: that ghost is the compositor's.
+    fn bounce_at(&mut self, dest: &Path, from: Instant) {
+        if !crate::motion::reduced() {
+            self.bounce = Some((dest.to_path_buf(), dnd::Bounce::new(from)));
         }
     }
 
@@ -16996,6 +17262,7 @@ impl App {
             }
             None => self.cwd(),
         };
+        self.bounce_at(&dest, now);
         // The trash among them, which files are not copied into.
         self.drop_here(&paths, &dest, dnd::Verb::Copy, now);
     }
@@ -17948,7 +18215,7 @@ impl App {
 
         // Layout first: a page is however many rows fit, so the keys cannot be
         // routed until the panes have been measured. It is measured *again*
-        // afterwards, because `t` and `Ctrl+c` change whether there is a tab
+        // afterwards, because `t` and `Ctrl+w` change whether there is a tab
         // strip and therefore how tall the panes are — painting this frame with
         // the pre-keystroke geometry would leave the strip a frame behind the
         // key that asked for it, on a frame nothing would follow.
@@ -18166,7 +18433,31 @@ impl App {
             .as_ref()
             .map(|parent| parent.scroll_rows(now))
             .unwrap_or(0.0);
-        let parent_len = self.tab().parent.as_ref().map(|p| p.dir.len()).unwrap_or(0);
+        // The left pane shows the places or the parent folder. Where it is the
+        // places, the parent has no rows this frame: nothing to point at, to
+        // drop on, to scroll or to draw.
+        let showing_places = self.shows_places();
+        let parent_len = self
+            .tab()
+            .parent
+            .as_ref()
+            .filter(|_| !showing_places)
+            .map_or(0, |parent| parent.dir.len());
+        self.tick_sidebar();
+        let place_items = if showing_places {
+            self.sidebar_items()
+        } else {
+            Vec::new()
+        };
+        let lay_places = |scroll: f32| {
+            if showing_places && !layout.collapsed[0] {
+                crate::sidebar::geometry(layout.parent, &place_items, scroll)
+            } else {
+                crate::sidebar::Geometry::nowhere()
+            }
+        };
+        let places = lay_places(self.sidebar.scroll);
+        self.sidebar.scroll = self.sidebar.scroll.clamp(0.0, places.travel);
         // The two scrollbars, measured once for the hit test, the press and
         // the paint, in rows of each pane — a row of tiles in the grid, as the
         // wheel counts them.
@@ -18627,6 +18918,16 @@ impl App {
                         // The app menu's button, at the other end of the row
                         // from the cluster: nothing is laid over it.
                         .or_else(|| hit(top_geom.menu, Control::MenuButton))
+                        // The toolbar's, but only those that would do
+                        // something: a grey arrow takes no hover and no press.
+                        .or_else(|| {
+                            let live = self.tools();
+                            top_geom
+                                .tools
+                                .iter()
+                                .find(|(tool, rect)| rect.contains(p) && live.enabled(*tool))
+                                .map(|(tool, _)| Control::Tool(*tool))
+                        })
                         // The three chips that were only ever labels until now.
                         // Order does not matter between them — the cluster is
                         // laid out left to right with no overlap — so they are
@@ -18667,6 +18968,12 @@ impl App {
                         .find(|(_, bar)| bar.is_some_and(|bar| bar.contains(p)))
                         .map(|(column, _)| Control::Bar(Bar::Pane(column)))
                 })
+                // An empty folder's one button, which has no row to be behind.
+                .or_else(|| {
+                    self.empty_button(list_content)
+                        .filter(|rect| rect.contains(p))
+                        .map(|_| Control::EmptyNewFolder)
+                })
                 .or_else(|| {
                     grid::pane_at(
                         list_content,
@@ -18694,6 +19001,15 @@ impl App {
                         self.scale.row_height,
                     )
                     .map(|index| Control::Row(Column::Parent, index))
+                })
+                .or_else(|| {
+                    places.at(p).map(|(index, eject)| {
+                        if eject {
+                            Control::PlaceEject(index)
+                        } else {
+                            Control::Place(index)
+                        }
+                    })
                 })?;
             Some((control, p))
         });
@@ -18904,6 +19220,7 @@ impl App {
             list_scroll: scroll_rows,
             grid: metrics,
             parent: parent_content,
+            places: &places,
             parent_scroll,
             parent_page,
             list_bar,
@@ -19206,6 +19523,11 @@ impl App {
         // The geometry is built whether or not anything is being dragged: a
         // drop from another application arrives between frames, and it is
         // resolved against the frame the hand was aiming at.
+        let parent_zone = if showing_places {
+            (egui::Rect::NOTHING, egui::Rect::NOTHING)
+        } else {
+            dnd::parent_zone(&layout)
+        };
         let zones = dnd::Zones {
             strip: layout.strip,
             tabs: tab_widths.clone(),
@@ -19217,10 +19539,16 @@ impl App {
             scale: self.scale,
             list_rows: self.tab().cwd.dir.len(),
             // Not while it folds or is folded ([`dnd::parent_zone`]).
-            parent_pane: dnd::parent_zone(&layout).0,
-            parent_content: dnd::parent_zone(&layout).1,
+            // …nor while it shows the places, which are zones of their own.
+            parent_pane: parent_zone.0,
+            parent_content: parent_zone.1,
             parent_scroll,
             parent_rows: parent_len,
+            places: places
+                .rows
+                .iter()
+                .map(|row| row.rect.intersect(places.content))
+                .collect(),
         };
         self.poll_data_device(now);
         // Outside `poll_data_device`, which returns early on a session that has
@@ -19264,6 +19592,21 @@ impl App {
             .is_some_and(|home| home.spring.finished(now))
         {
             self.spring_back = None;
+        }
+        // …and so is a drop that has landed, and the folder it landed in.
+        if self
+            .landing
+            .as_ref()
+            .is_some_and(|landing| landing.flight.finished(now))
+        {
+            self.landing = None;
+        }
+        if self
+            .bounce
+            .as_ref()
+            .is_some_and(|(_, bounce)| bounce.finished(now))
+        {
+            self.bounce = None;
         }
         // …and a chip that has settled into its slot is simply a tab again.
         if self
@@ -19424,6 +19767,10 @@ impl App {
                     egui::CursorIcon::Text
                 }
                 Control::Row(..)
+                | Control::Place(_)
+                | Control::PlaceEject(_)
+                | Control::Tool(_)
+                | Control::EmptyNewFolder
                 | Control::TabClose(_)
                 | Control::TabNew
                 | Control::Crumb(_)
@@ -19875,7 +20222,31 @@ impl App {
             paint.pane(layout.preview, self.palette.mantle);
         }
 
-        if let Some(parent) = self.tab().parent.as_ref().filter(|_| parent_shown) {
+        let bump = self
+            .bounce
+            .as_ref()
+            .map(|(dest, bounce)| (dest.as_path(), bounce.scale(now)));
+        if parent_shown && showing_places {
+            // Laid out again for a pane that is folding, which has no rows to
+            // point at and still has them to show on its way out.
+            let sliding =
+                crate::sidebar::geometry(layout.parent, &place_items, self.sidebar.scroll);
+            crate::sidebar::paint(
+                &paint,
+                &sliding,
+                &place_items,
+                self.sidebar_here(&place_items),
+                bump,
+                &self.hovers,
+                &self.ripples,
+            );
+        }
+        if let Some(parent) = self
+            .tab()
+            .parent
+            .as_ref()
+            .filter(|_| parent_shown && !showing_places)
+        {
             paint.listing(ListView {
                 pane: layout.parent,
                 ground: self.palette.mantle,
@@ -19924,8 +20295,10 @@ impl App {
                 // The walk measures the directory you are in, not the one
                 // above it — and the parent column's linemode is off anyway.
                 folders: None,
-                // The parent is a real folder, never the trash.
-                empty_note: None,
+                // The parent has the folder on screen in it, and is never
+                // empty for long enough to say so.
+                empty: ui::Empty::default(),
+                bump,
             });
         }
         self.paint_scrollbar(&paint, Column::Parent, parent_bar, now);
@@ -19975,7 +20348,12 @@ impl App {
                 .filter(|f| !f.is_empty() && self.tab().hits.is_none()),
             // An empty trash says how long it keeps things, since there is no
             // chip to hover while there is nothing in it.
-            empty_note: keep_note.as_deref(),
+            empty: ui::Empty {
+                title: self.empty_title(),
+                note: keep_note.as_deref(),
+                invite: self.empty_invites(),
+            },
+            bump,
         };
         match (&metrics, &self.thumbs) {
             // PLAN §2's grid. Same directory, same cursor, same selection and
@@ -19998,7 +20376,8 @@ impl App {
                     flip: list_view.flip,
                     slow_load: list_view.slow_load,
                     git: list_view.git,
-                    empty_note: list_view.empty_note,
+                    empty: list_view.empty,
+                    bump: list_view.bump,
                 },
             ),
             // The list, and the impossible case where a grid is wanted but its
@@ -20339,6 +20718,15 @@ impl App {
                     &self.hovers,
                     &self.ripples,
                 );
+                for (tool, rect) in &top_geom.tools {
+                    let warm = self.hovers.hover(Control::Tool(*tool));
+                    if warm > 0.0 && !self.overlay_open() {
+                        chrome::tip(&paint, area, *rect, &[self.tool_tip(*tool)], 1, warm);
+                    }
+                }
+                if parent_shown && showing_places && !self.overlay_open() {
+                    self.place_tips(&paint, area, &places, &place_items);
+                }
             }
         }
 
@@ -20529,7 +20917,7 @@ impl App {
                     icon: drag.face.icon(&self.theme, &self.palette),
                     name: &drag.label,
                     count: dnd::ghost_badge(drag.paths.len()),
-                    verb: frame.verb.label(),
+                    verb: frame.label,
                 },
                 1.0,
             );
@@ -20557,6 +20945,31 @@ impl App {
                     1.0,
                 );
             }
+        }
+        // The one that was let go over a folder, on its way into it. Drawn
+        // where it was let go and then moved as one picture, so the name and
+        // the count shrink with the card they are on.
+        if let Some(landing) = &self.landing {
+            let layer = painter.layer_id();
+            let start = painter.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+            let cards = dnd::ghost_cards(landing.flight.at(), landing.flight.count(), ghost_row);
+            paint.ghost(
+                &cards,
+                &ui::GhostFace {
+                    icon: landing.face.icon(&self.theme, &self.palette),
+                    name: &landing.label,
+                    count: dnd::ghost_badge(landing.flight.count()),
+                    // What it was going to do is being done.
+                    verb: "",
+                },
+                landing.flight.alpha(now),
+            );
+            let into = landing.flight.transform(now);
+            painter.ctx().graphics_mut(|g| {
+                let list = g.entry(layer);
+                let end = list.next_idx();
+                list.transform_range(start, end, into);
+            });
         }
         // …and the cancelled one on its way home, which outlives the drag.
         if let Some(home) = &self.spring_back {
@@ -20728,6 +21141,8 @@ impl App {
             // does — which brings its own frame with it.
             ("targets", self.targets.animating()),
             ("spring", self.spring_back.is_some()),
+            ("landing", self.landing.is_some()),
+            ("bounce", self.bounce.is_some()),
             // The strip opening a slot for a chip being carried along it, and
             // the chip's own last few points into that slot. Both are dropped
             // the moment they finish, so neither can stick on.
@@ -22314,6 +22729,10 @@ mod tests {
     /// Light and dark: the commands, the desktop, and the radios.
     mod appearance;
 
+    /// What somebody who has never pressed a key here does: clicks, drags, the
+    /// places, the toolbar, and the keys every other program has.
+    mod mouse;
+
     /// Offscreen screenshots of the real frame: a dev tool, `--ignored`.
     mod snapshot;
 
@@ -23623,6 +24042,7 @@ mod tests {
             // The parent pane and the tight rows, which most of these tests
             // measure against; `tests/mouse.rs` turns on what ships.
             let mut config = Config::default();
+            config.mgr.sidebar = df_core::config::Sidebar::Parent;
             config.mgr.view_scale = ViewScale::Compact;
             let mut app = App::for_test(config, files.clone(), state);
             settle(app.tabs.active_mut(), &app.scanner);
@@ -24724,7 +25144,14 @@ mod tests {
         };
         assert_eq!(
             ticked("View"),
-            vec!["Compact", "Modified", "Parent pane", "Preview pane"]
+            vec![
+                "Compact",
+                "Modified",
+                "Sidebar",
+                // The fixture's window is the one with the parent beside it.
+                "Parent folder in sidebar",
+                "Preview pane"
+            ]
         );
         assert_eq!(ticked("Sort"), vec!["Size", "Reverse"]);
         // On the top level or in a list a parent flies out: Edit's Paste,

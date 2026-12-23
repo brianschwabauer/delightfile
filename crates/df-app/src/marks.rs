@@ -65,6 +65,18 @@ pub enum Mark {
     Plus,
     /// An archive member that needs a password.
     Lock,
+    /// The left pane's places ([`crate::sidebar`]).
+    Home,
+    Desktop,
+    /// An arrow into a tray.
+    Download,
+    /// Two notes under one beam.
+    Music,
+    /// A framed hill and sun.
+    Picture,
+    /// A strip of film.
+    Film,
+    Trash,
 }
 
 /// The box a mark is drawn in, in ems of the size asked for: as wide as the
@@ -319,6 +331,117 @@ impl<'a> Pen<'a> {
                     .collect();
                 self.painter.add(egui::Shape::line(hoop, self.stroke()));
             }
+            Mark::Home => {
+                self.fill(
+                    vec![self.at(0.5, 0.0), self.at(1.0, 0.52), self.at(0.0, 0.52)],
+                    self.color,
+                );
+                for (from, to) in [((0.16, 0.52), (0.40, 1.0)), ((0.60, 0.52), (0.84, 1.0))] {
+                    self.painter
+                        .rect_filled(self.span(from, to), 0.0, self.color);
+                }
+                self.painter
+                    .rect_filled(self.span((0.40, 0.52), (0.60, 0.66)), 0.0, self.color);
+            }
+            Mark::Desktop => {
+                let screen = self.span((0.0, 0.06), (1.0, 0.74));
+                self.painter.rect(
+                    screen,
+                    self.radius(0.10),
+                    self.wash(),
+                    self.stroke(),
+                    StrokeKind::Inside,
+                );
+                self.painter
+                    .rect_filled(self.span((0.30, 0.86), (0.70, 0.98)), 0.0, self.color);
+            }
+            Mark::Download => {
+                self.painter
+                    .rect_filled(self.span((0.42, 0.0), (0.58, 0.40)), 0.0, self.color);
+                self.fill(
+                    vec![self.at(0.24, 0.38), self.at(0.76, 0.38), self.at(0.5, 0.68)],
+                    self.color,
+                );
+                self.line(&[
+                    self.at(0.04, 0.62),
+                    self.at(0.04, 0.94),
+                    self.at(0.92, 0.94),
+                    self.at(0.92, 0.62),
+                ]);
+            }
+            Mark::Music => {
+                self.painter
+                    .rect_filled(self.span((0.28, 0.0), (0.94, 0.18)), 0.0, self.color);
+                for (stem, head) in [((0.28, 0.36), 0.22), ((0.86, 0.94), 0.80)] {
+                    let stem = self.span((stem.0, 0.0), (stem.1, 0.80));
+                    self.painter.rect_filled(stem, 0.0, self.color);
+                    self.painter.circle_filled(
+                        self.at(head, 0.82),
+                        self.rect.height() * 0.17,
+                        self.color,
+                    );
+                }
+            }
+            Mark::Picture => {
+                let frame = self.span((0.0, 0.06), (1.0, 0.94));
+                self.painter.rect(
+                    frame,
+                    self.radius(0.10),
+                    self.wash(),
+                    self.stroke(),
+                    StrokeKind::Inside,
+                );
+                self.painter.circle_filled(
+                    self.at(0.30, 0.34),
+                    self.rect.height() * 0.10,
+                    self.color,
+                );
+                self.fill(
+                    vec![
+                        self.at(0.24, 0.80),
+                        self.at(0.60, 0.38),
+                        self.at(0.88, 0.80),
+                    ],
+                    self.color,
+                );
+            }
+            Mark::Film => {
+                let strip = self.span((0.0, 0.06), (1.0, 0.94));
+                self.painter.rect(
+                    strip,
+                    self.radius(0.08),
+                    self.wash(),
+                    self.stroke(),
+                    StrokeKind::Inside,
+                );
+                for fx in [0.10, 0.80] {
+                    for fy in [0.20, 0.44, 0.68] {
+                        let hole = self.span((fx, fy), (fx + 0.10, fy + 0.12));
+                        self.painter.rect_filled(hole, 0.0, self.color);
+                    }
+                }
+            }
+            Mark::Trash => {
+                self.painter
+                    .rect_filled(self.span((0.36, 0.0), (0.64, 0.12)), 0.0, self.color);
+                self.painter
+                    .rect_filled(self.span((0.10, 0.12), (0.90, 0.24)), 0.0, self.color);
+                let can = self.span((0.18, 0.30), (0.82, 1.0));
+                self.painter.rect(
+                    can,
+                    self.radius(0.08),
+                    self.wash(),
+                    self.stroke(),
+                    StrokeKind::Inside,
+                );
+                for fx in [0.38, 0.56] {
+                    self.painter.rect_filled(
+                        self.span((fx, 0.46), (fx + 0.07, 0.84)),
+                        0.0,
+                        self.color,
+                    );
+                }
+            }
         }
     }
 
@@ -396,7 +519,7 @@ fn inset(points: &[Pos2], by: f32) -> Vec<Pos2> {
 mod tests {
     use super::*;
 
-    const ALL: [Mark; 12] = [
+    const ALL: [Mark; 19] = [
         Mark::Folder,
         Mark::File,
         Mark::Link,
@@ -409,6 +532,13 @@ mod tests {
         Mark::Server,
         Mark::Plus,
         Mark::Lock,
+        Mark::Home,
+        Mark::Desktop,
+        Mark::Download,
+        Mark::Music,
+        Mark::Picture,
+        Mark::Film,
+        Mark::Trash,
     ];
 
     /// One frame at `ppp` with `mark` painted in it: its box and its shapes.

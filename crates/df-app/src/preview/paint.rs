@@ -1533,6 +1533,8 @@ fn directory_body(
             // for the pane you are standing in (PLAN §1).
             None,
             columns,
+            // …and nothing is dropped into a folder nobody is in.
+            1.0,
         );
         if alpha < 1.0 {
             // The crossfade, done by veiling rather than by re-tinting every

@@ -21,6 +21,17 @@ pub fn runtime_dir() -> Option<PathBuf> {
     Some(std::env::temp_dir())
 }
 
+/// A folder macOS makes under home. The names on disk are English whatever
+/// the language Finder shows them in, and videos are `Movies`.
+pub fn user_folder(which: crate::path::UserFolder) -> Option<PathBuf> {
+    use crate::path::UserFolder;
+    let name = match which {
+        UserFolder::Videos => "Movies",
+        other => other.name(),
+    };
+    Some(home()?.join(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

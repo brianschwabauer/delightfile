@@ -454,6 +454,7 @@ pub struct AppFacts {
     pub parent_open: bool,
     pub preview_open: bool,
     /// Whether the left pane shows the places rather than the parent folder.
+    pub places: bool,
     /// Whether letters typed into the list jump to a name.
     pub type_to_jump: bool,
     /// Which side this session asked for, for Appearance's radios: the
@@ -640,10 +641,11 @@ pub fn app_items(
     // folder menu, which is about the folder, has no business carrying it.
     let mut view = view_items(facts.scale, facts.hidden, facts.linemode, keymap, &refused);
     view.push(
-        run("Parent pane", C::ToggleParent, true)
+        run("Sidebar", C::ToggleParent, true)
             .check(facts.parent_open)
             .after_gap(),
     );
+    view.push(run("Parent folder in sidebar", C::ToggleSidebar, true).check(!facts.places));
     view.push(run("Preview pane", C::TogglePreview, true).check(facts.preview_open));
     view.push(run("Reset pane widths", C::ResetPanes, true));
     let sort = sort_items(facts.sort, facts.reverse, keymap, &refused);
@@ -2738,6 +2740,7 @@ mod tests {
             reverse: false,
             parent_open: true,
             preview_open: true,
+            places: true,
             type_to_jump: false,
             appearance: ThemeMode::Auto,
         }
@@ -2944,14 +2947,15 @@ mod tests {
         // View ends with a group of its own for the panes: the two side
         // panes and what the left one lists as ticks, and the reset.
         let view = row(&rows, "View").submenu.as_ref().expect("a list");
-        let tail: Vec<(&str, bool)> = view[view.len() - 3..]
+        let tail: Vec<(&str, bool)> = view[view.len() - 4..]
             .iter()
             .map(|i| (i.label.as_str(), i.gap_before))
             .collect();
         assert_eq!(
             tail,
             vec![
-                ("Parent pane", true),
+                ("Sidebar", true),
+                ("Parent folder in sidebar", false),
                 ("Preview pane", false),
                 ("Reset pane widths", false),
             ]
@@ -3263,8 +3267,8 @@ mod tests {
             // the window rather than the folder, and is the one part of it
             // the folder menu leaves out.
             if label == "View" {
-                let panes = app_list.split_off(app_list.len() - 3);
-                assert_eq!(panes[0].0, "Parent pane");
+                let panes = app_list.split_off(app_list.len() - 4);
+                assert_eq!(panes[0].0, "Sidebar");
             }
             assert_eq!(list(&rows), app_list, "the two {label} lists differ");
         }
@@ -3338,6 +3342,7 @@ mod tests {
             hidden: true,
             linemode: LineMode::Mtime,
             preview_open: false,
+            places: true,
             type_to_jump: false,
             ..app_facts()
         });
@@ -3361,7 +3366,8 @@ mod tests {
                 ("Owner", false),
                 ("Tags", false),
                 ("None", false),
-                ("Parent pane", true),
+                ("Sidebar", true),
+                ("Parent folder in sidebar", false),
                 ("Preview pane", false),
                 ("Reset pane widths", false),
             ]
@@ -3372,14 +3378,11 @@ mod tests {
             .all(|i| i.checked.is_some() || i.label == "Reset pane widths"));
         assert_eq!(
             ticked(view),
-            vec!["Roomy", "Show hidden files", "Modified", "Parent pane"]
+            vec!["Roomy", "Show hidden files", "Modified", "Sidebar"]
         );
         // The panes' rows run their commands, which are unbound by default
         // and teach no key.
-        assert_eq!(
-            row(view, "Parent pane").action,
-            Action::Run(C::ToggleParent)
-        );
+        assert_eq!(row(view, "Sidebar").action, Action::Run(C::ToggleParent));
         assert_eq!(
             row(view, "Preview pane").action,
             Action::Run(C::TogglePreview)
@@ -3388,7 +3391,7 @@ mod tests {
             row(view, "Reset pane widths").action,
             Action::Run(C::ResetPanes)
         );
-        for label in ["Parent pane", "Preview pane", "Reset pane widths"] {
+        for label in ["Sidebar", "Preview pane", "Reset pane widths"] {
             assert_eq!(row(view, label).keys, "", "{label} is unbound");
         }
         use Command as C;
@@ -3406,7 +3409,7 @@ mod tests {
         let view = row(&rows, "View").submenu.as_ref().expect("a list");
         assert_eq!(
             ticked(view),
-            vec!["Compact", "Size", "Parent pane", "Preview pane"]
+            vec!["Compact", "Size", "Sidebar", "Preview pane"]
         );
     }
 

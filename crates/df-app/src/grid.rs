@@ -946,9 +946,10 @@ pub struct GridView<'a> {
     /// list and bright in the grid is the same directory telling you two
     /// different things depending on which key you last pressed.
     pub git: Option<&'a df_core::git::RepoStatus>,
-    /// The line under "empty", as the list has it
-    /// ([`crate::ui::ListView::empty_note`]).
-    pub empty_note: Option<&'a str>,
+    /// What it says with nothing in it, and the folder a drop is landing in,
+    /// as the list has them ([`crate::ui::ListView`]).
+    pub empty: crate::ui::Empty<'a>,
+    pub bump: Option<(&'a std::path::Path, f32)>,
 }
 
 /// Draw a directory as a wall of tiles.
@@ -977,15 +978,19 @@ pub fn paint(paint: &crate::ui::Painting<'_>, view: GridView<'_>) {
         flip,
         slow_load,
         git,
-        empty_note,
+        empty,
+        bump,
     } = view;
     let content = crate::ui::content_rect(pane);
-    // The same sentence the list would show — "empty", "still reading", the
+    // The same thing the list would show — an empty folder, "Loading…", the
     // reason it could not be read. A grid of nothing and a list of nothing are
     // the same fact and must not be two different messages.
+    if crate::ui::nothing_in(dir) {
+        paint.empty_state(content, &empty, hovers, ripples);
+        return;
+    }
     if let Some(message) = paint.pane_state_message(dir, slow_load) {
         paint.quiet_label(content, &message);
-        paint.empty_note(content, dir, empty_note);
         return;
     }
     let painter = paint.painter.with_clip_rect(content);
@@ -1099,7 +1104,8 @@ pub fn paint(paint: &crate::ui::Painting<'_>, view: GridView<'_>) {
                     ICON_TILE,
                     paint.nerd,
                     crate::chrome::fade(mute(icon.color, ground, lifted || cut, ignored), alpha),
-                    1.0,
+                    bump.filter(|(path, _)| *path == entry.path)
+                        .map_or(1.0, |(_, scale)| scale),
                 );
             }
         }
@@ -1738,7 +1744,8 @@ mod tests {
                             flip: flip.as_ref(),
                             slow_load: false,
                             git: None,
-                            empty_note: None,
+                            empty: crate::ui::Empty::default(),
+                            bump: None,
                         },
                     );
                 }

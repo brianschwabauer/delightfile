@@ -396,6 +396,7 @@ mod tests {
             sort: SortBy::Natural,
             reverse: false,
             parent_open: true,
+            places: true,
             type_to_jump: false,
             preview_open: true,
             appearance: ThemeMode::Auto,

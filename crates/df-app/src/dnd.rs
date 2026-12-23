@@ -88,10 +88,10 @@ pub fn verb_for(ctrl: bool, alt: bool) -> Verb {
 
 /// Somewhere a drop can land.
 ///
-/// Four kinds, and all four are things already on screen that already mean a
+/// Five kinds, and all five are things already on screen that already mean a
 /// directory (PLAN §7.1): a directory row in either listing pane, a pane's own
-/// background (which *is* that pane's cwd), a breadcrumb segment, and a tab
-/// chip. Nothing new is drawn to make a drop possible — the affordance is the
+/// background (which *is* that pane's cwd), a breadcrumb segment, a tab chip,
+/// and a place in the left pane. Nothing new is drawn to make a drop possible — the affordance is the
 /// highlight, not a landing strip that appears when you pick something up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -106,15 +106,9 @@ pub enum Target {
     /// A tab chip, meaning that tab's cwd (PLAN §2's "drop on a tab header
     /// targets that tab's cwd").
     Tab(usize),
-}
-
-impl Target {
-    /// Is this a row, and therefore something a hold can spring open? The
-    /// panes, crumbs and tabs are places you are already looking at — there is
-    /// nothing for holding over one to reveal.
-    pub fn is_row(self) -> bool {
-        matches!(self, Target::Row(..))
-    }
+    /// A row of the left pane's places, meaning where it goes
+    /// ([`crate::sidebar`]). The trash is one of them.
+    Place(usize),
 }
 
 /// Where this frame drew everything a drop can land on.
@@ -149,6 +143,9 @@ pub struct Zones {
     pub parent_content: egui::Rect,
     pub parent_scroll: f32,
     pub parent_rows: usize,
+    /// The places' rows, each clipped to the pane, where the left pane shows
+    /// them; empty where it shows the parent folder.
+    pub places: Vec<egui::Rect>,
 }
 
 /// The parent column's pane and content rects as a drop zone: the layout's,
@@ -201,6 +198,11 @@ impl Zones {
                 .get(index)
                 .copied()
                 .filter(|rect| rect.is_positive()),
+            Target::Place(index) => self
+                .places
+                .get(index)
+                .copied()
+                .filter(|rect| rect.is_positive()),
             Target::Tab(index) => {
                 let strip = self.strip?;
                 crate::chrome::tab_rects(strip, &self.tabs)
@@ -239,6 +241,13 @@ pub fn target_at(
     }
     if let Some(index) = zones.crumbs.iter().position(|rect| rect.contains(pos)) {
         return Some(Target::Crumb(index));
+    }
+    if let Some(index) = zones
+        .places
+        .iter()
+        .position(|rect| rect.is_positive() && rect.contains(pos))
+    {
+        return Some(Target::Place(index));
     }
     for (column, pane, content, scroll, rows, metrics) in [
         (
@@ -609,6 +618,101 @@ impl SpringBack {
     }
 }
 
+// ── The landing (a drop that went somewhere) ────────────────────────────────
+
+/// How long the card takes to go into the folder it was let go over. Half of
+/// [`SPRING_BACK`]: the files are already on their way, and this is only
+/// saying where.
+pub const LANDING: Duration = Duration::from_millis(200);
+
+/// How long the folder takes to settle again once they are in it.
+pub const BOUNCE: Duration = Duration::from_millis(340);
+
+/// How small the card is by the time it is gone, and how much bigger the
+/// folder's icon gets at the height of its bounce (a quarter: a two-point
+/// swell on a row's icon, which is as little as can be seen).
+const LANDED_SCALE: f32 = 0.12;
+const BOUNCE_LIFT: f32 = 0.38;
+
+/// The ghost shrinking into what it was dropped on.
+///
+/// Until now it vanished on the frame the button came up, and whether the
+/// files had gone into that folder, into the one beside it or nowhere was for
+/// the listing to say a moment later.
+#[derive(Debug, Clone, Copy)]
+pub struct Landing {
+    at: egui::Pos2,
+    into: egui::Pos2,
+    count: usize,
+    tween: Tween,
+}
+
+impl Landing {
+    /// From the pointer at `at` to the middle of the thing dropped on.
+    pub fn new(at: egui::Pos2, into: egui::Pos2, count: usize, now: Instant) -> Landing {
+        Landing {
+            at,
+            into,
+            count,
+            tween: Tween::new(0.0, 1.0, LANDING, Easing::Linear, now),
+        }
+    }
+
+    /// Where the pointer let go, which is where the cards are laid out; what
+    /// moves them is [`Landing::transform`].
+    pub fn at(&self) -> egui::Pos2 {
+        self.at
+    }
+
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// The whole card, words and all, on its way in: slowly off the hand and
+    /// fast into the folder, as something let go of is.
+    pub fn transform(&self, now: Instant) -> egui::emath::TSTransform {
+        let t = self.tween.progress(now).powi(2);
+        let scale = 1.0 + (LANDED_SCALE - 1.0) * t;
+        let at = self.at + (self.into - self.at) * t;
+        egui::emath::TSTransform::new(at.to_vec2() - self.at.to_vec2() * scale, scale)
+    }
+
+    /// Solid until it is nearly there.
+    pub fn alpha(&self, now: Instant) -> f32 {
+        1.0 - self.tween.progress(now).powi(4)
+    }
+
+    pub fn finished(&self, now: Instant) -> bool {
+        self.tween.finished(now)
+    }
+}
+
+/// The folder taking what was dropped in it: its icon swells, dips and
+/// settles.
+#[derive(Debug, Clone, Copy)]
+pub struct Bounce {
+    tween: Tween,
+}
+
+impl Bounce {
+    /// Beginning at `from`, which is when the card arrives.
+    pub fn new(from: Instant) -> Bounce {
+        Bounce {
+            tween: Tween::new(0.0, 1.0, BOUNCE, Easing::Linear, from),
+        }
+    }
+
+    /// How big the icon is, 1.0 at both ends.
+    pub fn scale(&self, now: Instant) -> f32 {
+        let t = self.tween.progress(now);
+        1.0 + BOUNCE_LIFT * (t * std::f32::consts::PI * 1.5).sin() * (1.0 - t).powi(2)
+    }
+
+    pub fn finished(&self, now: Instant) -> bool {
+        self.tween.finished(now)
+    }
+}
+
 // ── The drag-out payload ────────────────────────────────────────────────────
 
 /// The private mime that marks an offer as delightfile's.
@@ -689,6 +793,7 @@ mod tests {
             parent_content,
             parent_scroll: 0.0,
             parent_rows: 20,
+            places: Vec::new(),
         }
     }
 
@@ -1017,6 +1122,31 @@ mod tests {
         assert_eq!(spring.deadline(), None);
         assert_eq!(spring.fired(due), None);
         assert_eq!(spring.progress(due), 0.0);
+    }
+
+    /// The card starts exactly where the hand let go of it and ends as a speck
+    /// in the middle of what it was dropped on, gone; the folder's icon swells
+    /// after that and is its own size at both ends.
+    #[test]
+    fn a_drop_shrinks_into_its_folder_and_the_folder_gives() {
+        let t0 = Instant::now();
+        let (at, into) = (egui::pos2(300.0, 200.0), egui::pos2(40.0, 90.0));
+        let landing = Landing::new(at, into, 2, t0);
+        assert_eq!(landing.transform(t0) * at, at);
+        assert_eq!(landing.transform(t0).scaling, 1.0);
+        assert_eq!(landing.alpha(t0), 1.0);
+        let end = t0 + LANDING;
+        assert!((landing.transform(end) * at - into).length() < 1e-2);
+        assert!(landing.transform(end).scaling < 0.2 && landing.alpha(end) < 1e-3);
+        assert!(landing.finished(end));
+
+        let bounce = Bounce::new(end);
+        assert_eq!(bounce.scale(t0), 1.0, "not before the card is there");
+        let peak = (0..=40)
+            .map(|i| bounce.scale(end + BOUNCE.mul_f32(i as f32 / 40.0)))
+            .fold(0.0, f32::max);
+        assert!((1.15..1.3).contains(&peak), "{peak}");
+        assert!((bounce.scale(end + BOUNCE) - 1.0).abs() < 1e-3);
     }
 
     /// The cancel: from where it was let go to where it came from, overshooting

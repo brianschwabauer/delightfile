@@ -489,6 +489,22 @@ no preference, or no portal, is dark. `theme-auto`, `theme-dark` and `theme-ligh
 Appearance list in the app menu, unbound by default) change the side for the session
 without touching the file.
 
+The left pane is a list of places: home and its folders, the trash, the pins and any
+`[goto]` rows of your own, and the drives. All of them take a dropped file. `[mgr] sidebar
+= "parent"` shows the folder above there instead, as yazi does, and so does the app menu's
+View ▸ Parent folder in sidebar.
+
+A letter is a command. `type_to_jump` makes typing go to the file that starts with what was
+typed, as other file managers do; every command keeps its other keys and its place in the
+menus. It is under Find in the app menu too.
+
+```toml
+[mgr]
+sidebar = "places"      # places or parent
+type_to_jump = false
+view_scale = "comfortable"   # compact, comfortable or roomy
+```
+
 `[mgr] trash_keep_days` is how many days the trash keeps things before they go for good,
 counted from the deletion date each item's record carries. It defaults to 30, and `0`
 keeps everything until the trash is emptied by hand.

@@ -5,10 +5,9 @@
 //! ([`df_core::state::pins`]), because a keystroke made it and the program
 //! never writes config. `[goto]` is the other half: the owner's own table in
 //! `delightfile.toml`, which stays exactly as written and stays in charge.
-//! There is **no sidebar**. A column of favourites would be a fourth pane
-//! fighting the three for width, and a surface the keyboard would have to be
-//! moved into; everything here is a list that comes up when asked for and goes
-//! away again.
+//! The left pane lists them ([`super::sidebar`]) for the hand on the mouse;
+//! everything here is a list that comes up when asked for and goes away again,
+//! for the one on the keyboard.
 //!
 //! ## The goto table
 //!
@@ -253,6 +252,14 @@ impl Place {
         finder::shorten_home(&self.target, home)
     }
 
+    /// What it is called: the name the shipped table gives it, else its
+    /// folder's.
+    pub fn title(&self, home: Option<&Path>) -> String {
+        self.name
+            .clone()
+            .unwrap_or_else(|| folder_name(&self.label(home)))
+    }
+
     /// The key that goes there, as the registry teaches it (`g w`), or none.
     pub fn key(&self, keymap: &Registry) -> Option<String> {
         self.slot
@@ -359,7 +366,7 @@ pub(super) fn card_places(
         .map(|place| {
             let label = place.label(home);
             crate::mounts::Place {
-                name: place.name.clone().unwrap_or_else(|| folder_name(&label)),
+                name: place.title(home),
                 detail: label,
                 key: place.key(keymap),
                 target: place.target.clone(),
@@ -372,10 +379,13 @@ pub(super) fn card_places(
 
 /// What a place is called on its row: the last name in `label` — `Work` for
 /// `~/Work`, `srv` for `sftp://box/srv`, the server for `sftp://box` — and
-/// the label itself for `~` and `/`, which have no name of their own to give.
+/// "Home" for `~`, and `/` for itself, which has no other name to give.
 /// A local label is split on the platform's separators (`Work` for
 /// `~\Work` on Windows, W4.11), a server's on the URL's `/`.
 fn folder_name(label: &str) -> String {
+    if label == "~" {
+        return "Home".to_string();
+    }
     let (path, split): (&str, fn(char) -> bool) = match label.split_once("://") {
         Some((_, rest)) => (rest, |c| c == '/'),
         None => (label, std::path::is_separator),
@@ -405,7 +415,7 @@ pub(super) fn refusal(command: Command, here: Option<Virtual>) -> Option<&'stati
 
 impl App {
     /// The Places list as it stands.
-    fn places_pool(&self) -> Vec<Place> {
+    pub(super) fn places_pool(&self) -> Vec<Place> {
         pool(&self.config.goto, self.state.pins(), home().as_deref())
     }
 
@@ -1323,7 +1333,7 @@ mod tests {
         assert_eq!(folder_name("/mnt/schwabserverroot/plex"), "plex");
         assert_eq!(folder_name("sftp://box/srv/www"), "www");
         assert_eq!(folder_name("sftp://showandtour1"), "showandtour1");
-        assert_eq!(folder_name("~"), "~");
+        assert_eq!(folder_name("~"), "Home");
         assert_eq!(folder_name("/"), "/");
     }
 

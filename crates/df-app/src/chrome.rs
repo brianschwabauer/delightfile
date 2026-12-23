@@ -904,19 +904,19 @@ pub fn menu_button_rect(row: egui::Rect) -> egui::Rect {
     )
 }
 
-/// Where the path starts on the row: after the menu button and a word space,
-/// or with no `button`, at the row's corner, inset as the button would be.
+/// Where the path starts on the row: after `lead`, the last of the buttons
+/// before it, and a word space; or with none, at the row's corner, inset as a
+/// button would be.
 ///
 /// [`ICON_GAP`] rather than a crumb separator's width: the button is not a
 /// step of the path, and a chevron's worth of space before the root would read
 /// as a step that had gone missing. [`CHIP_INSET`] with no button, since the
 /// first crumb's plate then sits at the row's rounded corner where the
 /// button's did, and wants the same gap round it (`delightful-ui` §15).
-fn crumbs_left(row: egui::Rect, button: bool) -> f32 {
-    if button {
-        menu_button_rect(row).right() + ICON_GAP
-    } else {
-        row.left() + CHIP_INSET
+fn crumbs_left(row: egui::Rect, lead: Option<egui::Rect>) -> f32 {
+    match lead {
+        Some(last) => last.right() + ICON_GAP,
+        None => row.left() + CHIP_INSET,
     }
 }
 
@@ -924,12 +924,27 @@ fn crumbs_left(row: egui::Rect, button: bool) -> f32 {
 /// start, or with no button, the row's own padding in from its corner — the
 /// `…` is text on the row, not a plate, and a plate's inset would put it
 /// against the row's edge.
-fn ellipsis_left(row: egui::Rect, button: bool) -> f32 {
-    if button {
-        crumbs_left(row, button)
-    } else {
-        row.left() + PAD_X
+fn ellipsis_left(row: egui::Rect, lead: Option<egui::Rect>) -> f32 {
+    match lead {
+        Some(_) => crumbs_left(row, lead),
+        None => row.left() + PAD_X,
     }
+}
+
+/// The toolbar's three buttons before the path, after the app menu's where
+/// there is one: squares of its size, an inset apart.
+fn leading_tools(row: egui::Rect, button: bool) -> Vec<(Tool, egui::Rect)> {
+    let menu = menu_button_rect(row);
+    let step = menu.width() + CHIP_INSET;
+    let first = if button { 1.0 } else { 0.0 };
+    [Tool::Back, Tool::Forward, Tool::Up]
+        .into_iter()
+        .enumerate()
+        .map(|(i, tool)| {
+            let across = egui::vec2((i as f32 + first) * step, 0.0);
+            (tool, menu.translate(across))
+        })
+        .collect()
 }
 
 /// The menu button's glyph with the patched font (nf-fa-bars)…
@@ -946,14 +961,14 @@ const MENU_GLYPH: &str = "≡";
 /// point — so an elided segment is simply not hit-testable, and the vector
 /// stays index-aligned with `crumbs`.
 ///
-/// `button` is whether the row leads with the app menu's button
+/// `lead` is the last button before the path, if the row leads with any
 /// ([`crumbs_left`]).
 pub fn crumb_rects(
     painter: &egui::Painter,
     bar: egui::Rect,
     crumbs: &[Crumb],
     reserved_right: f32,
-    button: bool,
+    lead: Option<egui::Rect>,
 ) -> Vec<egui::Rect> {
     let font = egui::FontId::proportional(FONT);
     let widths: Vec<f32> = crumbs
@@ -962,11 +977,11 @@ pub fn crumb_rects(
         .collect();
     // The menu button holds the row's leading end, so the path is measured
     // against what is left after it.
-    let start = crumbs_left(bar, button);
+    let start = crumbs_left(bar, lead);
     let room = (bar.right() - PAD_X - reserved_right - start).max(0.0);
     // How far the leading `…` and the separator after it push the first
     // crumb shown along, from where the crumbs start.
-    let elided_lead = ellipsis_left(bar, button) - start
+    let elided_lead = ellipsis_left(bar, lead) - start
         + text_width(painter, CRUMB_ELLIPSIS, font.clone())
         + CRUMB_SEPARATOR_WIDTH;
     // Elide from the *left*: the segment you are in and the ones just above it
@@ -1064,7 +1079,67 @@ pub struct Cluster<'a> {
     pub types: Option<Types<'a>>,
     /// What the trash holds, while the list pane is showing it (PLAN §7.4).
     pub trash: Option<TrashChip>,
+    /// The toolbar's buttons, or `None` for a row without them.
+    pub tools: Option<Tools>,
 }
+
+/// A button of the toolbar: what a hand on the mouse reaches for most, where
+/// every file manager keeps it. Three before the path, which move, and three
+/// at the row's far end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    Back,
+    Forward,
+    Up,
+    Search,
+    /// The grid from the list, and the list from the grid.
+    View,
+    NewFolder,
+}
+
+/// What the toolbar is drawn from: which buttons would do something, and
+/// which picture the View button wears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tools {
+    pub back: bool,
+    pub forward: bool,
+    pub up: bool,
+    pub search: bool,
+    pub make: bool,
+    /// The pane is a grid now, so the View button goes to the list.
+    pub grid: bool,
+}
+
+impl Tools {
+    pub fn enabled(&self, tool: Tool) -> bool {
+        match tool {
+            Tool::Back => self.back,
+            Tool::Forward => self.forward,
+            Tool::Up => self.up,
+            Tool::Search => self.search,
+            Tool::View => true,
+            Tool::NewFolder => self.make,
+        }
+    }
+
+    fn icon(&self, tool: Tool) -> Icon {
+        match tool {
+            Tool::Back => Icon::Back,
+            Tool::Forward => Icon::Forward,
+            Tool::Up => Icon::Up,
+            Tool::Search => Icon::Search,
+            Tool::View if self.grid => Icon::List,
+            Tool::View => Icon::Grid,
+            Tool::NewFolder => Icon::NewFolder,
+        }
+    }
+}
+
+/// The narrowest row that keeps the three buttons that move, and the narrowest
+/// that keeps the three at its end as well. Below these the path is worth more
+/// than the buttons, and each has a key and a menu row that stay.
+const TOOLS_MOVE_MIN: f32 = 380.0;
+const TOOLS_ALL_MIN: f32 = 540.0;
 
 /// The trash view's chip: how many things, and what they weigh.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1167,6 +1242,8 @@ pub struct ClusterGeom {
     pub types: Option<egui::Rect>,
     /// The trash's chip, beside the counter. `None` outside the trash view.
     pub trash: Option<egui::Rect>,
+    /// The toolbar's buttons at this end of the row, left to right.
+    pub tools: Vec<(Tool, egui::Rect)>,
     /// The three strings the measuring already built, kept rather than built a
     /// second time by the painter a few lines later. Measuring text means
     /// laying it out, which means having the string; formatting each of them
@@ -1179,7 +1256,7 @@ pub struct ClusterGeom {
 pub struct ClusterLabels {
     /// `12 / 340`.
     pub counter: String,
-    /// `3 yanked` / `3 cut`, when there is a clipboard.
+    /// `3 copied` / `3 cut`, when there is a clipboard.
     pub yank: Option<String>,
     /// `4 selected`, when there is a selection.
     pub selected: Option<String>,
@@ -1196,7 +1273,7 @@ fn counter_text(cluster: &Cluster<'_>) -> String {
     }
 }
 
-/// The yank chip's label: `3 yanked` / `3 cut`.
+/// The yank chip's label: `3 copied` / `3 cut`.
 pub fn yank_label(count: usize, cut: bool) -> String {
     format!(
         "{} {}",
@@ -1248,6 +1325,29 @@ pub fn cluster_geometry(
         }
         None => (None, None, inner.right()),
     };
+    let mut tools = Vec::new();
+    let mut end = end;
+    // Measured to where a file dialog's own buttons start, which are most of a
+    // narrow row.
+    if cluster.tools.is_some() && end - row.left() >= TOOLS_ALL_MIN {
+        // In the row's corner, inset as every plate on it is; or before the
+        // picker's buttons, which keep the corner.
+        let side = (row.height() - CHIP_INSET * 2.0).max(0.0);
+        let mut right = if pick.is_some() {
+            end
+        } else {
+            row.right() - CHIP_INSET
+        };
+        for tool in [Tool::NewFolder, Tool::View, Tool::Search] {
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(right - side, row.top() + CHIP_INSET),
+                egui::vec2(side, side),
+            );
+            tools.insert(0, (tool, rect));
+            right = rect.left() - CHIP_INSET;
+        }
+        end = right + CHIP_INSET - GAP;
+    }
     let counter_label = counter_text(cluster);
     let counter_w = text_width(painter, &counter_label, font.clone());
     let counter = egui::Rect::from_min_max(
@@ -1331,6 +1431,7 @@ pub fn cluster_geometry(
         cancel,
         types,
         trash,
+        tools,
         labels: ClusterLabels {
             counter: counter_label,
             yank: yank_text,
@@ -1814,6 +1915,8 @@ pub struct TopGeom {
     /// The app menu's button, at the row's leading end ([`menu_button_rect`]),
     /// where the row has one (`platform::menubar::MENU_BUTTON`).
     pub menu: Option<egui::Rect>,
+    /// The toolbar's buttons, both ends of the row, left to right.
+    pub tools: Vec<(Tool, egui::Rect)>,
     pub crumbs: Vec<egui::Rect>,
     /// The leading `…`, when the path did not fit. It is not a crumb — it
     /// stands for several — so it is not in the vector above.
@@ -1821,6 +1924,16 @@ pub struct TopGeom {
     /// The committed `f` filter's trailing chip, when there is one.
     pub filter: Option<egui::Rect>,
     pub cluster: ClusterGeom,
+}
+
+impl TopGeom {
+    /// Where `tool` is, when the row is wide enough to have it.
+    pub fn tool(&self, tool: Tool) -> Option<egui::Rect> {
+        self.tools
+            .iter()
+            .find(|(which, _)| *which == tool)
+            .map(|(_, rect)| *rect)
+    }
 }
 
 /// The glyph the filter chip wears without the patched font: the key that
@@ -1878,7 +1991,16 @@ pub fn top_geometry(
     let cluster_geom = cluster_geometry(painter, row, cluster, nerd);
     let filter_w = filter_width(painter, filter, nerd);
     let reserved = cluster_geom.width + filter_w;
-    let rects = crumb_rects(painter, row, crumbs, reserved, button);
+    let mut tools = Vec::new();
+    if cluster.tools.is_some() && row.width() >= TOOLS_MOVE_MIN {
+        tools = leading_tools(row, button);
+    }
+    let lead = tools
+        .last()
+        .map(|(_, rect)| *rect)
+        .or(button.then(|| menu_button_rect(row)));
+    tools.extend(cluster_geom.tools.iter().copied());
+    let rects = crumb_rects(painter, row, crumbs, reserved, lead);
     // After the last crumb that fitted, with a separator's worth of space
     // before it: the committed filter reads as one more step down the path,
     // because that is what it is — `Downloads › ⌕ invoice` is the directory
@@ -1907,7 +2029,7 @@ pub fn top_geometry(
                 .rev()
                 .find(|r| **r != egui::Rect::NOTHING)
                 .map(|last| last.right() + CRUMB_SEPARATOR_WIDTH)
-                .unwrap_or(crumbs_left(row, button));
+                .unwrap_or(crumbs_left(row, lead));
             egui::Rect::from_min_max(
                 egui::pos2(left, row.top() + CHIP_INSET),
                 egui::pos2(
@@ -1951,7 +2073,7 @@ pub fn top_geometry(
         .unwrap_or(crumbs.len());
     let ellipsis = (elided > 0 && !crumbs.is_empty()).then(|| {
         let width = text_width(painter, CRUMB_ELLIPSIS, egui::FontId::proportional(FONT));
-        let left = ellipsis_left(row, button);
+        let left = ellipsis_left(row, lead);
         egui::Rect::from_min_max(
             egui::pos2(left, row.top() + CHIP_INSET),
             egui::pos2(left + width, row.bottom() - CHIP_INSET),
@@ -1959,6 +2081,7 @@ pub fn top_geometry(
     });
     TopGeom {
         menu: button.then(|| menu_button_rect(row)),
+        tools,
         crumbs: rects,
         ellipsis,
         filter: filter_rect,
@@ -1997,6 +2120,7 @@ pub fn band_controls(
     } else {
         let cluster = &row.cluster;
         controls.extend(row.menu);
+        controls.extend(row.tools.iter().map(|(_, rect)| *rect));
         controls.extend(
             row.crumbs
                 .iter()
@@ -2294,6 +2418,29 @@ pub fn path_bar(
 
     if let Some(button) = geom.menu {
         menu_button(paint, button, menu_open, hovers, ripples);
+    }
+    if let Some(tools) = &cluster.tools {
+        for (tool, rect) in &geom.tools {
+            // A button that would do nothing is still where it was, so nothing
+            // on the row moves; it is only fainter, and takes no hover.
+            let ink = if tools.enabled(*tool) {
+                palette.subtext0
+            } else {
+                // An opaque step up from the row's own ground, because
+                // [`icon_button`] mixes its ink and a mix has no alpha.
+                mix(bar_fill(palette, filter_alpha), palette.overlay1, 0.45)
+            };
+            let key = Control::Tool(*tool);
+            icon_button_sized(
+                paint,
+                *rect,
+                key,
+                (tools.icon(*tool), TOOL_ICON),
+                ink,
+                hovers,
+                ripples,
+            );
+        }
     }
 
     // The leading ellipsis, when the path did not fit. It brightens under the
@@ -3674,7 +3821,20 @@ pub enum Icon {
     /// Go to a hit's folder: an arrow into a corner.
     Reveal,
     Stop,
+    Back,
+    Forward,
+    Up,
+    Search,
+    /// Four squares: the thumbnail grid.
+    Grid,
+    /// Three lines with their marks: the list.
+    List,
+    /// A folder with a plus.
+    NewFolder,
 }
+
+/// How big a toolbar button's picture is, in points.
+const TOOL_ICON: f32 = 16.0;
 
 /// The side of a card's square icon button: a [`CARD_ROW`], so one sits in a
 /// row the way the `×` sits in a heading.
@@ -3766,6 +3926,60 @@ pub fn paint_icon(
                 stroke,
             ));
         }
+        // The three arrows: a shaft and an open head, one shape turned.
+        Icon::Back | Icon::Forward | Icon::Up => {
+            let turn = |x: f32, y: f32| match icon {
+                Icon::Back => at(x, y),
+                Icon::Forward => at(-x, y),
+                _ => at(y, x),
+            };
+            painter.line_segment([turn(-0.7, 0.0), turn(0.7, 0.0)], stroke);
+            painter.add(Shape::line(
+                vec![turn(-0.1, -0.6), turn(-0.7, 0.0), turn(-0.1, 0.6)],
+                stroke,
+            ));
+        }
+        Icon::Search => {
+            // The lens above and left of center by what the handle takes.
+            let lens = at(-0.14, -0.14);
+            let r = h * 0.55;
+            painter.circle_stroke(lens, r, stroke);
+            let edge = r * std::f32::consts::FRAC_1_SQRT_2;
+            painter.line_segment([lens + vec2(edge, edge), at(0.76, 0.76)], stroke);
+        }
+        Icon::Grid => {
+            for (x, y) in [(-0.42, -0.42), (0.42, -0.42), (-0.42, 0.42), (0.42, 0.42)] {
+                painter.rect_stroke(
+                    egui::Rect::from_center_size(at(x, y), vec2(size * 0.32, size * 0.32)),
+                    2,
+                    stroke,
+                    egui::StrokeKind::Middle,
+                );
+            }
+        }
+        Icon::List => {
+            for y in [-0.55, 0.0, 0.55] {
+                painter.circle_filled(at(-0.68, y), stroke.width * 0.75, ink);
+                painter.line_segment([at(-0.3, y), at(0.75, y)], stroke);
+            }
+        }
+        Icon::NewFolder => {
+            // The folder with its lower right corner given to the plus.
+            painter.add(Shape::line(
+                vec![
+                    at(0.05, 0.62),
+                    at(-0.82, 0.62),
+                    at(-0.82, -0.62),
+                    at(-0.28, -0.62),
+                    at(-0.06, -0.34),
+                    at(0.78, -0.34),
+                    at(0.78, -0.02),
+                ],
+                stroke,
+            ));
+            painter.line_segment([at(0.55, 0.22), at(0.55, 0.92)], stroke);
+            painter.line_segment([at(0.2, 0.57), at(0.9, 0.57)], stroke);
+        }
         Icon::Stop => {
             painter.rect_filled(
                 egui::Rect::from_center_size(center, vec2(size * 0.7, size * 0.7)),
@@ -3788,6 +4002,21 @@ pub fn icon_button(
     hovers: &Hovers<Control>,
     ripples: &Ripples<Control>,
 ) {
+    let size = (rect.height() * 0.55).round();
+    icon_button_sized(paint, rect, key, (icon, size), ink, hovers, ripples);
+}
+
+/// [`icon_button`] with the picture's own size, for a button whose square is
+/// the height of the row it is on.
+fn icon_button_sized(
+    paint: &Painting<'_>,
+    rect: egui::Rect,
+    key: Control,
+    (icon, size): (Icon, f32),
+    ink: egui::Color32,
+    hovers: &Hovers<Control>,
+    ripples: &Ripples<Control>,
+) {
     let palette = paint.palette;
     let hover = hovers.hover(key);
     let plate = pressed_rect(rect, hovers.press(key));
@@ -3795,7 +4024,9 @@ pub fn icon_button(
         paint.painter.rect_filled(
             plate,
             CARD_ROW_RADIUS,
-            mix(egui::Color32::TRANSPARENT, palette.surface1, hover),
+            // Faded, not mixed up from transparent: that is black once the
+            // alpha is gone, and the plate went dark on its way out.
+            fade(palette.surface1, hover),
         );
     }
     let inside = paint.painter.with_clip_rect(plate);
@@ -3809,7 +4040,7 @@ pub fn icon_button(
     paint_icon(
         &inside,
         plate.center(),
-        (plate.height() * 0.55).round(),
+        size,
         icon,
         mix(ink, palette.text, hover),
     );
@@ -4332,6 +4563,7 @@ mod tests {
                 pick: None,
                 types: None,
                 trash: None,
+                tools: None,
             };
             let wide =
                 egui::Rect::from_min_size(egui::pos2(8.0, 8.0), egui::vec2(900.0, TOP_HEIGHT));
@@ -4629,7 +4861,7 @@ mod tests {
             let bar =
                 egui::Rect::from_min_size(egui::pos2(8.0, 8.0), egui::vec2(700.0, TOP_HEIGHT));
             let path = crumbs(std::path::Path::new("/home/brian/Work/delightfile/crates"));
-            let rects = crumb_rects(ui.painter(), bar, &path, 0.0, true);
+            let rects = crumb_rects(ui.painter(), bar, &path, 0.0, Some(menu_button_rect(bar)));
             assert_eq!(rects.len(), path.len());
             for (index, rect) in rects.iter().enumerate() {
                 assert_ne!(*rect, egui::Rect::NOTHING, "{index} did not fit a wide bar");
@@ -4643,7 +4875,13 @@ mod tests {
             // A narrow bar elides from the left and keeps the tail.
             let narrow =
                 egui::Rect::from_min_size(egui::pos2(8.0, 8.0), egui::vec2(150.0, TOP_HEIGHT));
-            let rects = crumb_rects(ui.painter(), narrow, &path, 0.0, true);
+            let rects = crumb_rects(
+                ui.painter(),
+                narrow,
+                &path,
+                0.0,
+                Some(menu_button_rect(narrow)),
+            );
             assert_eq!(rects[0], egui::Rect::NOTHING, "the root should be elided");
             assert_ne!(
                 rects[path.len() - 1],
@@ -4655,7 +4893,8 @@ mod tests {
             assert!(!rects[0].contains(narrow.center()));
 
             // The cluster's room comes out of the crumbs' room.
-            let with_cluster = crumb_rects(ui.painter(), bar, &path, 200.0, true);
+            let with_cluster =
+                crumb_rects(ui.painter(), bar, &path, 200.0, Some(menu_button_rect(bar)));
             assert_eq!(with_cluster.len(), path.len());
             assert!(with_cluster
                 .iter()
@@ -4692,6 +4931,7 @@ mod tests {
                 pick: None,
                 types: None,
                 trash: None,
+                tools: None,
             };
             let geom = top_geometry(ui.painter(), row, &path, "", &bare, false, true);
             assert_eq!(geom.menu, Some(button));
@@ -4738,6 +4978,7 @@ mod tests {
                 pick: None,
                 types: None,
                 trash: None,
+                tools: None,
             };
             let geom = top_geometry(ui.painter(), row, &path, "", &bare, false, false);
             assert_eq!(geom.menu, None);
@@ -4817,6 +5058,7 @@ mod tests {
                 pick: None,
                 types: None,
                 trash: None,
+                tools: None,
             };
             let geom = cluster_geometry(ui.painter(), row, &full, false);
             let chips = [
@@ -4850,6 +5092,7 @@ mod tests {
                 pick: None,
                 types: None,
                 trash: None,
+                tools: None,
             };
             let quiet = cluster_geometry(ui.painter(), row, &bare, false);
             assert!(quiet.git.is_none() && quiet.yank.is_none());
@@ -4896,6 +5139,7 @@ mod tests {
                 pick: None,
                 types: None,
                 trash: None,
+                tools: None,
             };
             let picking = Cluster {
                 selected: 0,
@@ -4911,6 +5155,7 @@ mod tests {
                 }),
                 types: None,
                 trash: None,
+                tools: None,
             };
             let plain = cluster_geometry(ui.painter(), row, &bare, false);
             assert!(plain.pick.is_none() && plain.cancel.is_none());
@@ -4983,6 +5228,7 @@ mod tests {
                 }),
                 types,
                 trash: None,
+                tools: None,
             };
             let images = Types {
                 label: "Images",
@@ -5405,6 +5651,7 @@ mod tests {
                         label: "37 items · ~1.2 GB".to_string(),
                         tip: Some("Items are removed for good after 30 days".to_string()),
                     }),
+                    tools: None,
                 };
                 let geom = top_geometry(
                     paint.painter,
@@ -5457,6 +5704,7 @@ mod tests {
                     label: "1 item".to_string(),
                     tip: None,
                 }),
+                tools: None,
             };
             let geom = top_geometry(paint.painter, narrow, &path, "", &cluster, false, true);
             path_bar(
@@ -5657,6 +5905,7 @@ mod tests {
         };
         TopGeom {
             menu: Some(menu_button_rect(row)),
+            tools: Vec::new(),
             crumbs: vec![egui::Rect::NOTHING, chip(60.0, 120.0), chip(133.0, 200.0)],
             ellipsis: Some(chip(49.0, 55.0)),
             filter: None,
@@ -5674,6 +5923,7 @@ mod tests {
                 cancel: None,
                 types: None,
                 trash: None,
+                tools: Vec::new(),
                 labels: ClusterLabels::default(),
             },
         }
