@@ -298,6 +298,7 @@ pub fn context_title(context: Context) -> &'static str {
     match context {
         Context::Global => "Global",
         Context::Files => "Files",
+        Context::Sidebar => "Sidebar",
         Context::Input => "Input",
         Context::Confirm => "Confirm",
         Context::Pick => "Pick",

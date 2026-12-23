@@ -279,6 +279,12 @@ commands! {
     // What the left pane shows: the places, or the folder this one is in.
     // Remembered, and **unbound by default** for the reason the rows above are.
     ToggleSidebar => "toggle-sidebar",
+    // The keyboard into the left pane's places: `F6` on the folder this one
+    // is, `g ↑`/`g ↓` a step from it. From there the `[sidebar]` table has the
+    // keys until one of them opens a place or goes back to the files.
+    SidebarFocus => "sidebar-focus",
+    SidebarUp => "sidebar-up",
+    SidebarDown => "sidebar-down",
     // Whether an unmodified letter is a command or the start of a file's name
     // (`[mgr] type_to_jump`). Remembered too, and reached from the app menu's
     // Find list and the palette, which both work whichever way it is set.

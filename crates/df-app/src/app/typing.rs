@@ -65,6 +65,7 @@ impl App {
             || self.help.is_some()
             || self.overlay_open()
             || self.keys.is_pending()
+            || self.walking()
         {
             return false;
         }

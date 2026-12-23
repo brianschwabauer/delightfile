@@ -7775,6 +7775,10 @@ impl App {
         // pane-focus half away). Recomputed per keystroke rather than per
         // frame, because a keystroke can move the cursor onto a clip and the
         // *next* keystroke in the same frame has to see that.
+        if self.walking() {
+            self.walk_key(chord, page, now);
+            return;
+        }
         if let Some(typed) = chord.typed() {
             if self.type_to_name(typed.encode_utf8(&mut [0; 4]), now) {
                 return;
@@ -12234,6 +12238,9 @@ impl App {
             // wants to be sure.
             C::Refresh => self.refresh_shown(now),
             C::ToggleSidebar => self.toggle_sidebar(now),
+            C::SidebarFocus => self.walk_sidebar(0, now),
+            C::SidebarUp => self.walk_sidebar(-1, now),
+            C::SidebarDown => self.walk_sidebar(1, now),
             C::ToggleTypeToJump => self.toggle_type_to_jump(now),
             // `r` in the trash is the same verb as `Enter`: a restore *is* the
             // move back to the name it had, which is the closest thing to a
@@ -15235,7 +15242,7 @@ impl App {
             reverse: self.mgr.sort_reverse,
             parent_open: !self.dividers.collapsed(Side::Parent),
             preview_open: self.preview_open(),
-            places: self.shows_places(),
+            places: self.mgr.sidebar == df_core::config::Sidebar::Places,
             type_to_jump: self.mgr.type_to_jump,
             appearance: self.theme_mode,
         };
@@ -18271,6 +18278,7 @@ impl App {
         // (macOS), at the same point and for the same reason: a row runs
         // what its key would.
         self.route_menu_bar(page, now);
+        self.settle_walk(ui.input(|i| i.pointer.any_pressed()));
         self.which.update(self.keys.which_key_due(), now);
         // The two write-behind timers, both of which are deadlines rather than
         // polls: the search's debounce and the state file's.
@@ -18456,8 +18464,11 @@ impl App {
                 crate::sidebar::Geometry::nowhere()
             }
         };
-        let places = lay_places(self.sidebar.scroll);
+        let mut places = lay_places(self.sidebar.scroll);
         self.sidebar.scroll = self.sidebar.scroll.clamp(0.0, places.travel);
+        if self.reveal_walk(&place_items, &places) {
+            places = lay_places(self.sidebar.scroll);
+        }
         // The two scrollbars, measured once for the hit test, the press and
         // the paint, in rows of each pane — a row of tiles in the grid, as the
         // wheel counts them.
@@ -20205,8 +20216,8 @@ impl App {
 
         // The three panes, all painted alike. There used to be a 2 pt accent
         // rule and a 4% tint on whichever one had the keyboard; the keyboard is
-        // always in the list now (PLAN §2.1), so a mark saying so would be a
-        // mark that never moves.
+        // in the list now (PLAN §2.1) but for a walk down the sidebar, and there
+        // the bright row says so.
         let list_ground = self.palette.base;
         // A folded pane is not painted at all, rather than painted at no
         // width: a plate's feathered edge is a hairline even when the plate is
@@ -20229,14 +20240,20 @@ impl App {
         if parent_shown && showing_places {
             // Laid out again for a pane that is folding, which has no rows to
             // point at and still has them to show on its way out.
+            let (place_keys, keys_alpha) = self.sidebar_keys(&place_items, now);
             let sliding =
                 crate::sidebar::geometry(layout.parent, &place_items, self.sidebar.scroll);
             crate::sidebar::paint(
                 &paint,
                 &sliding,
                 &place_items,
-                self.sidebar_here(&place_items),
-                bump,
+                &crate::sidebar::State {
+                    here: self.sidebar_here(&place_items),
+                    walk: self.walk_row(&place_items),
+                    keys: &place_keys,
+                    keys_alpha,
+                    bump,
+                },
                 &self.hovers,
                 &self.ripples,
             );
@@ -20313,9 +20330,14 @@ impl App {
             hovers: &self.hovers,
             ripples: &self.ripples,
             cursor_fill: crate::theme::cursor_fill(&self.palette),
-            // Full strength, always: the list's cursor is the one cursor in the
-            // window and the keys always go to it (PLAN §2.1).
-            cursor_alpha: 1.0,
+            // Full strength: the list's cursor is the one the keys go to (PLAN
+            // §2.1) — except while they are walking the sidebar, when it only
+            // says where they will be back to.
+            cursor_alpha: if self.walking() {
+                crate::ui::PARENT_MARKER
+            } else {
+                1.0
+            },
             linemode: self.mgr.linemode,
             dim: false,
             slow_load: now.duration_since(self.tab().cwd.scan_started) >= LOADING_DELAY,
@@ -28671,6 +28693,7 @@ mod tests {
                 keys: "y".to_string(),
                 label: "To the bottom, the long way".to_string(),
                 next: y,
+                command: df_core::keymap::Command::CursorBottom,
             }]
         );
         assert!(app.which.shown(), "the card went with the chord still held");

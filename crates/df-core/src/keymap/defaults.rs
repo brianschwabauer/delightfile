@@ -51,7 +51,7 @@ use super::{Context, Registry, When};
 /// than at a user's first keystroke.
 pub(super) fn build() -> Registry {
     use Command as C;
-    use Context::{Confirm, Files, Global, Help, Input, Palette, Pick, Spot, Tasks};
+    use Context::{Confirm, Files, Global, Help, Input, Palette, Pick, Sidebar, Spot, Tasks};
     use When::{Always, MediaHovered};
 
     // Hand-aligned on purpose. rustfmt turns a 200-row tuple list into 900
@@ -325,6 +325,12 @@ pub(super) fn build() -> Registry {
         // free and the trash — which PLAN §7.4 wants a virtual location for —
         // takes it. `t` for trash, one key from a list, next to the other places.
         (Files, "g t",     C::OpenTrash,       "Browse the trash",             Always),
+        // The places in the left pane, walked with the arrows. `F6` is the key
+        // that goes to the next pane nearly everywhere, and the way in that is
+        // left while typing is names and `g` is one of the letters.
+        (Files, "f6",      C::SidebarFocus,    "Sidebar: walk the places",      Always),
+        (Files, "g up",    C::SidebarUp,       "Sidebar: up a place",           Always),
+        (Files, "g down",  C::SidebarDown,     "Sidebar: down a place",         Always),
         // Earlier versions, from the snapshots the machine keeps. Capitals,
         // because the lowercase letters under `g` are the bookmarks' — `s`
         // and `v` among them on Linux and Windows.
@@ -453,6 +459,20 @@ pub(super) fn build() -> Registry {
         // one-hit answer it used to be — the hit's folder, the cursor on it —
         // and the same key that answers it from the listing.
         (Pick, "alt+enter", C::Reveal,     "Go to this file's folder", Always),
+
+        // ── Sidebar (`F6`, `g ↑`, `g ↓`) ────────────────────────────────────
+        // `→` is back to the files because that is where they are. The key
+        // that goes to a place under `g` goes there from here on its own: its
+        // cap is on the row.
+        (Sidebar, "esc",   C::OverlayClose,  "Back to the files",  Always),
+        (Sidebar, "right", C::OverlayClose,  "Back to the files",  Always),
+        (Sidebar, "f6",    C::OverlayClose,  "Back to the files",  Always),
+        (Sidebar, "tab",   C::OverlayClose,  "Back to the files",  Always),
+        (Sidebar, "enter", C::OverlaySubmit, "Open the place",     Always),
+        (Sidebar, "up",    C::OverlayPrev,   "Previous place",     Always),
+        (Sidebar, "down",  C::OverlayNext,   "Next place",         Always),
+        (Sidebar, "home",  C::OverlayTop,    "First place",        Always),
+        (Sidebar, "end",   C::OverlayBottom, "Last place",         Always),
 
         // ── Tasks (`w`) ─────────────────────────────────────────────────────
         (Tasks, "esc",    C::OverlayClose, "Close the task manager", Always),

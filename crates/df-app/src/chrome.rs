@@ -5836,6 +5836,7 @@ mod tests {
                     keys: format!("{i}"),
                     label: format!("do the {i}th thing"),
                     next: df_core::keymap::Chord::from_char('x').expect("x"),
+                    command: df_core::keymap::Command::CursorTop,
                 })
                 .collect();
             let geometry = crate::whichkey::geometry(paint.painter, area, area.bottom(), &rows, 0);

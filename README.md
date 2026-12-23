@@ -427,6 +427,7 @@ it without leaving the list.
 | `Ctrl+h` `.` `F5` | show hidden files, read the folder again |
 | `j` `k` `l` | video shuttle, anywhere |
 | `Ctrl+←` `Ctrl+→` | frame step or page turn in the preview |
+| `F6` `g ↑` `g ↓` | walk the places in the sidebar: arrows, `Enter` to open, `Esc` or `→` back to the files |
 | `M` `w` `g t` | places (drives, phones, network, pins), tasks, trash |
 | `Ctrl+p` | command palette |
 | `F10` | app menu, also the `≡` button at the left of the path |
@@ -493,6 +494,11 @@ The left pane is a list of places: home and its folders, the trash, the pins and
 `[goto]` rows of your own, and the drives. All of them take a dropped file. `[mgr] sidebar
 = "parent"` shows the folder above there instead, as yazi does, and so does the app menu's
 View ▸ Parent folder in sidebar.
+
+`g` puts the key that goes to each place on its row. `F6`, or `g` and an arrow, moves the
+keyboard into the sidebar: the arrows pick a place, `Enter` opens it, a key on a row goes
+there by itself, and `Esc` or `→` goes back to the files. The files' own keys do nothing
+while it is there. Its keys are the `[sidebar]` table in `keymap.toml`.
 
 A letter is a command. `type_to_jump` makes typing go to the file that starts with what was
 typed, as other file managers do; every command keeps its other keys and its place in the

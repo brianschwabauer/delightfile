@@ -196,6 +196,9 @@ pub struct Row {
     /// row whose binding goes on (`x y`) presses `x` and the card follows the
     /// chord to its next rows.
     pub next: Chord,
+    /// What the whole of it runs, which is how the sidebar knows the row is
+    /// one of its places and wears the key too.
+    pub command: df_core::keymap::Command,
 }
 
 impl Row {
@@ -204,6 +207,7 @@ impl Row {
             keys: continuation.label(),
             label: continuation.description.clone(),
             next: continuation.next,
+            command: continuation.command,
         }
     }
 }
@@ -463,6 +467,7 @@ mod tests {
                 keys: format!("g {i}"),
                 label: format!("Go to the place called number {i}"),
                 next: Chord::plain(df_core::keymap::Key::Char('a')),
+                command: df_core::keymap::Command::CursorTop,
             })
             .collect()
     }
@@ -552,6 +557,7 @@ mod tests {
                 keys: format!("g {i}"),
                 label: format!("Row {i}"),
                 next: Chord::plain(df_core::keymap::Key::Char('a')),
+                command: df_core::keymap::Command::CursorTop,
             })
             .collect();
         with_painter(|painter| {

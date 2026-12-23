@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use df_core::config::{Config, Sidebar as Shows};
+use df_core::keymap::{Chord, Command, Context, ContextStack, Dispatch, Key, WhenFlags};
 use df_core::path::UserFolder;
 
 use super::{home, App, Side};
@@ -32,6 +33,26 @@ pub(super) struct Places {
     going: Option<String>,
     /// How far down the column is scrolled, in points.
     pub scroll: f32,
+    /// The keyboard in the column, while it is ([`App::walk_sidebar`]).
+    walk: Option<Walk>,
+}
+
+/// The row the arrows are on.
+struct Walk {
+    /// Which row it was, and what it stands for. A drive that comes or goes
+    /// moves the rows under it, and the highlight stays on its place.
+    at: usize,
+    id: PathBuf,
+    /// The arrows have just moved it, so the column scrolls to show it.
+    reveal: bool,
+}
+
+/// What a row stands for, whatever row it is.
+fn identity(item: &Item) -> PathBuf {
+    match (&item.device, &item.target) {
+        (Some(device), _) => PathBuf::from(device),
+        (None, target) => target.clone().unwrap_or_default(),
+    }
 }
 
 impl Places {
@@ -80,7 +101,182 @@ fn worth_listing(device: &Device) -> bool {
 impl App {
     /// Whether the left pane shows the places rather than the parent folder.
     pub(super) fn shows_places(&self) -> bool {
-        self.mgr.sidebar == Shows::Places
+        // Walked, it is the places whatever it was: they are what there is to
+        // walk, and the parent folder is back when the keyboard is.
+        self.mgr.sidebar == Shows::Places || self.walking()
+    }
+
+    /// Whether the arrows are in the sidebar rather than in the list.
+    pub(super) fn walking(&self) -> bool {
+        self.sidebar.walk.is_some()
+    }
+
+    /// Which of `items` the arrows are on.
+    pub(super) fn walk_row(&self, items: &[Item]) -> Option<usize> {
+        let walk = self.sidebar.walk.as_ref()?;
+        items
+            .iter()
+            .position(|item| identity(item) == walk.id)
+            .or_else(|| items.len().checked_sub(1).map(|last| walk.at.min(last)))
+    }
+
+    fn walk_to(&mut self, items: &[Item], at: usize) {
+        self.sidebar.walk = items.get(at).map(|item| Walk {
+            at,
+            id: identity(item),
+            reveal: true,
+        });
+    }
+
+    /// `F6`, `g ↑` and `g ↓`: the arrows go to the sidebar, `step` rows from
+    /// the folder on screen. One that is not a place starts them at the top,
+    /// or for `g ↑` at the bottom. A folded sidebar opens.
+    pub(super) fn walk_sidebar(&mut self, step: isize, now: Instant) {
+        if self.dividers.collapsed(Side::Parent) {
+            self.toggle_pane(Side::Parent, now);
+        }
+        let items = self.sidebar_items();
+        let last = items.len().saturating_sub(1);
+        let at = match self.sidebar_here(&items) {
+            Some(here) => here.saturating_add_signed(step).min(last),
+            None if step < 0 => last,
+            None => 0,
+        };
+        self.walk_to(&items, at);
+    }
+
+    /// One keystroke while the arrows are in the sidebar. The files' own keys
+    /// are not reachable from here: a `d` must not trash the row the list's
+    /// cursor was left on while the bright one is somewhere else.
+    pub(super) fn walk_key(&mut self, chord: Chord, page: usize, now: Instant) {
+        use Command as C;
+        let items = self.sidebar_items();
+        // The keys on the rows' caps first: what is on screen is what works.
+        let capped = self
+            .place_keys()
+            .into_iter()
+            .find(|(next, _, target)| {
+                *next == chord && items.iter().any(|i| i.target.as_ref() == Some(target))
+            })
+            .map(|(_, command, _)| command);
+        if let Some(command) = capped {
+            self.sidebar.walk = None;
+            self.run(command, page, now);
+            return;
+        }
+        let flags = WhenFlags {
+            media_hovered: self.media_hovered(),
+        };
+        let stack = ContextStack::with(&[Context::Sidebar]);
+        let command = match self
+            .keymap
+            .dispatch(&mut self.keys, &stack, flags, chord, now)
+        {
+            Dispatch::Match(command) => command,
+            Dispatch::Pending { continuations, .. } => {
+                self.which_rows = continuations.iter().map(crate::whichkey::Row::of).collect();
+                self.which.rows_changed();
+                return;
+            }
+            Dispatch::NoMatch => return,
+        };
+        let last = items.len().saturating_sub(1);
+        let at = self.walk_row(&items).unwrap_or(0);
+        match command {
+            C::OverlayPrev => self.walk_to(&items, at.saturating_sub(1)),
+            C::OverlayNext => self.walk_to(&items, (at + 1).min(last)),
+            C::OverlayTop => self.walk_to(&items, 0),
+            C::OverlayBottom => self.walk_to(&items, last),
+            C::OverlaySubmit => {
+                self.sidebar.walk = None;
+                self.open_sidebar_row(at, now);
+            }
+            C::OverlayClose | C::Escape => self.sidebar.walk = None,
+            // What works everywhere: help, the palette, the preview's keys.
+            other => self.run(other, page, now),
+        }
+    }
+
+    /// The arrows are back in the list once the hand is on the mouse, or
+    /// something has opened over the panes.
+    pub(super) fn settle_walk(&mut self, pressed: bool) {
+        if pressed
+            || self.prompt.is_some()
+            || self.menu.is_some()
+            || self.help.is_some()
+            || self.overlay_open()
+            || self.dividers.collapsed(Side::Parent)
+        {
+            self.sidebar.walk = None;
+        }
+    }
+
+    /// Scroll the column to the row the arrows have just gone to, if it is
+    /// past an edge. Whether it had to.
+    pub(super) fn reveal_walk(
+        &mut self,
+        items: &[Item],
+        geometry: &crate::sidebar::Geometry,
+    ) -> bool {
+        let row = self.walk_row(items).and_then(|at| geometry.rows.get(at));
+        let (Some(row), Some(walk)) = (row, &mut self.sidebar.walk) else {
+            return false;
+        };
+        if !std::mem::take(&mut walk.reveal) {
+            return false;
+        }
+        let above = geometry.content.top() - row.rect.top();
+        let below = row.rect.bottom() - geometry.content.bottom();
+        let by = if above > 0.0 { -above } else { below.max(0.0) };
+        self.sidebar.scroll = (self.sidebar.scroll + by).clamp(0.0, geometry.travel);
+        by != 0.0
+    }
+
+    /// Every key under `g` that goes to a place: the key, what it runs, and
+    /// where that goes.
+    fn place_keys(&self) -> Vec<(Chord, Command, PathBuf)> {
+        let prefix = [Chord::plain(Key::Char('g'))];
+        self.keymap
+            .continuations(&ContextStack::browser(), WhenFlags::NONE, &prefix)
+            .into_iter()
+            .filter(|key| key.rest.is_empty())
+            .filter_map(|key| Some((key.next, key.command, self.goes_to(key.command)?)))
+            .collect()
+    }
+
+    /// The place a command goes to, for one that goes to a place.
+    fn goes_to(&self, command: Command) -> Option<PathBuf> {
+        match command {
+            Command::Goto(slot) => {
+                let row = self.places.table().get(slot as usize)?;
+                Some(PathBuf::from(row.expanded_path()))
+            }
+            Command::OpenTrash => Some(PathBuf::from(crate::trashview::URL)),
+            _ => None,
+        }
+    }
+
+    /// The key on each row, and how much of it shows: with the which-key card
+    /// for a chord half pressed, by the card's own delay and fade, and all the
+    /// while the arrows are in the column, where the key works by itself.
+    pub(super) fn sidebar_keys(&self, items: &[Item], now: Instant) -> (Vec<Option<String>>, f32) {
+        let (keys, alpha): (Vec<(String, PathBuf)>, f32) = if self.walking() {
+            let keys = self.place_keys().into_iter();
+            (keys.map(|(next, _, to)| (next.label(), to)).collect(), 1.0)
+        } else if self.which.visible(now) {
+            let rows = self.which_rows.iter();
+            let keys = rows.filter_map(|row| Some((row.keys.clone(), self.goes_to(row.command)?)));
+            (keys.collect(), self.which.alpha(now))
+        } else {
+            return (Vec::new(), 0.0);
+        };
+        let key = |item: &Item| {
+            let to = item.target.as_ref()?;
+            keys.iter()
+                .find(|(_, place)| place == to)
+                .map(|(key, _)| key.clone())
+        };
+        (items.iter().map(key).collect(), alpha)
     }
 
     /// The View menu's "Parent folder in the sidebar": the one or the other,

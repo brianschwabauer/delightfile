@@ -780,7 +780,7 @@ fn overrides_replace_rebind_and_unbind() {
         "q" = ""                  # unbind a default
         "d" = "delete-permanently" # replace a default
         [global]
-        "f6" = "help"
+        "f7" = "help"
         "#,
         Path::new("keymap.toml"),
     );
@@ -796,7 +796,7 @@ fn overrides_replace_rebind_and_unbind() {
         Dispatch::Match(Command::DeletePermanently)
     );
     assert_eq!(
-        press(&km, &stack, WhenFlags::NONE, "f6"),
+        press(&km, &stack, WhenFlags::NONE, "f7"),
         Dispatch::Match(Command::Help)
     );
     // A rebound row inherits the command's description, so which-key does not

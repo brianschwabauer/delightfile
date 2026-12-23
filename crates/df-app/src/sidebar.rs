@@ -228,6 +228,13 @@ fn name_span(rect: egui::Rect, eject: Option<egui::Rect>, scale: Scale) -> (f32,
     )
 }
 
+/// The least air between a key cap and the row's edge, and the name after it.
+const KEY_INSET: f32 = 4.0;
+
+/// How far right of the icons' middle a cap stands: a glyph's ink sits that far
+/// over in its box, and the caps and the icons are one column to the eye.
+const KEY_NUDGE: f32 = 2.0;
+
 /// Whether a row's name is longer than the column lets it be.
 pub fn cut_short(painter: &egui::Painter, row: &Row, item: &Item) -> bool {
     let scale = scale();
@@ -246,16 +253,31 @@ pub fn cut_short(painter: &egui::Painter, row: &Row, item: &Item) -> bool {
 const HERE_FILL: f32 = 0.7;
 const HOVER_FILL: f32 = 0.6;
 
-/// Draw the column. `here` is the row for the folder on screen, if it is one
-/// of them.
+/// [`HERE_FILL`] while the arrows are walking the column: the row they are on
+/// is the cursor then, and the open folder steps back from it.
+const HERE_FILL_WALKED: f32 = 0.3;
+
+/// What the rows say this frame besides what they are.
+pub struct State<'a> {
+    /// The row for the folder on screen, if it is one of them.
+    pub here: Option<usize>,
+    /// The row the arrows are on, while they are walking the column.
+    pub walk: Option<usize>,
+    /// The key that goes to each row, index for index, and how much of the
+    /// caps is showing.
+    pub keys: &'a [Option<String>],
+    pub keys_alpha: f32,
+    /// The place something has just been dropped into, and how big its icon is
+    /// drawn while it takes it ([`crate::dnd::Bounce`]).
+    pub bump: Option<(&'a std::path::Path, f32)>,
+}
+
+/// Draw the column.
 pub fn paint(
     paint: &Painting<'_>,
     geometry: &Geometry,
     items: &[Item],
-    here: Option<usize>,
-    // The place something has just been dropped into, and how big its icon is
-    // drawn while it takes it ([`crate::dnd::Bounce`]).
-    bump: Option<(&std::path::Path, f32)>,
+    state: &State<'_>,
     hovers: &Hovers<Control>,
     ripples: &Ripples<Control>,
 ) {
@@ -286,14 +308,17 @@ pub fn paint(
         let eject = Control::PlaceEject(index);
         // The pointer on the row's own button is still on the row.
         let hover = hovers.hover(key).max(hovers.hover(eject));
-        let on = here == Some(index);
+        let on = state.here == Some(index);
+        let walked = state.walk == Some(index);
         let ground = palette.mantle;
-        let base = if on {
-            crate::theme::mix(ground, crate::theme::cursor_fill(palette), HERE_FILL)
-        } else {
-            ground
+        let lit = match (walked, on, state.walk) {
+            (true, ..) => 1.0,
+            (_, true, None) => HERE_FILL,
+            (_, true, Some(_)) => HERE_FILL_WALKED,
+            _ => 0.0,
         };
-        let lift = if on {
+        let base = mix(ground, crate::theme::cursor_fill(palette), lit);
+        let lift = if on || walked {
             crate::ui::CURSOR_HOVER_LIFT
         } else {
             crate::ui::HOVER_LIFT * HOVER_FILL
@@ -322,18 +347,43 @@ pub fn paint(
         };
         // Centered in a column rather than set from its left: a phone is half
         // as wide as a picture, and the names beside them start at one x.
+        let middle = egui::pos2(rect.left() + ROW_PAD_X + scale.icon * 0.6, rect.center().y);
+        let cap = state.keys.get(index).and_then(Option::as_deref);
+        let capped = cap.map_or(0.0, |_| state.keys_alpha);
+        let ink = crate::chrome::fade(ink, 1.0 - capped);
         icons::paint_scaled(
             &inside,
-            egui::pos2(rect.left() + ROW_PAD_X + scale.icon * 0.6, rect.center().y),
+            middle,
             egui::Align2::CENTER_CENTER,
             icon(item.kind, ink),
             icon_font.clone(),
             paint.nerd,
             ink,
-            bump.filter(|(path, _)| item.target.as_deref() == Some(*path))
+            state
+                .bump
+                .filter(|(path, _)| item.target.as_deref() == Some(*path))
                 .map_or(1.0, |(_, scale)| scale),
         );
-        let (left, right) = name_span(rect, row.eject, scale);
+        let (mut left, right) = name_span(rect, row.eject, scale);
+        // The key stands where the icon was. At the row's other end it cut
+        // `Downloads` short in a column this wide, and left no name at all in
+        // a narrow one, just when the names are being read.
+        if let Some(key) = cap.filter(|_| capped > 0.0) {
+            let font = crate::chrome::key_font(crate::chrome::FONT - 1.0);
+            let width = crate::chrome::key_caps_width(&inside, key, &font);
+            let from = (middle.x + KEY_NUDGE - width / 2.0).max(rect.left() + KEY_INSET);
+            crate::chrome::key_caps(
+                &inside,
+                from,
+                middle.y,
+                key,
+                font,
+                crate::chrome::fade(crate::theme::ink(palette, palette.yellow), capped),
+                crate::chrome::key_cap_fill(palette).gamma_multiply(capped),
+            );
+            // Only a key with a long name (`Space`) reaches the row's.
+            left = left.max(from + width + KEY_INSET);
+        }
         let text = match item.busy {
             Some(busy) => format!("{} · {busy}", item.label),
             None => item.label.clone(),

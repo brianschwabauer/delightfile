@@ -32,5 +32,5 @@ CI builds and tests Linux, macOS and Windows on pushes to `main` and `port/**`. 
 
 - A macOS or Windows change must not change Linux behavior. Platform code lives under `platform/` in df-core and df-app, nothing outside it uses `#[cfg(target_os)]`, and a missing feature returns `DfError::Unsupported`.
 - Design for other people's machines too, not only Brian's.
-- Arrow keys navigate; there is no hjkl. `j`, `k` and `l` are video transport and work from the middle pane, which always has focus.
+- Arrow keys navigate; there is no hjkl. `j`, `k` and `l` are video transport and work from the middle pane, which has focus except while `F6` or `g` and an arrow is walking the sidebar.
 - Rust naming follows rustfmt and clippy, so Brian's camelCase-function rule does not apply here. `unwrap_used` and `unsafe_code` warn, and each `unsafe` needs a comment saying why.

@@ -327,3 +327,180 @@ fn an_empty_folder_offers_a_new_one() {
     let kind = app.prompt.as_ref().map(|prompt| prompt.kind);
     assert_eq!(kind, Some(PromptKind::NewFolder));
 }
+
+/// The place the arrows are on.
+fn walked(app: &App) -> Option<String> {
+    let items = app.sidebar_items();
+    app.walk_row(&items).map(|at| items[at].label.clone())
+}
+
+fn key(name: &str) -> Chord {
+    df_core::keymap::parse_chord(name).unwrap_or_else(|e| panic!("{name}: {e:?}"))
+}
+
+/// `F6` and `g ↓` take the arrows into the sidebar; there they move the
+/// highlight and never the list, and `Enter` or `→` brings them back.
+#[test]
+fn the_arrows_walk_the_places() {
+    let (mut app, ctx) = shipped("walk", &["a.txt", "b.txt"], &["shots"]);
+    let (files, row) = (app.cwd(), app.tab().cwd.dir.cursor());
+    let press = |app: &mut Fixture, name| press_chord(app, &ctx, key(name));
+
+    // Not a place, this folder: the top, and the ends hold.
+    press(&mut app, "f6");
+    assert_eq!(walked(&app).as_deref(), Some("Home"));
+    press(&mut app, "up");
+    assert_eq!(walked(&app).as_deref(), Some("Home"));
+    press(&mut app, "down");
+    assert_eq!(walked(&app).as_deref(), Some("Pictures"));
+    assert_eq!(app.tab().cwd.dir.cursor(), row, "the list moved too");
+    assert_eq!(app.cwd(), files, "a place was opened by passing it");
+    for back in ["right", "esc", "f6", "tab"] {
+        press(&mut app, "f6");
+        if !app.walking() {
+            press(&mut app, "f6");
+        }
+        press(&mut app, back);
+        assert!(!app.walking(), "{back} is the way back");
+        assert_eq!(app.cwd(), files, "{back} did more than go back");
+        assert!(app.spot.is_none(), "{back} went on to the list");
+    }
+    press(&mut app, "down");
+    assert_ne!(app.tab().cwd.dir.cursor(), row, "the list has them again");
+
+    press(&mut app, "f6");
+    press(&mut app, "down");
+    press(&mut app, "enter");
+    assert_eq!(app.cwd(), app.files.join("shots"));
+    assert!(!app.walking());
+
+    // …and from a place, `g` and an arrow start beside it.
+    press(&mut app, "g");
+    press(&mut app, "down");
+    assert_eq!(walked(&app).as_deref(), Some("Trash"));
+    press(&mut app, "esc");
+    press(&mut app, "g");
+    press(&mut app, "up");
+    assert_eq!(walked(&app).as_deref(), Some("Home"));
+}
+
+/// No key of the files' reaches them from the sidebar: the row their cursor
+/// was left on is not the one that is lit.
+#[test]
+fn a_files_key_does_nothing_in_the_sidebar() {
+    let (mut app, ctx) = shipped("walk-safe", &["a.txt", "b.txt"], &["shots"]);
+    cursor_to(&mut app, "a.txt");
+    press_chord(&mut app, &ctx, key("f6"));
+    for name in ["delete", "d", "x", "y", "ctrl+x", "f2", "r", "space", "a"] {
+        // `[goto]` has some of the letters, and those are the sidebar's.
+        if app
+            .sidebar_keys(&app.sidebar_items(), Instant::now())
+            .0
+            .iter()
+            .flatten()
+            .any(|cap| cap == name)
+        {
+            continue;
+        }
+        press_chord(&mut app, &ctx, key(name));
+        assert!(app.walking(), "{name} left the sidebar");
+        assert!(app.prompt.is_none() && app.dialog.is_none(), "{name}");
+    }
+    assert!(app.clipboard.is_empty());
+    assert_eq!(app.dir().selected_count(), 0);
+    assert!(app.files.join("a.txt").exists());
+
+    // What works anywhere still does, and takes the keyboard with it.
+    press_chord(&mut app, &ctx, key("f1"));
+    assert!(app.help.is_some() && !app.walking());
+}
+
+/// A place with a key under `g` wears it while `g` is waiting, and goes there
+/// on that key alone while the arrows are in the column.
+#[test]
+fn the_places_wear_their_keys() {
+    let (mut app, ctx) = shipped("caps", &["a.txt"], &["shots"]);
+    let cap = |app: &App, label: &str, now| {
+        let items = app.sidebar_items();
+        let at = items.iter().position(|i| i.label == label).expect(label);
+        app.sidebar_keys(&items, now).0.get(at).cloned().flatten()
+    };
+    let now = Instant::now();
+    assert_eq!(cap(&app, "Trash", now), None, "nothing asked yet");
+    press_chord(&mut app, &ctx, key("g"));
+    // Typed at speed there is nothing to read, as with the which-key card.
+    assert_eq!(cap(&app, "Trash", Instant::now()), None);
+    let due = Instant::now() + df_core::keymap::WHICH_KEY_DELAY * 2;
+    let asked = app.keys.which_key_due();
+    app.which.update(asked, due);
+    assert_eq!(cap(&app, "Trash", due).as_deref(), Some("t"));
+    assert_eq!(cap(&app, "Pictures", due), None, "it has no key");
+    press_chord(&mut app, &ctx, key("esc"));
+
+    press_chord(&mut app, &ctx, key("f6"));
+    assert_eq!(cap(&app, "Trash", now).as_deref(), Some("t"));
+    press_chord(&mut app, &ctx, key("t"));
+    assert!(app.tab().trash.is_some() && !app.walking());
+}
+
+/// `F6` opens a folded sidebar, and shows the places to somebody who keeps the
+/// parent folder there — until the keyboard is back in the list.
+#[test]
+fn walking_shows_the_places_wherever_they_were() {
+    let (mut app, ctx) = shipped("walk-hidden", &["a.txt"], &["shots"]);
+    app.mgr.sidebar = Shows::Parent;
+    app.toggle_pane(Side::Parent, Instant::now());
+    run_frame(&mut app, &ctx, Vec::new());
+    assert!(app.dividers.collapsed(Side::Parent) && !app.shows_places());
+    press_chord(&mut app, &ctx, key("f6"));
+    assert!(app.walking() && app.shows_places());
+    assert!(!app.dividers.collapsed(Side::Parent));
+    press_chord(&mut app, &ctx, key("esc"));
+    assert!(!app.shows_places(), "the parent folder is back");
+    assert_eq!(app.mgr.sidebar, Shows::Parent, "nobody chose the places");
+}
+
+/// A click anywhere is the hand taking over: the arrows are the list's again.
+#[test]
+fn a_click_ends_the_walk() {
+    let (mut app, ctx) = shipped("walk-click", &["a.txt", "b.txt"], &["shots"]);
+    press_chord(&mut app, &ctx, key("f6"));
+    let at = row_rect(&app, 1).center();
+    click_at(&mut app, &ctx, at);
+    assert!(!app.walking());
+    assert_eq!(app.tab().cwd.dir.cursor(), 1);
+}
+
+/// While typing is names there is no `g`, and `F6` still goes in. A letter
+/// typed there does not move the list behind it.
+#[test]
+fn the_sidebar_is_reached_while_typing_is_names() {
+    let (mut app, ctx) = shipped("walk-typing", &["apple.txt", "bread.txt"], &["shots"]);
+    app.toggle_type_to_jump(Instant::now());
+    press_chord(&mut app, &ctx, key("f6"));
+    assert!(app.walking());
+    let row = app.tab().cwd.dir.cursor();
+    press_chord(&mut app, &ctx, key("b"));
+    assert_eq!(app.tab().cwd.dir.cursor(), row);
+    press_chord(&mut app, &ctx, key("down"));
+    press_chord(&mut app, &ctx, key("enter"));
+    assert_eq!(app.cwd(), app.files.join("shots"));
+}
+
+/// A window too short for the column scrolls it along with the arrows.
+#[test]
+fn the_walk_stays_in_sight() {
+    let (mut app, _ctx) = shipped("walk-scroll", &["a.txt"], &["shots"]);
+    let items = app.sidebar_items();
+    let pane = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(180.0, 60.0));
+    app.walk_sidebar(-1, Instant::now());
+    let geometry = crate::sidebar::geometry(pane, &items, 0.0);
+    assert!(app.reveal_walk(&items, &geometry));
+    let geometry = crate::sidebar::geometry(pane, &items, app.sidebar.scroll);
+    let last = geometry.rows.last().expect("rows").rect;
+    assert!(geometry.content.contains_rect(last.shrink(0.1)));
+    assert!(
+        !app.reveal_walk(&items, &geometry),
+        "the wheel is free again"
+    );
+}

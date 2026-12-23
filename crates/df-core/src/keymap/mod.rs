@@ -122,6 +122,8 @@ pub enum Context {
     Global,
     /// The browser: the three panes and everything you do to files.
     Files,
+    /// The places in the left pane, while the arrows are walking them.
+    Sidebar,
     /// The shared vi line editor (PLAN §4.2) — rename, filter, create, cd,
     /// search, shell.
     Input,
@@ -138,6 +140,7 @@ impl Context {
         match self {
             Context::Global => "global",
             Context::Files => "files",
+            Context::Sidebar => "sidebar",
             Context::Input => "input",
             Context::Confirm => "confirm",
             Context::Pick => "pick",
@@ -152,6 +155,7 @@ impl Context {
         Some(match name.to_ascii_lowercase().as_str() {
             "global" => Context::Global,
             "files" | "mgr" => Context::Files,
+            "sidebar" => Context::Sidebar,
             "input" => Context::Input,
             "confirm" => Context::Confirm,
             "pick" => Context::Pick,
