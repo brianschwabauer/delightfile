@@ -1201,7 +1201,7 @@ pub fn yank_label(count: usize, cut: bool) -> String {
     format!(
         "{} {}",
         grouped(count as u64),
-        if cut { "cut" } else { "yanked" }
+        if cut { "cut" } else { "copied" }
     )
 }
 
@@ -5018,7 +5018,7 @@ mod tests {
     /// The chip says what it is holding and how it got there.
     #[test]
     fn the_clipboard_chip_names_its_verb() {
-        assert_eq!(yank_label(3, false), "3 yanked");
+        assert_eq!(yank_label(3, false), "3 copied");
         assert_eq!(yank_label(1, true), "1 cut");
     }
 
@@ -5126,7 +5126,7 @@ mod tests {
             // field keeps the first one, whole.
             let mut refused = Prompt::with(PromptKind::Create, 0, InputBuffer::new("notes", 5));
             let one = prompt_field_geometry(painter, row, &refused, None);
-            refused.error = Some("that name is already taken by a directory".to_string());
+            refused.error = Some("that name is already taken by a folder".to_string());
             let tall = egui::Rect::from_min_size(
                 row.min,
                 egui::vec2(row.width(), TOP_HEIGHT + crate::ui::PROMPT_ERROR_LINE),
@@ -5491,7 +5491,7 @@ mod tests {
             prompt_row(&paint, path_rect, &prompt, None, false);
             // …and the two-line form, which an error too long for the line
             // asks the layout for.
-            prompt.error = Some("that name is already taken by a directory".to_string());
+            prompt.error = Some("that name is already taken by a folder".to_string());
             let tall = egui::Rect::from_min_size(
                 path_rect.min,
                 egui::vec2(220.0, TOP_HEIGHT + crate::ui::PROMPT_ERROR_LINE),

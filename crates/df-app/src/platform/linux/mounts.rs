@@ -231,7 +231,7 @@ pub fn system_gio() -> Gio {
 /// A `gio` that could not be started, as a sentence.
 fn gio_error(e: &std::io::Error) -> String {
     if e.kind() == std::io::ErrorKind::NotFound {
-        "gio is not installed: network shares need gvfs".to_string()
+        "Network shares need gvfs, which is not installed".to_string()
     } else {
         format!("gio: {e}")
     }
@@ -263,7 +263,7 @@ pub fn mount_gio(root: &str, gio: &Gio) -> Connected {
     let output = match gio(&["mount", root]) {
         Ok(output) => output,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Connected::Failed("gio is not installed: phones need gvfs".to_string())
+            return Connected::Failed("Phones need gvfs, which is not installed".to_string())
         }
         Err(e) => return Connected::Failed(gio_error(&e)),
     };

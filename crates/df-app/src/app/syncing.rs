@@ -39,7 +39,7 @@ impl App {
     /// with no `rsync` here to reach it.
     pub(super) fn paste_sync(&mut self, now: Instant) {
         if self.clipboard.is_empty() {
-            self.toasts.notice("Nothing yanked", now);
+            self.toasts.notice("Nothing copied yet", now);
             return;
         }
         let sources = self.clipboard.paths.clone();
@@ -68,7 +68,7 @@ impl App {
             }
             T::Mixed => {
                 self.toasts.notice(
-                    "Local and remote files in one sync — yank one or the other",
+                    "Local and remote files in one sync — copy one or the other",
                     now,
                 );
                 return;
@@ -157,7 +157,7 @@ impl App {
             return Err("Nothing here is on a server".to_string());
         };
         if far.iter().any(|at| at.service != service) {
-            return Err("Sync with one server at a time — yank from one".to_string());
+            return Err("Sync with one server at a time — copy from one".to_string());
         }
         let vfs = self.vfs();
         let (host, root) = match vfs.service(&service) {
@@ -488,7 +488,7 @@ fn remote_sync(
                 .iter()
                 .map(|source| far(source))
                 .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| "Some of what is yanked is not on a server".to_string())?,
+                .ok_or_else(|| "Some of what is copied is not on a server".to_string())?,
             dest.to_path_buf(),
         ),
     };
@@ -500,7 +500,7 @@ fn remote_sync(
             .ok_or_else(|| format!("{} has no name to sync under", source.display()))?;
         if !names.insert(name.to_os_string()) {
             return Err(format!(
-                "two of the yanked items are called {}, and a sync would put both in one place",
+                "two of the copied items are called {}, and a sync would put both in one place",
                 name.to_string_lossy()
             ));
         }
@@ -628,7 +628,7 @@ mod tests {
         let mut app = app_on(&tree, &dest);
         app.run(Command::PasteSync, 10, Instant::now());
         assert!(app.dialog.is_none());
-        assert_eq!(toast(&app).as_deref(), Some("Nothing yanked"));
+        assert_eq!(toast(&app).as_deref(), Some("Nothing copied yet"));
     }
 
     #[test]
@@ -1059,7 +1059,7 @@ mod tests {
         assert!(app.dialog.is_none());
         assert_eq!(
             toast(&app).as_deref(),
-            Some("Local and remote files in one sync — yank one or the other")
+            Some("Local and remote files in one sync — copy one or the other")
         );
     }
 

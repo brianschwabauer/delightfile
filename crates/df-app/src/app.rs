@@ -5360,7 +5360,7 @@ impl App {
             Clipboard::yank(paths)
         };
         self.clamp_tray();
-        let verb = if cut { "Cut" } else { "Yanked" };
+        let verb = if cut { "Cut" } else { "Copied" };
         let message = match dropped {
             Some(dropped) => format!(
                 "{verb} {} · replaced {} you were carrying",
@@ -5554,7 +5554,7 @@ impl App {
             }
             crate::remote::Transfer::Mixed => {
                 self.toasts.notice(
-                    "Local and remote files in one paste — yank one or the other",
+                    "Local and remote files in one paste — copy one or the other",
                     now,
                 );
                 return;
@@ -6109,7 +6109,7 @@ impl App {
     /// and linking "the selection" would mean linking files to themselves.
     fn link(&mut self, kind: Option<LinkKind>, now: Instant) {
         if self.clipboard.is_empty() {
-            self.toasts.notice("Nothing yanked to link", now);
+            self.toasts.notice("Nothing copied to link", now);
             return;
         }
         let (cwd, paths) = (self.cwd(), self.clipboard.paths.clone());
@@ -9304,7 +9304,7 @@ impl App {
         let one_row = self.tab().cwd.dir.selected_count() == 0;
         let paths = self.targets();
         if paths.is_empty() {
-            self.toasts.notice("Nothing to yank", now);
+            self.toasts.notice("Nothing to copy", now);
             return;
         }
         self.spend_selection();
@@ -9325,10 +9325,10 @@ impl App {
                 grouped(all as u64)
             )
         } else if was_empty {
-            format!("Yanked {}", plural(toggled.added, "item", "items"))
+            format!("Copied {}", plural(toggled.added, "item", "items"))
         } else {
             format!(
-                "Yanked {} more · {} in all",
+                "Added {} · {} in all",
                 grouped(toggled.added as u64),
                 grouped(all as u64)
             )
@@ -9347,8 +9347,7 @@ impl App {
     /// the tray, out or away.
     fn toggle_tray(&mut self, now: Instant) {
         if self.clipboard.is_empty() {
-            self.toasts
-                .notice("Nothing is yanked — y or b picks files up", now);
+            self.toasts.notice("Nothing copied yet", now);
             return;
         }
         self.tray_open = !self.tray_open;
@@ -10886,7 +10885,7 @@ impl App {
             self.reveal(&path, now);
             return Ok(());
         }
-        Err("No such directory".to_string())
+        Err("No such folder".to_string())
     }
 
     /// The conflict dialog's rename came back from the prompt.
@@ -11578,7 +11577,7 @@ impl App {
         // A sync with nothing to sync has no card to open, so its menu rows
         // grey rather than opening one to say so.
         if command == Command::PasteSync && self.clipboard.is_empty() {
-            return Some("Nothing yanked");
+            return Some("Nothing copied yet");
         }
         // `u` and `U` while a redo's copy runs: it lands on the undo stack
         // when it is over, and a step taken meanwhile would put it there out
@@ -15927,7 +15926,7 @@ impl App {
             .first()
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "yanked".to_string());
+            .unwrap_or_else(|| "copied".to_string());
         self.drag = Some(Drag {
             paths,
             label,
@@ -17076,15 +17075,17 @@ impl App {
             self.set_clipboard(false, now);
             if !paths.is_empty() {
                 self.toasts
-                    .notice("Yanked — c t copies one file's text", now);
+                    .notice("Copied the files — text comes from one file at a time", now);
             }
             return;
         };
         let (mime, _) = self.type_of(&path);
         if !crate::clipboard::is_text_like(mime) {
             self.set_clipboard(false, now);
-            self.toasts
-                .notice(format!("Yanked (binary): {}", file_name(&path)), now);
+            self.toasts.notice(
+                format!("Copied the file — {} is not text", file_name(&path)),
+                now,
+            );
             return;
         }
         let Some(bytes) = self.read_for_clipboard(&path, now) else {
@@ -17122,9 +17123,9 @@ impl App {
         };
         let what = match piece {
             Piece::Path => "path",
-            Piece::Dirname => "directory",
+            Piece::Dirname => "folder path",
             Piece::Filename => "name",
-            Piece::Stem => "stem",
+            Piece::Stem => "name without extension",
         };
         self.offer(None, text.as_bytes(), format!("Copied {what}"), now);
     }
@@ -17428,7 +17429,7 @@ impl App {
             }
         };
         let Some(offer) = crate::clipboard::choose_offer(&types) else {
-            self.toasts.notice("Nothing yanked — y copies, x cuts", now);
+            self.toasts.notice("Nothing copied yet", now);
             return;
         };
         let mime = offer.mime().to_string();
@@ -26715,7 +26716,7 @@ mod tests {
         assert_eq!(app.clipboard.len(), 2, "both selected rows are carried");
         assert_eq!(app.clipboard.mode, PasteMode::Copy);
         assert!(selected(&app).is_empty(), "the selection outlived the yank");
-        assert_eq!(toast(&app).as_deref(), Some("Yanked 2 items"));
+        assert_eq!(toast(&app).as_deref(), Some("Copied 2 items"));
 
         cursor_to(&mut app, "a.txt");
         app.run(Command::VisualMode, 10, now);
@@ -26751,7 +26752,7 @@ mod tests {
         app.run(Command::YankToggle, 10, now);
         assert_eq!(app.clipboard.paths, [files.join("a.txt")]);
         assert_eq!(app.clipboard.mode, PasteMode::Copy);
-        assert_eq!(toast(&app).as_deref(), Some("Yanked 1 item"));
+        assert_eq!(toast(&app).as_deref(), Some("Copied 1 item"));
         assert_eq!(app.tab().cwd.dir.cursor(), at + 1, "`b b b` walks the list");
 
         // Another folder, a selection: added after, in the order picked, and
@@ -26765,7 +26766,7 @@ mod tests {
             app.clipboard.paths,
             [files.join("a.txt"), sub.join("c.txt"), sub.join("d.txt")]
         );
-        assert_eq!(toast(&app).as_deref(), Some("Yanked 2 more · 3 in all"));
+        assert_eq!(toast(&app).as_deref(), Some("Added 2 · 3 in all"));
         assert!(selected(&app).is_empty(), "the selection outlived the `b`");
         assert_eq!(app.tab().cwd.dir.cursor(), at);
         assert!(marked(&app, "c.txt") && marked(&app, "d.txt"));
@@ -26795,7 +26796,7 @@ mod tests {
         assert_eq!(app.clipboard.paths, [files.join("b.txt")]);
         assert_eq!(
             toast(&app).as_deref(),
-            Some("Yanked 1 item · replaced 3 you were carrying")
+            Some("Copied 1 item · replaced 3 you were carrying")
         );
         // …and one that does not, replaces it quietly, as it always has.
         cursor_to(&mut app, "a.txt");
@@ -26810,7 +26811,7 @@ mod tests {
             app.clipboard.paths,
             [files.join("a.txt"), files.join("b.txt")]
         );
-        assert_eq!(toast(&app).as_deref(), Some("Yanked 1 more · 2 in all"));
+        assert_eq!(toast(&app).as_deref(), Some("Added 1 · 2 in all"));
 
         // Taking out the last of it is an `X`, and says what `X` says.
         for name in ["a.txt", "b.txt"] {
@@ -26844,10 +26845,7 @@ mod tests {
         let now = Instant::now();
         app.run(Command::YankShow, 10, now);
         assert!(!app.tray_open, "an empty clipboard has no tray");
-        assert_eq!(
-            toast(&app).as_deref(),
-            Some("Nothing is yanked — y or b picks files up")
-        );
+        assert_eq!(toast(&app).as_deref(), Some("Nothing copied yet"));
 
         app.run(Command::SelectAll, 10, now);
         app.run(Command::Yank, 10, now);
@@ -28373,7 +28371,7 @@ mod tests {
         let card = app.mounts.as_ref().expect("the card stayed up");
         assert!(!card.loading);
         let lines = card.lines();
-        assert!(lines.contains(&Line::Empty("no removable filesystems")));
+        assert!(lines.contains(&Line::Empty("No drives connected")));
         assert!(lines.contains(&Line::Item(Item::Connect)));
         assert!(lines.contains(&Line::Section("Places")));
     }

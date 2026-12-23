@@ -13,7 +13,7 @@
 //! the places and says which one is under the cursor; going there, and `d`
 //! unpinning a pin, are the app's (`crate::app::places`).
 //!
-//! Every row is one line, the height of a row in the list panes: a glyph, the
+//! Every row is one line, the height of a menu row: a glyph, the
 //! name, and after it in quieter ink what the row is and where — a disk's
 //! size, filesystem and mount point, a share's URL, a place's path — elided in
 //! its middle to fit ([`row_layout`]). A place row ends in its `g` key, drawn
@@ -1422,9 +1422,9 @@ impl Card {
             return None;
         }
         Some(if self.loading {
-            "asking udisks2…"
+            "Looking for drives…"
         } else {
-            "no removable filesystems"
+            "No drives connected"
         })
     }
 
@@ -1435,9 +1435,9 @@ impl Card {
             return None;
         }
         Some(if self.loading {
-            "asking gvfs…"
+            "Looking for shares…"
         } else {
-            "nothing mounted"
+            "Nothing mounted"
         })
     }
 }
@@ -2539,9 +2539,9 @@ pub(crate) mod tests {
             g.lines.iter().map(|(line, _)| *line).collect::<Vec<_>>(),
             vec![
                 Line::Section("Devices"),
-                Line::Empty("no removable filesystems"),
+                Line::Empty("No drives connected"),
                 Line::Section("Network"),
-                Line::Empty("nothing mounted"),
+                Line::Empty("Nothing mounted"),
                 Line::Item(Item::Connect),
                 Line::Section("Places"),
                 Line::Empty(PLACES_EMPTY),
@@ -2904,8 +2904,8 @@ pub(crate) mod tests {
     #[test]
     fn the_cursor_holds_its_place_across_a_refresh() {
         let mut card = Card::new();
-        assert_eq!(card.devices_empty(), Some("asking udisks2…"));
-        assert_eq!(card.shares_empty(), Some("asking gvfs…"));
+        assert_eq!(card.devices_empty(), Some("Looking for drives…"));
+        assert_eq!(card.shares_empty(), Some("Looking for shares…"));
         assert_eq!(card.selected(), Some(Item::Connect), "the only row so far");
         card.update(disks(), Vec::new(), share_rows(1));
         assert_eq!(card.devices_empty(), None);
@@ -2953,9 +2953,9 @@ pub(crate) mod tests {
         card.update(Vec::new(), Vec::new(), Vec::new());
         assert!(card.selected_device().is_none());
         assert_eq!(card.selected(), Some(Item::Connect));
-        assert_eq!(card.devices_empty(), Some("no removable filesystems"));
-        assert_eq!(card.shares_empty(), Some("nothing mounted"));
-        // A phone alone is not "no removable filesystems".
+        assert_eq!(card.devices_empty(), Some("No drives connected"));
+        assert_eq!(card.shares_empty(), Some("Nothing mounted"));
+        // A phone alone is not "No drives connected".
         card.update(Vec::new(), vec![pixel(false)], Vec::new());
         assert_eq!(card.devices_empty(), None);
     }
@@ -3466,7 +3466,7 @@ pub(crate) mod tests {
             network(&card),
             [
                 Line::Section("Network"),
-                Line::Empty("nothing mounted"),
+                Line::Empty("Nothing mounted"),
                 Line::Item(Item::Cloud(0)),
                 Line::Item(Item::Cloud(1)),
                 Line::Item(Item::Connect),

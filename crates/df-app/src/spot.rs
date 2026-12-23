@@ -191,8 +191,8 @@ impl Facts {
             path: entry.path.clone(),
             name: entry.name.clone(),
             kind: match entry.kind {
-                Kind::Dir => "directory",
-                Kind::Symlink { .. } => "symlink",
+                Kind::Dir => "folder",
+                Kind::Symlink { .. } => "link",
                 Kind::File => "file",
             },
             mime: entry.mime.to_string(),
@@ -1506,7 +1506,7 @@ mod tests {
     #[test]
     fn a_directory_has_no_size_row_and_a_symlink_has_a_target() {
         let mut facts = facts();
-        facts.kind = "directory";
+        facts.kind = "folder";
         facts.len = None;
         assert!(
             !rows(&facts).iter().any(|r| r.label == "Size"),
@@ -1514,7 +1514,7 @@ mod tests {
         );
 
         let mut facts = self::facts();
-        facts.kind = "symlink";
+        facts.kind = "link";
         facts.link_target = Some(PathBuf::from("../elsewhere/notes.md"));
         facts.broken_link = true;
         let row = rows(&facts)
@@ -1717,7 +1717,7 @@ mod tests {
 
         // A shorter card clamps rather than pointing past its own last row.
         let mut short = facts();
-        short.kind = "directory";
+        short.kind = "folder";
         short.len = None;
         spot.select(spot.rows.len() - 1);
         spot.swipe(short);

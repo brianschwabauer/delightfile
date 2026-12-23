@@ -127,7 +127,7 @@ pub const LEGEND: &[LegendRow] = &[
     LegendRow {
         mark: "teal bar, right",
         swatch: Swatch::Bar(Mark::Yanked),
-        meaning: "yanked: copied to the clipboard, still where it was",
+        meaning: "copied: a paste puts a copy, and it stays where it was",
     },
     LegendRow {
         mark: "peach bar, right",
@@ -302,7 +302,7 @@ pub fn context_title(context: Context) -> &'static str {
         Context::Confirm => "Confirm",
         Context::Pick => "Pick",
         Context::Tasks => "Tasks",
-        Context::Spot => "Spot",
+        Context::Spot => "File info",
         Context::Help => "Help",
         Context::Palette => "Palette",
     }

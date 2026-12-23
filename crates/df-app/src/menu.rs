@@ -293,7 +293,7 @@ pub fn items(facts: Facts, openers: &[String]) -> Vec<Item> {
             Item::new("Restore", "Enter", Action::Restore, acts),
             Item::new("Destroy permanently", "D", Action::Purge, acts),
             Item::new("Copy original path", "c c", Action::CopyPath, facts.has_row).after_gap(),
-            Item::new("Properties", "Tab", Action::Properties, facts.has_row),
+            Item::new("File info", "Tab", Action::Properties, facts.has_row),
             // Last, after a gap, and the only row that acts on things the
             // pointer is not on: it is the one gesture in this menu that cannot
             // be taken back, so it is the hardest one to hit by accident.
@@ -335,7 +335,7 @@ pub fn items(facts: Facts, openers: &[String]) -> Vec<Item> {
         Item::new("Move to trash", "d", Action::Trash, acts),
         Item::new("Copy path", "c c", Action::CopyPath, facts.has_row).after_gap(),
         Item::new("Copy name", "c f", Action::CopyName, facts.has_row),
-        Item::new("Properties", "Tab", Action::Properties, facts.has_row).after_gap(),
+        Item::new("File info", "Tab", Action::Properties, facts.has_row).after_gap(),
     ];
     if facts.archive {
         // Directly under "Open with", where the eye already is when the
@@ -1917,7 +1917,7 @@ mod tests {
                 ("Move to trash", "d", Action::Trash, false),
                 ("Copy path", "c c", Action::CopyPath, true),
                 ("Copy name", "c f", Action::CopyName, false),
-                ("Properties", "Tab", Action::Properties, true),
+                ("File info", "Tab", Action::Properties, true),
             ]
         );
         assert!(rows.iter().all(|i| i.enabled && i.checked.is_none()));

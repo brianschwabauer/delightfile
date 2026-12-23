@@ -109,7 +109,7 @@ impl Source {
     pub fn empty_message(self) -> &'static str {
         match self {
             Source::Commands => "Nothing matches. Backspace to widen the search.",
-            Source::Jump => "No directory matches. Backspace to widen the search.",
+            Source::Jump => "No folder matches. Backspace to widen the search.",
             Source::Zoxide => "zoxide has not been anywhere matching that yet.",
             Source::Places => "No place matches. Backspace to widen the search.",
             Source::Snapshots => "No snapshot matches. Backspace to widen the search.",
