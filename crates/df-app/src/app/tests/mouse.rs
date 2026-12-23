@@ -3,7 +3,7 @@
 //! every other program has. On the window as it ships, places and all.
 
 use super::*;
-use df_core::config::Sidebar as Shows;
+use df_core::config::{Bookmark, Sidebar as Shows};
 use df_core::path::UserFolder;
 
 /// The fixture's window with what ships turned on, and the places it would
@@ -420,6 +420,16 @@ fn a_files_key_does_nothing_in_the_sidebar() {
 #[test]
 fn the_places_wear_their_keys() {
     let (mut app, ctx) = shipped("caps", &["a.txt"], &["shots"]);
+    // One key of its own, on the fixture's Pictures. (The trash's key is the
+    // other, and what it opens on Windows is Explorer.)
+    let shots = app.files.join("shots");
+    let goto = [Bookmark::row("w", &shots.to_string_lossy(), "Go to shots")];
+    let mut base = Registry::defaults();
+    let warnings = base.apply_bookmarks(&goto, Path::new("delightfile.toml"));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let (keymap, table) = places::Places::start(base, &goto, &[], false);
+    app.keymap = keymap;
+    app.places = table;
     let cap = |app: &App, label: &str, now| {
         let items = app.sidebar_items();
         let at = items.iter().position(|i| i.label == label).expect(label);
@@ -434,13 +444,15 @@ fn the_places_wear_their_keys() {
     let asked = app.keys.which_key_due();
     app.which.update(asked, due);
     assert_eq!(cap(&app, "Trash", due).as_deref(), Some("t"));
-    assert_eq!(cap(&app, "Pictures", due), None, "it has no key");
+    assert_eq!(cap(&app, "Pictures", due).as_deref(), Some("w"));
+    assert_eq!(cap(&app, "Home", due), None, "it has no key");
     press_chord(&mut app, &ctx, key("esc"));
 
     press_chord(&mut app, &ctx, key("f6"));
     assert_eq!(cap(&app, "Trash", now).as_deref(), Some("t"));
-    press_chord(&mut app, &ctx, key("t"));
-    assert!(app.tab().trash.is_some() && !app.walking());
+    press_chord(&mut app, &ctx, key("w"));
+    assert_eq!(app.cwd(), shots);
+    assert!(!app.walking());
 }
 
 /// `F6` opens a folded sidebar, and shows the places to somebody who keeps the
