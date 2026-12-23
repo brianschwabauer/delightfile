@@ -93,7 +93,7 @@
 //! ```toml
 //! [flavor]
 //! mode = "auto"               # auto dark light — auto follows the desktop
-//! dark = "catppuccin-mocha"   # catppuccin-mocha -macchiato -frappe -latte
+//! dark = "tokyo-night"        # tokyo-night, catppuccin-mocha -macchiato -frappe -latte
 //! light = "catppuccin-latte"
 //!
 //! # Overrides for both sides…
@@ -339,25 +339,58 @@ const DEFAULT_DIR_ICONS: &[DirIconRow] = &[
 ];
 
 /// The flavour `[flavor] dark` starts from when it says nothing, and the one
-/// `[flavor] light` does: catppuccin's darkest and its only light flavour.
-pub const DEFAULT_DARK: &str = "catppuccin-mocha";
+/// `[flavor] light` does: the desktop's own theme (its shell, its terminal and
+/// the other delight apps are drawn in the same colours), and catppuccin's
+/// only light flavour.
+pub const DEFAULT_DARK: &str = "tokyo-night";
 pub const DEFAULT_LIGHT: &str = "catppuccin-latte";
 
-/// The four catppuccin flavours, by the names `[flavor]` takes them by.
+/// Tokyo Night and the four catppuccin flavours, by the names `[flavor]` takes
+/// them by.
 ///
-/// Every table is catppuccin's published palette (v1), the same twenty-six
-/// names in the same order, so a `[palette]` override means the same thing on
-/// either side and a flavour swapped under it keeps every name the painter
-/// asks for. Mocha is the one the yazi config this replaces sat on (PLAN §3),
-/// and so the dark default; latte is catppuccin's only light flavour, and so
-/// the light one. Frappé and macchiato are the two dark flavours between them,
-/// shipped so that choosing one is a line in `theme.toml` rather than
-/// twenty-six.
+/// Every table has catppuccin's twenty-six names in the same order, so a
+/// `[palette]` override means the same thing on either side and a flavour
+/// swapped under it keeps every name the painter asks for. The catppuccin ones
+/// are its published palette (v1), shipped so that choosing one is a line in
+/// `theme.toml` rather than twenty-six.
 const FLAVORS: &[(&str, &[(&str, &str)])] = &[
+    ("tokyo-night", TOKYO_NIGHT),
     ("catppuccin-mocha", MOCHA),
     ("catppuccin-macchiato", MACCHIATO),
     ("catppuccin-frappe", FRAPPE),
     ("catppuccin-latte", LATTE),
+];
+
+/// Tokyo Night's "night" palette under catppuccin's names. The grounds, the
+/// text and the main accents are the ones the desktop shell uses; Tokyo Night
+/// has no name for a few of the softer accents, and those are its nearest.
+const TOKYO_NIGHT: &[(&str, &str)] = &[
+    ("rosewater", "#f0d0cb"),
+    ("flamingo", "#e8b4b8"),
+    ("pink", "#e08ad0"),
+    ("mauve", "#bb9af7"),
+    ("red", "#f7768e"),
+    ("maroon", "#ff899d"),
+    ("peach", "#ff9e64"),
+    ("yellow", "#e0af68"),
+    ("green", "#9ece6a"),
+    ("teal", "#73daca"),
+    ("sky", "#7dcfff"),
+    ("sapphire", "#2ac3de"),
+    ("blue", "#7aa2f7"),
+    ("lavender", "#acb6f0"),
+    ("text", "#c0caf5"),
+    ("subtext1", "#a9b1d6"),
+    ("subtext0", "#9aa5ce"),
+    ("overlay2", "#828bb8"),
+    ("overlay1", "#737aa2"),
+    ("overlay0", "#565f89"),
+    ("surface2", "#414868"),
+    ("surface1", "#3b4261"),
+    ("surface0", "#292e42"),
+    ("base", "#1a1b26"),
+    ("mantle", "#16161e"),
+    ("crust", "#101016"),
 ];
 
 const MOCHA: &[(&str, &str)] = &[
@@ -1431,8 +1464,7 @@ fn flavor_table(name: &str) -> Option<(&'static str, &'static [(&'static str, &'
         .map(|(known, table)| (*known, *table))
 }
 
-/// The names of the flavours `[flavor]` can name, in the order catppuccin
-/// lists them.
+/// The names of the flavours `[flavor]` can name.
 pub fn flavor_names() -> impl Iterator<Item = &'static str> {
     FLAVORS.iter().map(|(name, _)| *name)
 }
@@ -1471,7 +1503,7 @@ impl Default for Theme {
             mode: ThemeMode::default(),
             dark: DEFAULT_DARK.to_string(),
             light: DEFAULT_LIGHT.to_string(),
-            dark_palette: palette_of(MOCHA),
+            dark_palette: palette_of(TOKYO_NIGHT),
             light_palette: palette_of(LATTE),
             dir_icons: DEFAULT_DIR_ICONS
                 .iter()
@@ -1573,7 +1605,7 @@ impl Theme {
                                 // Unknown is a warning and the side keeps its
                                 // default, rather than a side with no colours.
                                 None => Some(format!(
-                                    "flavor.{key}: no flavor called \"{name}\" — the four are {}",
+                                    "flavor.{key}: no flavor called \"{name}\" — there are {}",
                                     flavor_names().collect::<Vec<_>>().join(", ")
                                 )),
                             },
@@ -2264,13 +2296,13 @@ mod tests {
     #[test]
     fn theme_defaults_carry_the_custom_directory_icons() {
         let t = Theme::default();
-        assert_eq!(t.dark, "catppuccin-mocha");
+        assert_eq!(t.dark, "tokyo-night");
         assert_eq!(t.light, "catppuccin-latte");
         assert_eq!(t.mode, ThemeMode::Auto);
         assert_eq!(t.dir_icons.len(), 19); // the yazi table, verbatim
         let work = t.dir_icon("/home/brian/Work", "Work").expect("Work");
         assert_eq!(work.fg, Color::parse("#f7768e"));
-        assert_eq!(t.color(Appearance::Dark, "base"), Color::parse("#1e1e2e"));
+        assert_eq!(t.color(Appearance::Dark, "base"), Color::parse("#1a1b26"));
         assert_eq!(t.color(Appearance::Light, "base"), Color::parse("#eff1f5"));
         // Matching is case-insensitive, so `work` finds it too.
         assert!(t.dir_icon("/home/brian/work", "work").is_some());
@@ -2786,8 +2818,8 @@ mod tests {
             assert_eq!(t.color(side, "base"), Some(Color { r: 0, g: 0, b: 0 }));
             assert_eq!(t.color(side, "accent"), Color::parse("#89b4fa"));
         }
-        // The rest of catppuccin survived the one override.
-        assert_eq!(t.color(Appearance::Dark, "mauve"), Color::parse("#cba6f7"));
+        // The rest of each flavour survived the one override.
+        assert_eq!(t.color(Appearance::Dark, "mauve"), Color::parse("#bb9af7"));
         assert_eq!(t.color(Appearance::Light, "mauve"), Color::parse("#8839ef"));
         let work = t.dir_icon("/x/Work", "Work").expect("Work");
         assert_eq!(work.text, 'W');
@@ -2863,7 +2895,7 @@ mod tests {
         assert_eq!(t.mode, ThemeMode::Auto);
         assert_eq!(t.dark, DEFAULT_DARK);
         assert_eq!(t.light, DEFAULT_LIGHT);
-        assert_eq!(t.color(Appearance::Dark, "base"), Color::parse("#1e1e2e"));
+        assert_eq!(t.color(Appearance::Dark, "base"), Color::parse("#1a1b26"));
     }
 
     /// `[palette]` is both sides, `[palette.dark]` and `[palette.light]` one
@@ -2910,7 +2942,7 @@ mod tests {
         );
     }
 
-    /// The four tables are catppuccin's twenty-six names each, in one order,
+    /// The five tables are catppuccin's twenty-six names each, in one order,
     /// every one a colour — so a flavour swapped under a `[palette]` override
     /// keeps every name the painter asks for.
     #[test]
@@ -2918,7 +2950,7 @@ mod tests {
         fn names(table: &[(&'static str, &str)]) -> Vec<&'static str> {
             table.iter().map(|(n, _)| *n).collect()
         }
-        assert_eq!(FLAVORS.len(), 4);
+        assert_eq!(FLAVORS.len(), 5);
         for (flavor, table) in FLAVORS {
             assert_eq!(table.len(), 26, "{flavor}");
             assert_eq!(names(table), names(MOCHA), "{flavor}");

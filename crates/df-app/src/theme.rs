@@ -144,7 +144,7 @@ impl Palette {
 
     /// One side of `theme`, resolved.
     pub fn from_theme(theme: &Theme, side: Appearance) -> Palette {
-        // Every one of these names is in all four shipped tables, so the
+        // Every one of these names is in every shipped table, so the
         // fallback is unreachable in practice; it exists because a user's
         // `theme.toml` can rename nothing but can, in principle, be loaded
         // against a future flavour that is missing a name. Falling back to a
@@ -215,7 +215,7 @@ impl Palette {
     /// its own ground, the scrim under the controls is black on either side
     /// (it is darkening a picture, not a pane), and the controls on it are
     /// light-on-dark for the same reason a subtitle is. The theme's dark side
-    /// when that is dark, and mocha when somebody has put a light flavour
+    /// when that is dark, and the shipped dark one when somebody has put a light flavour
     /// there.
     pub fn for_media(theme: &Theme) -> Palette {
         let dark = Palette::from_theme(theme, Appearance::Dark);
@@ -270,7 +270,7 @@ impl Palette {
 }
 
 impl Default for Palette {
-    /// The shipped dark side: catppuccin-mocha.
+    /// The shipped dark side: Tokyo Night.
     fn default() -> Palette {
         Palette::from_theme(&Theme::default(), Appearance::Dark)
     }
@@ -675,10 +675,10 @@ mod tests {
     #[test]
     fn the_shipped_palette_resolves_every_name() {
         let p = Palette::default();
-        assert_eq!(p.base, egui::Color32::from_rgb(0x1e, 0x1e, 0x2e));
-        assert_eq!(p.crust, egui::Color32::from_rgb(0x11, 0x11, 0x1b));
-        assert_eq!(p.blue, egui::Color32::from_rgb(0x89, 0xb4, 0xfa));
-        assert_eq!(p.red, egui::Color32::from_rgb(0xf3, 0x8b, 0xa8));
+        assert_eq!(p.base, egui::Color32::from_rgb(0x1a, 0x1b, 0x26));
+        assert_eq!(p.crust, egui::Color32::from_rgb(0x10, 0x10, 0x16));
+        assert_eq!(p.blue, egui::Color32::from_rgb(0x7a, 0xa2, 0xf7));
+        assert_eq!(p.red, egui::Color32::from_rgb(0xf7, 0x76, 0x8e));
         assert!(!p.light);
         let l = latte();
         assert_eq!(l.base, egui::Color32::from_rgb(0xef, 0xf1, 0xf5));
@@ -686,7 +686,7 @@ mod tests {
         assert!(l.light);
     }
 
-    /// All four flavours, on either side, build a palette in which every name
+    /// Every shipped flavour, on either side, build a palette in which every name
     /// the painter reads is the flavour's own — none of them the fallback grey.
     #[test]
     fn every_flavour_builds_a_whole_palette() {

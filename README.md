@@ -150,7 +150,7 @@ open.
 - **Tabs.** Folder tabs joined to the bar below them, reorderable by dragging, and
   detachable into their own window.
 - **Light and dark.** The window follows the desktop's light or dark preference through
-  the XDG desktop portal and turns the moment it changes: catppuccin-mocha on the dark
+  the XDG desktop portal and turns the moment it changes: Tokyo Night on the dark
   side, catppuccin-latte on the light. The app menu's Appearance list holds one side for
   the session instead.
 
@@ -471,7 +471,7 @@ or on one:
 ```toml
 [flavor]
 mode = "auto"               # auto (follow the desktop), dark or light
-dark = "catppuccin-mocha"   # catppuccin-mocha, -macchiato, -frappe or -latte
+dark = "tokyo-night"        # or catppuccin-mocha, -macchiato, -frappe, -latte
 light = "catppuccin-latte"
 
 [palette]                   # both sides
