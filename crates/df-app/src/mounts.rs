@@ -2449,6 +2449,7 @@ pub(crate) mod tests {
                     nerd,
                     show_symlink: true,
                     now: std::time::Instant::now(),
+                    focus: None,
                 };
                 let hovers = crate::hover::Hovers::new();
                 for area in [

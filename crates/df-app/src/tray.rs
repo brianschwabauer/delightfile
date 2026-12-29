@@ -598,6 +598,7 @@ mod tests {
                 nerd: false,
                 show_symlink: true,
                 now: std::time::Instant::now(),
+                focus: None,
             };
             let hovers = crate::hover::Hovers::new();
             let ripples = crate::ripple::Ripples::new();

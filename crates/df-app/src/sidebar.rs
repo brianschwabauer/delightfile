@@ -408,6 +408,7 @@ pub fn paint(
                     now: paint.now,
                     tips: None,
                     held: None,
+                    focus: None,
                 },
                 button,
                 eject,

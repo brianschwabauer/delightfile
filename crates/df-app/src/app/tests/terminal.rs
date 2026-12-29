@@ -64,11 +64,11 @@ fn opened_in(out: &Path) -> (PathBuf, PathBuf) {
 }
 
 fn ctrl_t(app: &mut App, ctx: &egui::Context) {
-    app.pending_keys.push(Press {
+    app.pending_keys.push(Typed::Key(Press {
         repeat: false,
         chord: Some(Chord::new(Mods::CTRL, Key::Char('t'))),
         text: None,
-    });
+    }));
     run_frame(app, ctx, Vec::new());
 }
 

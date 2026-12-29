@@ -927,6 +927,7 @@ mod tests {
                 nerd: false,
                 show_symlink: true,
                 now: Instant::now(),
+                focus: None,
             };
             let base = TransportState {
                 position_us: 12_300_000,
@@ -1115,6 +1116,7 @@ mod tests {
                 now: Instant::now(),
                 tips: None,
                 held: None,
+                focus: None,
             };
             let state = TransportState {
                 position_us: 12_300_000,

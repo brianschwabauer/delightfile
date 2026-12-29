@@ -23,11 +23,11 @@ fn shipped(name: &str, names: &[&str], folders: &[&str]) -> (Fixture, egui::Cont
 }
 
 fn press_chord(app: &mut App, ctx: &egui::Context, chord: Chord) {
-    app.pending_keys.push(Press {
+    app.pending_keys.push(Typed::Key(Press {
         repeat: false,
         chord: Some(chord),
         text: None,
-    });
+    }));
     run_frame(app, ctx, Vec::new());
 }
 
@@ -166,11 +166,11 @@ fn backspace_goes_up_from_the_grid() {
 fn typing_jumps_only_when_it_is_asked_to() {
     let (mut app, ctx) = shipped("type-jump", &["apple.txt", "date.txt", "dill.txt"], &[]);
     let typed = |app: &mut App, c: char| {
-        app.pending_keys.push(Press {
+        app.pending_keys.push(Typed::Key(Press {
             repeat: false,
             chord: Some(Chord::plain(Key::Char(c))),
             text: Some(c.to_string()),
-        });
+        }));
         run_frame(app, &ctx, Vec::new());
     };
     app.run(Command::ToggleTypeToJump, 10, Instant::now());

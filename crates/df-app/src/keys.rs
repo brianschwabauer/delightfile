@@ -87,6 +87,14 @@ pub fn text(stroke: &Stroke) -> Option<String> {
     Some(text.to_string())
 }
 
+/// Whether the input method has already used this key for itself: Windows
+/// delivers a key that went into a composition as `NamedKey::Process`, after
+/// the input method has had it, and it is no keystroke of delightfile's. The
+/// other platforms keep such keys from the window, so it only arrives there.
+pub fn used_by_input_method(stroke: &Stroke) -> bool {
+    stroke.logical == WinitKey::Named(NamedKey::Process)
+}
+
 /// A chord as the keymap spells it (`ctrl+s`, `alt+enter`) written the way
 /// this platform writes chords — `Ctrl+s` on Linux, `⌘s` on a Mac
 /// ([`df_core::platform::keys::LABELS`], M2.21) — for the few places that
@@ -233,6 +241,29 @@ mod tests {
             "Alt+←"
         };
         assert_eq!(alt_left.label(), written);
+    }
+
+    /// A key Windows hands over after the input method has used it is not a
+    /// keystroke. A letter is, and so is an input method's own key, such as
+    /// `Convert`, that reached the window unused.
+    #[test]
+    fn a_key_the_input_method_used_is_not_a_keystroke() {
+        let stroke = |logical: WinitKey| Stroke {
+            unmodified: logical.clone(),
+            logical,
+            text: None,
+            repeat: false,
+        };
+        assert!(used_by_input_method(&stroke(WinitKey::Named(
+            NamedKey::Process
+        ))));
+        assert!(!used_by_input_method(&stroke(character("a"))));
+        assert!(!used_by_input_method(&stroke(WinitKey::Named(
+            NamedKey::Enter
+        ))));
+        assert!(!used_by_input_method(&stroke(WinitKey::Named(
+            NamedKey::Convert
+        ))));
     }
 
     /// A chord named in running text is written as the keymap writes it,

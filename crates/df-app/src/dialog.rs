@@ -27,6 +27,7 @@ use df_core::text::grouped;
 use crate::bulk::{Bulk, Focus, Problem};
 use crate::chrome::{self, CARD_MARGIN, CARD_PAD, FONT, PAD_X};
 use crate::hover::{pressed_rect, Hovers};
+use crate::input::{composed_job, Composition, Field, Splice};
 use crate::ripple::Ripples;
 use crate::theme::mix;
 use crate::ui::{Control, Painting, ROW_RADIUS};
@@ -1270,22 +1271,41 @@ fn x_of(galley: &egui::Galley, col: usize) -> f32 {
     galley.pos_from_cursor(egui::text::CCursor::new(col)).min.x
 }
 
-/// The char boundary nearest `x` in `text` drawn from `x_origin`: where a click
-/// puts the caret and how far a drag has reached. Asked at the line's own
-/// height, so a pointer a little above or below the row still reads along it.
-pub fn bulk_col_at(painter: &egui::Painter, text: &str, x_origin: f32, x: f32) -> usize {
-    let galley = bulk_galley(painter, text);
+/// The char boundary of the field's own text nearest `x`, on the line `shown`
+/// drawn from `x_origin`: where a click puts the caret and how far a drag has
+/// reached. Asked at the line's own height, so a pointer a little above or
+/// below the row still reads along it.
+///
+/// `shown` and `splice` are [`Splice::of`]'s: the line as drawn, with what an
+/// input method is composing in it, so a click right of the composition lands
+/// on the letter under it. A click on the composition itself is the caret it
+/// is going in at.
+pub fn bulk_col_at(
+    painter: &egui::Painter,
+    shown: &str,
+    splice: Splice,
+    x_origin: f32,
+    x: f32,
+) -> usize {
+    let galley = bulk_galley(painter, shown);
     let y = galley.size().y / 2.0;
     let cursor = galley.cursor_from_pos(egui::vec2(x - x_origin, y));
-    cursor.index.0.min(text.chars().count())
+    let len = shown.chars().count() - splice.composed().len();
+    splice.typed(cursor.index.0).min(len)
 }
 
 /// The character under `x`, for a double click: the one whose box `x` is in,
 /// so a click on the right half of a letter is still on that letter.
-pub fn bulk_char_at(painter: &egui::Painter, text: &str, x_origin: f32, x: f32) -> usize {
-    let at = bulk_col_at(painter, text, x_origin, x);
-    let galley = bulk_galley(painter, text);
-    if at > 0 && x < x_origin + x_of(&galley, at) {
+pub fn bulk_char_at(
+    painter: &egui::Painter,
+    shown: &str,
+    splice: Splice,
+    x_origin: f32,
+    x: f32,
+) -> usize {
+    let at = bulk_col_at(painter, shown, splice, x_origin, x);
+    let galley = bulk_galley(painter, shown);
+    if at > 0 && x < x_origin + x_of(&galley, splice.shown(at)) {
         at - 1
     } else {
         at
@@ -1310,7 +1330,16 @@ pub fn bulk_char_at(painter: &egui::Painter, text: &str, x_origin: f32, x: f32) 
 ///
 /// The buttons sit exactly [`CARD_PAD`] in from the card's right and bottom
 /// edges, so the last one's corner is concentric with the card's.
-pub fn bulk_geometry(painter: &egui::Painter, area: egui::Rect, bulk: &Bulk) -> BulkGeometry {
+///
+/// `composition` is what an input method is composing in the focused field,
+/// at its primary caret. The paint sets it in the line there, so the scroll
+/// that keeps the caret in view is measured with it in.
+pub fn bulk_geometry(
+    painter: &egui::Painter,
+    area: egui::Rect,
+    bulk: &Bulk,
+    composition: Option<&Composition>,
+) -> BulkGeometry {
     let count = bulk.len();
     let fixed = CARD_PAD * 2.0
         + ROW // the title
@@ -1342,15 +1371,17 @@ pub fn bulk_geometry(painter: &egui::Painter, area: egui::Rect, bulk: &Bulk) -> 
             template.bottom(),
         ),
     );
-    let galley = bulk_galley(painter, bulk.template.text());
     let template_scroll = if bulk.focus == Focus::Template {
+        let (shown, splice) = Splice::of(bulk.template.text(), bulk.template.cursor(), composition);
+        let galley = bulk_galley(painter, &shown);
         chrome::caret_scroll(
             template_text.width(),
-            x_of(&galley, bulk.template.cursor()),
+            x_of(&galley, splice.caret()),
             galley.size().x,
             bulk.template_scroll,
         )
     } else {
+        let galley = bulk_galley(painter, bulk.template.text());
         let most = (galley.size().x + chrome::CARET_WIDTH - template_text.width()).max(0.0);
         bulk.template_scroll.clamp(0.0, most)
     };
@@ -1402,10 +1433,11 @@ pub fn bulk_geometry(painter: &egui::Painter, area: egui::Rect, bulk: &Bulk) -> 
         // Only the primary caret's row scrolls: it is the one the keyboard is
         // in, and every other row reads from its start.
         let scroll = if bulk.focus == Focus::Rows && primary.row == index {
-            let galley = bulk_galley(painter, line);
+            let (shown, splice) = Splice::of(line, primary.col, composition);
+            let galley = bulk_galley(painter, &shown);
             row_scroll = chrome::caret_scroll(
                 text.width(),
-                x_of(&galley, primary.col),
+                x_of(&galley, splice.caret()),
                 galley.size().x,
                 bulk.row_scroll,
             );
@@ -1693,25 +1725,30 @@ fn paint_template(paint: &Painting<'_>, bulk: &Bulk, geometry: &BulkGeometry) {
         palette.quiet,
     );
 
-    let text = bulk.template.text();
+    // With what an input method is composing set in at the caret, while the
+    // field has the keyboard and something is being composed.
+    let which = Field::Bulk(Focus::Template);
+    let composition = paint.composing(which).filter(|_| focused);
+    let (text, splice) = Splice::of(bulk.template.text(), bulk.template.cursor(), composition);
     let clip = painter.with_clip_rect(geometry.template_text);
     let origin = geometry.template_origin;
-    let galley = bulk_galley(painter, text);
+    let galley = bulk_galley(painter, &text);
     let caret_top = plate.top() + 4.0;
     let caret_height = (plate.height() - 8.0).max(0.0);
     if focused {
         if let Some(range) = bulk.template.selection() {
+            let (from, to) = (splice.shown(range.start), splice.shown(range.end));
             clip.rect_filled(
                 egui::Rect::from_min_max(
-                    egui::pos2(origin + x_of(&galley, range.start), caret_top),
-                    egui::pos2(origin + x_of(&galley, range.end), caret_top + caret_height),
+                    egui::pos2(origin + x_of(&galley, from), caret_top),
+                    egui::pos2(origin + x_of(&galley, to), caret_top + caret_height),
                 ),
                 2,
                 chrome::fade(palette.blue, 0.3),
             );
         }
     }
-    let job = template_job(text, bulk.parsed(), palette);
+    let job = template_job(&text, splice, bulk.parsed(), palette);
     let shaped = painter.layout_job(job);
     clip.galley(
         egui::pos2(origin, plate.center().y - shaped.size().y / 2.0),
@@ -1719,14 +1756,12 @@ fn paint_template(paint: &Painting<'_>, bulk: &Bulk, geometry: &BulkGeometry) {
         palette.text,
     );
     if focused {
-        clip.rect_filled(
-            egui::Rect::from_min_size(
-                egui::pos2(origin + x_of(&galley, bulk.template.cursor()), caret_top),
-                egui::vec2(chrome::CARET_WIDTH, caret_height),
-            ),
-            0,
-            palette.blue,
+        let caret = egui::Rect::from_min_size(
+            egui::pos2(origin + x_of(&galley, splice.caret()), caret_top),
+            egui::vec2(chrome::CARET_WIDTH, caret_height),
         );
+        clip.rect_filled(caret, 0, palette.blue);
+        paint.field_drawn(which, caret);
     }
 }
 
@@ -1734,10 +1769,13 @@ fn paint_template(paint: &Painting<'_>, bulk: &Bulk, geometry: &BulkGeometry) {
 /// the accent, and each stretch [`Template::parse`] could not read underlined
 /// in red with its literal text left as it is.
 ///
-/// `parsed` is `text` parsed, which the card keeps from the last edit
-/// ([`Bulk::parsed`]), so a frame paints without parsing.
+/// `parsed` is the template parsed, which the card keeps from the last edit
+/// ([`Bulk::parsed`]), so a frame paints without parsing. `text` is the line
+/// as drawn: the template with an input method's composition in it where
+/// `splice` says, in the body colour and underlined in it, 1 pt.
 fn template_job(
     text: &str,
+    splice: Splice,
     parsed: &Template,
     palette: &crate::theme::Palette,
 ) -> egui::text::LayoutJob {
@@ -1746,9 +1784,11 @@ fn template_job(
         Plain,
         Value,
         Problem,
+        Composed,
     }
     let chars: Vec<char> = text.chars().collect();
-    let mut inks = vec![Ink::Plain; chars.len()];
+    let composed = splice.composed();
+    let mut inks = vec![Ink::Plain; chars.len() - composed.len()];
     for token in parsed.tokens() {
         for ink in inks.iter_mut().take(token.span.end).skip(token.span.start) {
             *ink = Ink::Value;
@@ -1763,14 +1803,26 @@ fn template_job(
             *ink = Ink::Problem;
         }
     }
+    // The spans are the template's own chars; the line has the composition in
+    // it as well, which is none of them.
+    let inks: Vec<Ink> = (0..chars.len())
+        .map(|i| {
+            if composed.contains(&i) {
+                Ink::Composed
+            } else {
+                inks.get(splice.typed(i)).copied().unwrap_or(Ink::Plain)
+            }
+        })
+        .collect();
     let format = |ink: Ink| egui::text::TextFormat {
         font_id: bulk_font(),
         color: match ink {
-            Ink::Plain | Ink::Problem => palette.text,
+            Ink::Plain | Ink::Problem | Ink::Composed => palette.text,
             Ink::Value => crate::theme::ink(palette, palette.blue),
         },
         underline: match ink {
             Ink::Problem => egui::Stroke::new(1.0, palette.red),
+            Ink::Composed => egui::Stroke::new(1.0, palette.text),
             _ => egui::Stroke::NONE,
         },
         ..Default::default()
@@ -1837,14 +1889,31 @@ fn paint_name(
     }
 
     let clip = painter.with_clip_rect(row.text);
-    let galley = bulk_galley(painter, line);
+    // What an input method is composing goes in at the primary caret, so only
+    // on its row, and only while the rows have the keyboard.
+    let which = Field::Bulk(Focus::Rows);
+    let primary = bulk.editor.primary().head;
+    let primary_row = lit.is_some() && primary.row == row.index;
+    let composition = paint.composing(which).filter(|_| primary_row);
+    let (shown, splice) = Splice::of(line, primary.col, composition);
+    let galley = painter.layout_job(composed_job(
+        &shown,
+        splice,
+        bulk_font(),
+        egui::Color32::PLACEHOLDER,
+    ));
     let origin = row.origin;
     let top = rect.top() + 4.0;
     let height = (rect.height() - 8.0).max(0.0);
+    // Every range and caret below is in the name's own chars, measured on
+    // the line as drawn.
     let span = |range: Range<usize>| {
         egui::Rect::from_min_max(
-            egui::pos2(origin + x_of(&galley, range.start), top),
-            egui::pos2(origin + x_of(&galley, range.end), top + height),
+            egui::pos2(origin + x_of(&galley, splice.shown(range.start)), top),
+            egui::pos2(
+                origin + x_of(&galley, splice.shown(range.end)),
+                top + height,
+            ),
         )
     };
     // What the new name adds over the old one, faintly: a diff read at a
@@ -1868,14 +1937,22 @@ fn paint_name(
     );
     if focused {
         for cursor in bulk.editor.cursors_on(row.index) {
-            clip.rect_filled(
-                egui::Rect::from_min_size(
-                    egui::pos2(origin + x_of(&galley, cursor.head.col), top),
-                    egui::vec2(chrome::CARET_WIDTH, height),
-                ),
-                0,
-                palette.blue,
+            // The primary caret stands at the composition's own cursor, and
+            // is the one the input method is told about.
+            let is_primary = primary_row && cursor.head == primary;
+            let col = if is_primary {
+                splice.caret()
+            } else {
+                splice.shown(cursor.head.col)
+            };
+            let caret = egui::Rect::from_min_size(
+                egui::pos2(origin + x_of(&galley, col), top),
+                egui::vec2(chrome::CARET_WIDTH, height),
             );
+            clip.rect_filled(caret, 0, palette.blue);
+            if is_primary {
+                paint.field_drawn(which, caret);
+            }
         }
     }
 }
@@ -2890,6 +2967,7 @@ mod tests {
             let paint = Painting {
                 tips: None,
                 held: None,
+                focus: None,
                 painter: ui.painter(),
                 palette: &palette,
                 theme: &theme,
@@ -2927,16 +3005,16 @@ mod tests {
                 df_core::fs::no_notifier(),
             )
             .expect("a local directory builds a card");
-            let g = bulk_geometry(ui.painter(), area, &bulk);
+            let g = bulk_geometry(ui.painter(), area, &bulk, None);
             paint_bulk(&paint, &bulk, &g, &hovers, &ripples);
 
             bulk.insert_text("-x");
-            let g = bulk_geometry(ui.painter(), area, &bulk);
+            let g = bulk_geometry(ui.painter(), area, &bulk, None);
             paint_bulk(&paint, &bulk, &g, &hovers, &ripples);
 
             bulk.insert_text("{");
             assert!(bulk.live_popover().is_some());
-            let g = bulk_geometry(ui.painter(), area, &bulk);
+            let g = bulk_geometry(ui.painter(), area, &bulk, None);
             assert!(g.popover.is_some(), "the list is measured");
             paint_bulk(&paint, &bulk, &g, &hovers, &ripples);
 
@@ -2951,7 +3029,7 @@ mod tests {
             bulk.insert_text("same");
             bulk.key(chord("ctrl+shift+down"));
             assert!(!bulk.valid());
-            let g = bulk_geometry(ui.painter(), area, &bulk);
+            let g = bulk_geometry(ui.painter(), area, &bulk, None);
             let held = Painting {
                 held: Some(crate::scrollbar::Bar::Bulk),
                 ..paint
@@ -2960,7 +3038,7 @@ mod tests {
 
             // …and a window with no room for a card at all.
             let tiny = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(160.0, 60.0));
-            let g = bulk_geometry(ui.painter(), tiny, &bulk);
+            let g = bulk_geometry(ui.painter(), tiny, &bulk, None);
             paint_bulk(&paint, &bulk, &g, &hovers, &ripples);
         });
     }
@@ -2991,7 +3069,7 @@ mod tests {
         let bulk = rename_card(60);
         let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1400.0, 900.0));
         with_painter(|painter| {
-            let g = bulk_geometry(painter, area, &bulk);
+            let g = bulk_geometry(painter, area, &bulk, None);
             assert_eq!(g.rows.len(), g.visible);
             assert!(g.visible < 60, "sixty rows do not fit in 900 points");
             assert!(g.bar.is_some(), "the rest are a scroll away");
@@ -3041,7 +3119,7 @@ mod tests {
 
             // A short card is only as tall as it needs to be, with no bar:
             // the pad, the title, the field, two rows, the buttons' line.
-            let two = bulk_geometry(painter, area, &rename_card(2));
+            let two = bulk_geometry(painter, area, &rename_card(2), None);
             assert!(two.card.height() < g.card.height());
             assert!(two.bar.is_none());
             assert_eq!(two.visible, 2);
@@ -3057,7 +3135,7 @@ mod tests {
 
             // A small window still gets a row, and a card inside it.
             let small = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(500.0, 260.0));
-            let s = bulk_geometry(painter, small, &bulk);
+            let s = bulk_geometry(painter, small, &bulk, None);
             assert!(s.visible >= 1);
             assert!(small.contains_rect(s.card));
         });
@@ -3071,7 +3149,7 @@ mod tests {
         let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1400.0, 900.0));
         bulk.insert_text("{");
         with_painter(|painter| {
-            let g = bulk_geometry(painter, area, &bulk);
+            let g = bulk_geometry(painter, area, &bulk, None);
             let popover = g.popover.clone().expect("a `{` opens the list");
             assert!(popover.card.top() >= g.template.bottom());
             let brace = g.template_origin + x_of(&bulk_galley(painter, "{name}{ext}{"), 11);
@@ -3095,12 +3173,13 @@ mod tests {
     #[test]
     fn a_pointer_x_is_a_column() {
         with_painter(|painter| {
-            assert_eq!(bulk_col_at(painter, "abc", 100.0, 50.0), 0);
-            assert_eq!(bulk_col_at(painter, "abc", 100.0, 900.0), 3);
+            let plain = Splice::default();
+            assert_eq!(bulk_col_at(painter, "abc", plain, 100.0, 50.0), 0);
+            assert_eq!(bulk_col_at(painter, "abc", plain, 100.0, 900.0), 3);
             let after_a = 100.0 + x_of(&bulk_galley(painter, "abc"), 1);
-            assert_eq!(bulk_col_at(painter, "abc", 100.0, after_a + 0.5), 1);
-            assert_eq!(bulk_char_at(painter, "abc", 100.0, after_a - 0.5), 0);
-            assert_eq!(bulk_char_at(painter, "abc", 100.0, after_a + 0.5), 1);
+            assert_eq!(bulk_col_at(painter, "abc", plain, 100.0, after_a + 0.5), 1);
+            assert_eq!(bulk_char_at(painter, "abc", plain, 100.0, after_a - 0.5), 0);
+            assert_eq!(bulk_char_at(painter, "abc", plain, 100.0, after_a + 0.5), 1);
         });
     }
 

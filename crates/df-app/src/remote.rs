@@ -1410,6 +1410,7 @@ mod tests {
                 nerd: false,
                 show_symlink: true,
                 now: std::time::Instant::now(),
+                focus: None,
             };
             let pane = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(420.0, 600.0));
             for e in &rows {

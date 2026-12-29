@@ -26,7 +26,13 @@
 //! `move X Y` · `click X Y` · `rclick X Y` · `dclick X Y` · `wheel DY` ·
 //! `key CHORD` (the keymap's own spelling: `ctrl+p`, `shift+c`, `down`,
 //! `enter`) · `type TEXT` · `cmd ID` (a command by its id, as the palette
-//! runs it: `command-palette`, `theme-light`) · `shot NAME`.
+//! runs it: `command-palette`, `theme-light`) · `preedit TEXT` (an input
+//! method composing TEXT, its cursor at the end; an empty TEXT ends it) ·
+//! `commit TEXT` (an input method committing TEXT) · `shot NAME`.
+//!
+//! `preedit` and `commit` go through [`App::ime`], as winit's `Ime` events
+//! do, so any text can be given, `私は` included: `type` is limited to what a
+//! key can type.
 
 use std::path::{Path, PathBuf};
 
@@ -144,11 +150,11 @@ impl Driver {
     }
 
     fn press(&mut self, chord: Chord, text: Option<String>) {
-        self.app.pending_keys.push(Press {
+        self.app.pending_keys.push(Typed::Key(Press {
             repeat: false,
             chord: Some(chord),
             text,
-        });
+        }));
         self.frames(2);
     }
 
@@ -326,6 +332,16 @@ impl Driver {
                     let command = Command::from_id(rest)
                         .unwrap_or_else(|| panic!("line {}: no command `{rest}`", number + 1));
                     self.app.run(command, 10, Instant::now());
+                    self.frames(2);
+                }
+                "preedit" => {
+                    let cursor = (!rest.is_empty()).then_some((rest.len(), rest.len()));
+                    self.app
+                        .ime(&winit::event::Ime::Preedit(rest.to_string(), cursor));
+                    self.frames(2);
+                }
+                "commit" => {
+                    self.app.ime(&winit::event::Ime::Commit(rest.to_string()));
                     self.frames(2);
                 }
                 "shot" => {

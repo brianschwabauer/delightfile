@@ -6,11 +6,11 @@ use df_core::ops::journal::CopyManifest;
 
 /// One key, pressed and handed to a frame.
 fn press(app: &mut App, ctx: &egui::Context, chord: Chord) {
-    app.pending_keys.push(Press {
+    app.pending_keys.push(Typed::Key(Press {
         repeat: false,
         chord: Some(chord),
         text: None,
-    });
+    }));
     run_frame(app, ctx, Vec::new());
 }
 

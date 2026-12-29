@@ -1006,6 +1006,7 @@ mod tests {
                 nerd: false,
                 show_symlink: true,
                 now: std::time::Instant::now(),
+                focus: None,
             };
             let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1400.0, 900.0));
             let (card, rects) = picker_geometry(area, anchor, picker.choices.len());

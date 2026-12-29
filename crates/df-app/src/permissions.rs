@@ -1073,6 +1073,7 @@ mod tests {
                 nerd: false,
                 show_symlink: true,
                 now: std::time::Instant::now(),
+                focus: None,
             };
             let hovers = Hovers::new();
             let ripples = Ripples::new();

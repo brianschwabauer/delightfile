@@ -423,6 +423,201 @@ impl Prompt {
     }
 }
 
+// ── Input methods ───────────────────────────────────────────────────────────
+
+/// A text field the keyboard can be in: where typed letters go, and where an
+/// input method shows what it is composing and puts what it commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    /// The prompt of this kind: on the top row, in the rename popup, on the
+    /// conflict card, or in the help sheet's heading.
+    Prompt(PromptKind),
+    /// The bulk rename card's template, or its rows.
+    Bulk(crate::bulk::Focus),
+    /// The palette's, the finder's and the jump card's query.
+    Finder,
+    /// The search panel's query.
+    Search,
+}
+
+/// What an input method is in the middle of composing (winit's
+/// `Ime::Preedit`). It is drawn in the field at the caret, and it is not in
+/// the field's text: only a commit puts text there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Composition {
+    pub text: String,
+    /// The input method's cursor in `text`, as a byte range, when it gave one.
+    pub cursor: Option<(usize, usize)>,
+}
+
+impl Composition {
+    /// Where the caret is in the composition, in chars: at the end of the
+    /// input method's cursor, or at the end of the text when it gave none. A
+    /// cursor that does not land between two characters is taken as none,
+    /// rather than sliced into a panic.
+    pub fn caret(&self) -> usize {
+        let end = self
+            .cursor
+            .map(|(_, end)| end)
+            .and_then(|end| self.text.get(..end))
+            .unwrap_or(&self.text);
+        end.chars().count()
+    }
+}
+
+/// Where a composition sits in the line a field draws: put in at the caret,
+/// with the text after the caret pushed along by it.
+///
+/// Every index here is in chars. The field's own text and the line it draws
+/// are two strings while something is being composed, and every caret, click
+/// and selection is measured in one of them and drawn in the other; this is
+/// the one place that crosses between the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Splice {
+    /// The caret in the field's own text, which is where the composition goes.
+    at: usize,
+    /// How many chars the composition is: 0 while there is none.
+    len: usize,
+    /// Where the caret is inside the composition.
+    into: usize,
+}
+
+impl Splice {
+    /// `text`, as drawn with its caret at char `caret` and `composition` put
+    /// in there, and where the composition went.
+    pub fn of(text: &str, caret: usize, composition: Option<&Composition>) -> (String, Splice) {
+        let at = caret.min(text.chars().count());
+        let Some(composition) = composition else {
+            return (
+                text.to_string(),
+                Splice {
+                    at,
+                    len: 0,
+                    into: 0,
+                },
+            );
+        };
+        let byte = text.char_indices().nth(at).map_or(text.len(), |(b, _)| b);
+        let (before, after) = text.split_at(byte);
+        let shown = format!("{before}{}{after}", composition.text);
+        let splice = Splice {
+            at,
+            len: composition.text.chars().count(),
+            into: composition.caret(),
+        };
+        (shown, splice)
+    }
+
+    /// Where boundary `index` of the field's text is in the drawn line. The
+    /// caret's own boundary stays before the composition; everything after it
+    /// moves along.
+    pub fn shown(self, index: usize) -> usize {
+        if index > self.at {
+            index + self.len
+        } else {
+            index
+        }
+    }
+
+    /// Which boundary of the field's text a boundary of the drawn line stands
+    /// for. Anywhere inside the composition is the caret it is going in at.
+    pub fn typed(self, shown: usize) -> usize {
+        if shown <= self.at {
+            shown
+        } else if shown >= self.at + self.len {
+            shown - self.len
+        } else {
+            self.at
+        }
+    }
+
+    /// Where the caret is drawn in the line: at the composition's own cursor,
+    /// or at the field's caret while nothing is being composed.
+    pub fn caret(self) -> usize {
+        self.at + self.into
+    }
+
+    /// The composition's chars in the drawn line; empty while there is none.
+    pub fn composed(self) -> std::ops::Range<usize> {
+        self.at..self.at + self.len
+    }
+}
+
+/// The drawn line `shown` as one row in `font` and `color`, with the
+/// composition in `splice` underlined, 1 pt, in the same colour: the input
+/// method's text set in the line it is going into, and marked as not in it
+/// yet, the way every other program marks it.
+///
+/// `color` may be [`egui::Color32::PLACEHOLDER`]: the underline takes the
+/// colour the galley is painted in, as the letters do.
+pub fn composed_job(
+    shown: &str,
+    splice: Splice,
+    font: egui::FontId,
+    color: egui::Color32,
+) -> egui::text::LayoutJob {
+    let plain = egui::TextFormat::simple(font, color);
+    let marked = egui::TextFormat {
+        underline: egui::Stroke::new(1.0, color),
+        ..plain.clone()
+    };
+    let byte = |index: usize| {
+        shown
+            .char_indices()
+            .nth(index)
+            .map_or(shown.len(), |(b, _)| b)
+    };
+    let range = splice.composed();
+    let (from, to) = (byte(range.start), byte(range.end));
+    // One line, as `layout_no_wrap` lays one out: a pasted newline stays in
+    // the line rather than starting a second row the field has no room for.
+    let mut job = egui::text::LayoutJob {
+        break_on_newline: false,
+        ..Default::default()
+    };
+    // The text before the caret always goes in, empty or not: a job with no
+    // section lays out as a line with no height, and the field centres its
+    // text and its caret on that height.
+    job.append(&shown[..from], 0.0, plain.clone());
+    if to > from {
+        job.append(&shown[from..to], 0.0, marked);
+    }
+    if shown.len() > to {
+        job.append(&shown[to..], 0.0, plain);
+    }
+    job
+}
+
+/// The field that has the keyboard this frame, as the painters see it: what an
+/// input method is composing in it, and somewhere to leave where its caret was
+/// drawn, which the window hands the input method so its candidate window
+/// comes up beside the text.
+///
+/// Every field painter is handed it through [`crate::ui::Painting`] and asks
+/// it about its own field; only the one that has the keyboard gets an answer,
+/// so a search panel still on screen under a card draws no composition and
+/// does not say where its caret is.
+pub struct FieldFocus<'a> {
+    pub field: Option<Field>,
+    pub composition: Option<&'a Composition>,
+    pub drawn: std::cell::Cell<Option<egui::Rect>>,
+}
+
+impl<'a> FieldFocus<'a> {
+    /// What is being composed in `field`, if it is the field with the keyboard.
+    pub fn composing(&self, field: Field) -> Option<&'a Composition> {
+        self.composition.filter(|_| self.field == Some(field))
+    }
+
+    /// `field` was drawn with its caret at `caret`. Kept only for the field
+    /// with the keyboard.
+    pub fn drawn(&self, field: Field, caret: egui::Rect) {
+        if self.field == Some(field) {
+            self.drawn.set(Some(caret));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

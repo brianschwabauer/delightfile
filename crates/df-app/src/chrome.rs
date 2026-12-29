@@ -28,7 +28,7 @@ use df_core::text::grouped;
 
 use crate::help::{self, Help, HelpLine};
 use crate::hover::{pressed_rect, Hovers};
-use crate::input::Prompt;
+use crate::input::{Composition, Field, Prompt, Splice};
 use crate::ripple::Ripples;
 use crate::theme::mix;
 use crate::ui::{
@@ -2724,15 +2724,24 @@ fn prompt_boxes(painter: &egui::Painter, row: egui::Rect, tail: Option<&str>) ->
 /// functions its paint runs through ([`prompt_boxes`], then [`field_layout`]),
 /// so a click lands on the character it is seen to land on. The precedent is
 /// [`prompt_rect`], which the floating prompt shares with its hit test for the
-/// same reason.
+/// same reason. `composition` is what an input method is composing in the
+/// prompt, which the paint draws in the line and so moves the text after it.
 pub fn prompt_field_geometry(
     painter: &egui::Painter,
     row: egui::Rect,
     prompt: &Prompt,
     tail: Option<&str>,
+    composition: Option<&Composition>,
 ) -> FieldGeom {
     let boxes = prompt_boxes(painter, row, tail);
-    field_layout(painter, boxes.field, prompt, boxes.error.is_some()).field
+    field_layout(
+        painter,
+        boxes.field,
+        prompt,
+        boxes.error.is_some(),
+        composition,
+    )
+    .field
 }
 
 /// How far a prompt's text is scrolled to the left, in points, so that the
@@ -2794,7 +2803,12 @@ pub struct FieldGeom {
     pub origin: f32,
     /// The line, laid out in the field's font. Uncoloured
     /// ([`egui::Color32::PLACEHOLDER`]): the ink is the paint's business.
+    /// With an input method's composition in it while one is being composed.
     pub galley: Arc<egui::text::Galley>,
+    /// Where that composition is in the line. Every index this hands out or
+    /// takes is one of the prompt's own text, and this is what moves it past
+    /// the composition and back.
+    pub splice: Splice,
 }
 
 impl FieldGeom {
@@ -2814,6 +2828,7 @@ impl FieldGeom {
             scroll,
             origin: self.rect.left() - scroll,
             galley: self.galley.clone(),
+            splice: self.splice,
         }
     }
 
@@ -2830,7 +2845,7 @@ impl FieldGeom {
         // one end of it.
         let y = self.galley.size().y / 2.0;
         let cursor = self.galley.cursor_from_pos(egui::vec2(x - self.origin, y));
-        cursor.index.0.min(self.len())
+        self.splice.typed(cursor.index.0).min(self.len())
     }
 
     /// The character under `x`, for a double click — the one whose box `x` is
@@ -2848,12 +2863,29 @@ impl FieldGeom {
     /// The x of boundary `index`: where the caret is drawn, and where a
     /// selection starts or ends.
     pub fn x_of(&self, index: usize) -> f32 {
-        let cursor = egui::text::CCursor::new(index.min(self.len()));
+        self.shown_x(self.splice.shown(index.min(self.len())))
+    }
+
+    /// The x of the caret: at the composition's own cursor while an input
+    /// method is composing, else at the prompt's caret.
+    pub fn caret_x(&self) -> f32 {
+        self.shown_x(self.splice.caret())
+    }
+
+    /// The x of boundary `index` of the line as drawn.
+    fn shown_x(&self, index: usize) -> f32 {
+        let cursor = egui::text::CCursor::new(index);
         self.origin + self.galley.pos_from_cursor(cursor).min.x
     }
 
+    /// How many chars the prompt's own text is: the line's, less the
+    /// composition drawn in it.
     fn len(&self) -> usize {
-        self.galley.text().chars().count()
+        self.galley
+            .text()
+            .chars()
+            .count()
+            .saturating_sub(self.splice.composed().len())
     }
 }
 
@@ -2889,6 +2921,7 @@ fn field_layout(
     inner: egui::Rect,
     prompt: &Prompt,
     error_line: bool,
+    composition: Option<&Composition>,
 ) -> FieldLayout {
     let font = egui::FontId::proportional(FONT);
     let blank = egui::Color32::PLACEHOLDER;
@@ -2950,14 +2983,18 @@ fn field_layout(
 
     let text_left = inner.left() + title.size().x + PAD_X;
     let room = (right - text_left).max(0.0);
-    let galley = painter.layout_no_wrap(prompt.query().to_string(), font, blank);
+    // The line with an input method's composition in it at the caret, while
+    // one is being composed: underlined, and pushing the rest of the line
+    // along.
+    let (shown, splice) = Splice::of(prompt.query(), prompt.buffer.cursor(), composition);
+    let galley = painter.layout_job(crate::input::composed_job(&shown, splice, font, blank));
     // Scrolled so the caret is in view, from wherever the prompt was scrolled
     // to last ([`crate::input::Prompt::scroll`]). The hit test and the paint
-    // both come through here with the same prompt, so they agree on it.
+    // both come through here with the same prompt, so they agree on it. The
+    // caret is the drawn one, so a composition too long for the field scrolls
+    // the line to keep what is being typed in view.
     let caret = galley
-        .pos_from_cursor(egui::text::CCursor::new(
-            prompt.buffer.cursor().min(galley.text().chars().count()),
-        ))
+        .pos_from_cursor(egui::text::CCursor::new(splice.caret()))
         .min
         .x;
     let scroll = caret_scroll(room, caret, galley.size().x, prompt.scroll);
@@ -2969,6 +3006,7 @@ fn field_layout(
         scroll,
         origin: text_left - scroll,
         galley,
+        splice,
     };
     FieldLayout {
         title,
@@ -2989,11 +3027,15 @@ fn field_layout(
 /// that one paints it, so anything one of them spends and the other does not is
 /// a row that grows a second line it does not need — or, worse, does not grow
 /// one it does. The condition below is [`prompt_row`]'s, to the constant.
+///
+/// `composition` is what an input method is composing in the prompt: the query
+/// is measured as it is drawn, with it in.
 pub fn prompt_lines(
     painter: &egui::Painter,
     prompt: &Prompt,
     width: f32,
     tail: Option<&str>,
+    composition: Option<&Composition>,
 ) -> usize {
     // A hint is measured exactly as an error is: it sits where one would, and
     // squeezed to three characters it would say as little.
@@ -3001,9 +3043,10 @@ pub fn prompt_lines(
         return 1;
     };
     let font = egui::FontId::proportional(FONT);
+    let (shown, _) = Splice::of(prompt.query(), prompt.buffer.cursor(), composition);
     let wanted = text_width(painter, prompt.title(), font.clone())
         + PAD_X
-        + text_width(painter, prompt.query(), font.clone())
+        + text_width(painter, &shown, font.clone())
         + PAD_X
         + text_width(painter, message, font.clone())
         + PAD_X;
@@ -3094,7 +3137,9 @@ fn prompt_field(
 ) {
     let palette = paint.palette;
     let painter = paint.painter;
-    let layout = field_layout(painter, inner, prompt, error_line.is_some());
+    let which = Field::Prompt(prompt.kind);
+    let composition = paint.composing(which);
+    let layout = field_layout(painter, inner, prompt, error_line.is_some(), composition);
     let top = |galley: &egui::text::Galley| inner.center().y - galley.size().y / 2.0;
 
     painter.galley(
@@ -3188,15 +3233,13 @@ fn prompt_field(
     // characters now — there is no mode in which it stands on one. **Never
     // blinking**: PLAN §4.2 says no blink, and a blink is an animation that
     // never stops asking for frames (PLAN §1).
-    let caret_x = field.x_of(prompt.buffer.cursor());
-    painter.rect_filled(
-        egui::Rect::from_min_max(
-            egui::pos2(caret_x, inner.top() + 5.0),
-            egui::pos2(caret_x + CARET_WIDTH, inner.bottom() - 5.0),
-        ),
-        0,
-        palette.blue,
+    let caret_x = field.caret_x();
+    let caret = egui::Rect::from_min_max(
+        egui::pos2(caret_x, inner.top() + 5.0),
+        egui::pos2(caret_x + CARET_WIDTH, inner.bottom() - 5.0),
     );
+    painter.rect_filled(caret, 0, palette.blue);
+    paint.field_drawn(which, caret);
 }
 
 /// The colour a prompt's hint is drawn in.
@@ -3513,7 +3556,24 @@ pub fn help_overlay(
     } else {
         0.0
     };
-    if query.is_empty() {
+    // The caret in chars. Floored to a char boundary rather than trusted: the
+    // caret is a byte offset into the buffer it was measured on, and a slice
+    // that lands inside a multibyte character is a panic — in a *filter box*,
+    // where the character before the caret is as likely to be `é` as `e`.
+    let at = caret.map(|at| {
+        let mut at = at.min(query.len());
+        while at > 0 && !query.is_char_boundary(at) {
+            at -= 1;
+        }
+        query[..at].chars().count()
+    });
+    // What an input method is composing in the field, set in the line at the
+    // caret. Only while the field is open: a shut field has nothing being
+    // typed into it.
+    let which = Field::Prompt(crate::input::PromptKind::HelpFilter);
+    let composition = at.and_then(|_| paint.composing(which));
+    let (shown, splice) = Splice::of(query, at.unwrap_or(0), composition);
+    if shown.is_empty() {
         truncated_in(
             &clipped,
             egui::pos2(filter_left + caret_room, heading.y),
@@ -3523,37 +3583,35 @@ pub fn help_overlay(
             font.clone(),
         );
     } else {
-        truncated_in(
+        // `truncated_in`'s cut, `…` and all, on the line with the
+        // composition underlined in it.
+        let mut job = crate::input::composed_job(&shown, splice, font.clone(), palette.text);
+        job.wrap = egui::text::TextWrapping {
+            max_width: filter_width,
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        let line = crate::glyphs::layout(&clipped, job);
+        let height = line.size().y;
+        line.paint(
             &clipped,
-            egui::pos2(filter_left, heading.y),
-            query,
+            egui::pos2(filter_left, heading.y - height / 2.0),
             palette.text,
-            filter_width,
-            font.clone(),
         );
     }
-    if let Some(at) = caret {
-        // Floored to a char boundary rather than trusted. The caret is a byte
-        // offset into the buffer it was measured on, and a slice that lands
-        // inside a multibyte character is a panic — in a *filter box*, where
-        // the character before the caret is as likely to be `é` as `e`.
-        let mut at = at.min(query.len());
-        while at > 0 && !query.is_char_boundary(at) {
-            at -= 1;
-        }
-        let before = &query[..at];
-        let x = filter_left + text_width(painter, before, font);
+    if at.is_some() {
+        let before: String = shown.chars().take(splice.caret()).collect();
+        let x = filter_left + text_width(painter, &before, font);
         // A line's half-height, and the palette's caret colour: the field is
         // the same field it was in the top row, so it keeps the same caret.
         let half = FONT * 0.75;
-        clipped.rect_filled(
-            egui::Rect::from_min_size(
-                egui::pos2(x, heading.y - half),
-                egui::vec2(CARET_WIDTH, half * 2.0),
-            ),
-            0,
-            palette.blue,
+        let caret = egui::Rect::from_min_size(
+            egui::pos2(x, heading.y - half),
+            egui::vec2(CARET_WIDTH, half * 2.0),
         );
+        clipped.rect_filled(caret, 0, palette.blue);
+        paint.field_drawn(which, caret);
     }
 
     let content = help_body(rect);
@@ -5328,7 +5386,7 @@ mod tests {
             let path = "/home/brian/Downloads";
             let len = path.chars().count();
             let prompt = Prompt::with(PromptKind::Path, 0, InputBuffer::new(path, len));
-            let field = prompt_field_geometry(painter, row, &prompt, None);
+            let field = prompt_field_geometry(painter, row, &prompt, None, None);
 
             let title = text_width(painter, "Go to:", egui::FontId::proportional(FONT));
             assert!(field.rect.left() >= row.left() + PAD_X + title);
@@ -5362,8 +5420,8 @@ mod tests {
             // The directory tail pushes the field right, and a live prompt's
             // case indicator is at the line's end, outside the field.
             let filter = Prompt::with(PromptKind::Filter, 0, InputBuffer::new("invoice", 7));
-            let bare = prompt_field_geometry(painter, row, &filter, None);
-            let tailed = prompt_field_geometry(painter, row, &filter, Some("delightfile"));
+            let bare = prompt_field_geometry(painter, row, &filter, None, None);
+            let tailed = prompt_field_geometry(painter, row, &filter, Some("delightfile"), None);
             assert!(tailed.rect.left() > bare.rect.left());
             assert!(bare.rect.right() < row.right() - PAD_X * 2.0);
             assert_eq!(tailed.rect.right(), bare.rect.right());
@@ -5371,16 +5429,16 @@ mod tests {
             // An error too long for the line has a line of its own, and the
             // field keeps the first one, whole.
             let mut refused = Prompt::with(PromptKind::Create, 0, InputBuffer::new("notes", 5));
-            let one = prompt_field_geometry(painter, row, &refused, None);
+            let one = prompt_field_geometry(painter, row, &refused, None, None);
             refused.error = Some("that name is already taken by a folder".to_string());
             let tall = egui::Rect::from_min_size(
                 row.min,
                 egui::vec2(row.width(), TOP_HEIGHT + crate::ui::PROMPT_ERROR_LINE),
             );
-            let two = prompt_field_geometry(painter, tall, &refused, None);
+            let two = prompt_field_geometry(painter, tall, &refused, None, None);
             assert_eq!(two.rect, one.rect);
             // …and one that fits beside the text takes its room from the field.
-            let inline = prompt_field_geometry(painter, row, &refused, None);
+            let inline = prompt_field_geometry(painter, row, &refused, None, None);
             assert!(inline.rect.right() < one.rect.right());
         });
     }
@@ -5444,7 +5502,7 @@ mod tests {
             let path = "/home/brian/Work/delightfile/crates/df-app/src/chrome.rs";
             let len = path.chars().count();
             let mut prompt = Prompt::with(PromptKind::Path, 0, InputBuffer::new(path, len));
-            let field = prompt_field_geometry(painter, row, &prompt, None);
+            let field = prompt_field_geometry(painter, row, &prompt, None, None);
 
             assert!(
                 field.galley.size().x > field.rect.width(),
@@ -5476,7 +5534,7 @@ mod tests {
             prompt.scroll = field.scroll;
             let inside = field.boundary_at(field.rect.center().x);
             prompt.buffer.move_to(inside, false);
-            let again = prompt_field_geometry(painter, row, &prompt, None);
+            let again = prompt_field_geometry(painter, row, &prompt, None, None);
             assert_eq!(again.scroll, field.scroll, "a click does not move the text");
 
             // Scrolled back by a drag past the left edge: the character at
@@ -5501,6 +5559,7 @@ mod tests {
             let paint = Painting {
                 tips: None,
                 held: None,
+                focus: None,
                 painter: ui.painter(),
                 palette: &palette,
                 theme: &theme,
@@ -5745,7 +5804,7 @@ mod tests {
                 egui::vec2(220.0, TOP_HEIGHT + crate::ui::PROMPT_ERROR_LINE),
             );
             assert_eq!(
-                prompt_lines(paint.painter, &prompt, 220.0, Some("delightfile")),
+                prompt_lines(paint.painter, &prompt, 220.0, Some("delightfile"), None),
                 2
             );
             prompt_row(&paint, tall, &prompt, Some("delightfile"), true);
@@ -5754,10 +5813,20 @@ mod tests {
             // beside the query when it fits, on a line of its own when not.
             prompt.hint = Some("No matches here · Enter searches everywhere");
             assert_eq!(prompt.message().map(|(_, error)| error), Some(false));
-            assert_eq!(prompt_lines(paint.painter, &prompt, 1200.0, None), 1);
+            assert_eq!(prompt_lines(paint.painter, &prompt, 1200.0, None, None), 1);
+            // The query is measured as drawn, with what an input method is
+            // composing in it.
+            let composing = Composition {
+                text: "x".repeat(200),
+                cursor: None,
+            };
+            assert_eq!(
+                prompt_lines(paint.painter, &prompt, 1200.0, None, Some(&composing)),
+                2
+            );
             prompt_row(&paint, path_rect, &prompt, Some("delightfile"), false);
             assert_eq!(
-                prompt_lines(paint.painter, &prompt, 220.0, Some("delightfile")),
+                prompt_lines(paint.painter, &prompt, 220.0, Some("delightfile"), None),
                 2
             );
             prompt_row(&paint, tall, &prompt, Some("delightfile"), false);
@@ -5775,10 +5844,10 @@ mod tests {
             inked.push(" · ", crate::input::Ink::Quiet);
             inked.push("7z", crate::input::Ink::Absent);
             prompt.inked = Some(inked);
-            assert_eq!(prompt_lines(paint.painter, &prompt, 1200.0, None), 1);
+            assert_eq!(prompt_lines(paint.painter, &prompt, 1200.0, None, None), 1);
             prompt_row(&paint, path_rect, &prompt, Some("delightfile"), false);
             assert_eq!(
-                prompt_lines(paint.painter, &prompt, 220.0, Some("delightfile")),
+                prompt_lines(paint.painter, &prompt, 220.0, Some("delightfile"), None),
                 2
             );
             prompt_row(&paint, tall, &prompt, Some("delightfile"), false);
@@ -5995,6 +6064,7 @@ mod tests {
                 let paint = Painting {
                     tips: None,
                     held: None,
+                    focus: None,
                     painter: ui.painter(),
                     palette: &palette,
                     theme: &theme,

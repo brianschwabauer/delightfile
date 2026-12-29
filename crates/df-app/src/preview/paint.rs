@@ -2822,6 +2822,7 @@ mod tests {
                 nerd,
                 show_symlink: true,
                 now,
+                focus: None,
             };
             let mut pane = Pane::start(df_core::fs::no_notifier());
             for body in &bodies {
@@ -2930,6 +2931,7 @@ mod tests {
                 nerd,
                 show_symlink: true,
                 now,
+                focus: None,
             };
             let mut pane = Pane::start(df_core::fs::no_notifier());
             for body in &bodies {
@@ -2985,6 +2987,7 @@ mod tests {
                 nerd: false,
                 show_symlink: true,
                 now: Instant::now(),
+                focus: None,
             };
             let content = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(300.0, 400.0));
             let body = |truncated| Body::Archive {

@@ -1297,6 +1297,26 @@ pub struct Painting<'a> {
     /// held: a card's ([`crate::scrollbar::paint_card`]), a menu's, the bulk
     /// rename card's.
     pub held: Option<crate::scrollbar::Bar>,
+    /// The text field that has the keyboard, what an input method is
+    /// composing in it, and where its painter leaves where it was drawn.
+    /// `None` where no field is being painted: the tests, the previews.
+    pub focus: Option<&'a crate::input::FieldFocus<'a>>,
+}
+
+impl<'a> Painting<'a> {
+    /// What an input method is composing in `field`, when `field` has the
+    /// keyboard.
+    pub fn composing(&self, field: crate::input::Field) -> Option<&'a crate::input::Composition> {
+        self.focus.and_then(|focus| focus.composing(field))
+    }
+
+    /// `field` was drawn with its caret at `caret`: for the input method, so
+    /// its candidate window comes up at the caret.
+    pub fn field_drawn(&self, field: crate::input::Field, caret: egui::Rect) {
+        if let Some(focus) = self.focus {
+            focus.drawn(field, caret);
+        }
+    }
 }
 
 /// One of the small marks at the right-hand end of a row that is worth a word
@@ -3278,6 +3298,7 @@ mod tests {
                 nerd: false,
                 show_symlink: true,
                 now: Instant::now(),
+                focus: None,
             };
             let area = area();
             paint.drop_window(area);

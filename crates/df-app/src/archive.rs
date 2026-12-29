@@ -1040,6 +1040,7 @@ mod tests {
             let paint = crate::ui::Painting {
                 tips: None,
                 held: None,
+                focus: None,
                 painter: ui.painter(),
                 palette: &palette,
                 theme: &theme,

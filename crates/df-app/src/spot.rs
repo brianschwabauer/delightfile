@@ -1809,6 +1809,7 @@ mod tests {
                 nerd: false,
                 show_symlink: true,
                 now,
+                focus: None,
             };
             for area in [
                 egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1400.0, 900.0)),

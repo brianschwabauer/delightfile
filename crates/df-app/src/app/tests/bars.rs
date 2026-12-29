@@ -241,11 +241,11 @@ fn a_menus_thumb_is_taken_and_dragged() {
     let short = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 360.0));
     let t0 = Instant::now();
     frame(&mut app, &ctx, short, Vec::new(), t0);
-    app.pending_keys.push(Press {
+    app.pending_keys.push(Typed::Key(Press {
         repeat: false,
         chord: Some(Chord::plain(Key::F(10))),
         text: None,
-    });
+    }));
     frame(&mut app, &ctx, short, Vec::new(), t0);
     let laid_out = |app: &App| {
         let mut out = None;

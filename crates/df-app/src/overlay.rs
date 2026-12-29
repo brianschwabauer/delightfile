@@ -26,12 +26,14 @@
 //! two ways ([`crate::search`]), and a title that only named the current way
 //! would hide that the other one is a click (or `Tab`) away.
 
+use df_core::input::InputBuffer;
 use egui::{Align2, Color32, FontId, Rect};
 
 use crate::chrome::{self, key_font, CARD_PAD, CARD_ROW, CARD_ROW_RADIUS, FONT, PAD_X};
 use crate::finder::{Finder, Kind};
 use crate::hover::{pressed_rect, Hovers};
 use crate::icons::icon_for;
+use crate::input::{composed_job, Field, Splice};
 use crate::ripple::Ripples;
 use crate::search::{Mode, Search};
 use crate::theme::mix;
@@ -166,6 +168,58 @@ fn close_beside(card: Rect, field: Rect) -> Rect {
     )
 }
 
+/// A card's query on its field's line, from `left`: what has been typed, with
+/// what an input method is composing set in it at the caret, or `placeholder`
+/// faintly while there is neither; and the caret. The palette's card and the
+/// search panel draw their fields alike, so they both come through here.
+///
+/// `empty_caret` is whether the caret is drawn on the placeholder too. The
+/// caret is told to the input method through [`Painting::field_drawn`]
+/// whenever it is drawn.
+fn query_line(
+    paint: &Painting<'_>,
+    which: Field,
+    field: Rect,
+    left: f32,
+    buffer: &InputBuffer,
+    placeholder: &str,
+    empty_caret: bool,
+) {
+    let (painter, palette) = (paint.painter, paint.palette);
+    let baseline = field.center().y;
+    let font = FontId::proportional(FONT);
+    let (shown, splice) = Splice::of(buffer.text(), buffer.cursor(), paint.composing(which));
+    if shown.is_empty() {
+        painter.text(
+            egui::pos2(left, baseline),
+            Align2::LEFT_CENTER,
+            placeholder,
+            font.clone(),
+            palette.faint,
+        );
+        if !empty_caret {
+            return;
+        }
+    } else {
+        let line = painter.layout_job(composed_job(&shown, splice, font.clone(), palette.text));
+        painter.galley(
+            egui::pos2(left, baseline - line.size().y / 2.0),
+            line,
+            palette.text,
+        );
+    }
+    // The caret. No blink — PLAN §4.2's rule, and a blinking caret is a window
+    // that never stops asking for frames.
+    let before: String = shown.chars().take(splice.caret()).collect();
+    let caret_x = left + chrome::text_width(painter, &before, font);
+    let caret = Rect::from_min_size(
+        egui::pos2(caret_x, field.top() + 6.0),
+        egui::vec2(crate::chrome::CARET_WIDTH, field.height() - 12.0),
+    );
+    painter.rect_filled(caret, 0, palette.text);
+    paint.field_drawn(which, caret);
+}
+
 /// Draw the command palette / jump card, over the scrim the app lays for it.
 pub fn paint_finder(
     paint: &Painting<'_>,
@@ -195,39 +249,15 @@ pub fn paint_finder(
     let title_width =
         chrome::text_width(painter, finder.source.title(), FontId::proportional(FONT));
     let query_left = text_left + title_width + GAP;
-    let query = finder.query();
-    if query.is_empty() {
-        painter.text(
-            egui::pos2(query_left, baseline),
-            Align2::LEFT_CENTER,
-            finder.source.placeholder(),
-            FontId::proportional(FONT),
-            palette.faint,
-        );
-    } else {
-        painter.text(
-            egui::pos2(query_left, baseline),
-            Align2::LEFT_CENTER,
-            query,
-            FontId::proportional(FONT),
-            palette.text,
-        );
-    }
-    // The caret. No blink — PLAN §4.2's rule, and a blinking caret is a window
-    // that never stops asking for frames.
-    let caret_x = query_left
-        + chrome::text_width(
-            painter,
-            &query[..finder.buffer.cursor_byte().min(query.len())],
-            FontId::proportional(FONT),
-        );
-    painter.rect_filled(
-        Rect::from_min_size(
-            egui::pos2(caret_x, field.top() + 6.0),
-            egui::vec2(crate::chrome::CARET_WIDTH, field.height() - 12.0),
-        ),
-        0,
-        palette.text,
+    // The caret always: the card opens to be typed into.
+    query_line(
+        paint,
+        Field::Finder,
+        field,
+        query_left,
+        &finder.buffer,
+        finder.source.placeholder(),
+        true,
     );
     // How many of how many, on the right, so a long list says so before you
     // scroll it.
@@ -607,38 +637,17 @@ pub fn paint_search(
     let baseline = field.center().y;
     paint_switch(paint, geometry, search.mode, hovers, ripples);
     let query_left = geometry.switch[1].right() + GAP;
-    let query = search.query();
-    painter.text(
-        egui::pos2(query_left, baseline),
-        Align2::LEFT_CENTER,
-        if query.is_empty() {
-            search.mode.placeholder()
-        } else {
-            query
-        },
-        FontId::proportional(FONT),
-        if query.is_empty() {
-            palette.faint
-        } else {
-            palette.text
-        },
+    // No caret on the placeholder: the panel's empty field reads as the
+    // invitation, and the switch beside it says what typing will search.
+    query_line(
+        paint,
+        Field::Search,
+        field,
+        query_left,
+        &search.buffer,
+        search.mode.placeholder(),
+        false,
     );
-    if !query.is_empty() {
-        let caret_x = query_left
-            + chrome::text_width(
-                painter,
-                &query[..search.buffer.cursor_byte().min(query.len())],
-                FontId::proportional(FONT),
-            );
-        painter.rect_filled(
-            Rect::from_min_size(
-                egui::pos2(caret_x, field.top() + 6.0),
-                egui::vec2(crate::chrome::CARET_WIDTH, field.height() - 12.0),
-            ),
-            0,
-            palette.text,
-        );
-    }
     // The count, and whether it is still growing. "Searching…" rather than a
     // spinner: the number climbing *is* the progress indicator, and a spinner
     // beside a climbing number would be two of them.
@@ -1283,6 +1292,7 @@ mod tests {
                 nerd: false,
                 show_symlink: true,
                 now,
+                focus: None,
             };
             let (hovers, ripples) = (Hovers::new(), Ripples::new());
             let rows: Vec<Row> = (0..40)

@@ -58,7 +58,7 @@ use crate::grid::{self, GridView, Thumbs};
 use crate::help::{self, Help};
 use crate::history::{self, HistoryCard};
 use crate::hover::Hovers;
-use crate::input::{click_outside_action, ClickOutside, Prompt, PromptKind};
+use crate::input::{click_outside_action, ClickOutside, Field, Prompt, PromptKind, Splice};
 use crate::menu::{self, Menu};
 use crate::open::{self, Picker};
 use crate::overlay::{self, FinderGeom, SearchGeom};
@@ -82,6 +82,9 @@ use crate::whichkey::WhichKey;
 /// `A`: the selection packed into a new archive — its prompt, the prompt's
 /// format hint, the Replace card's yes, and the job.
 mod compress;
+/// Input methods: which text field has the keyboard, what is being composed
+/// in it, and what is committed to it.
+mod ime;
 /// `C`: the permissions card — opening it, its keys and clicks, and the change.
 mod permissions;
 /// Pinned places (`g b`, `g space`): a child, so its half of `App` lives there.
@@ -335,6 +338,21 @@ struct Press {
     repeat: bool,
     chord: Option<Chord>,
     text: Option<String>,
+}
+
+/// What [`App::route_keys`] is handed, in the order it arrived: a key, or text
+/// an input method committed.
+///
+/// One queue for both, because the order is the meaning: an input method's
+/// commit and the `Enter` after it can land between two frames, and the
+/// commit has to be in the field before `Enter` submits it.
+#[derive(Debug, Clone)]
+enum Typed {
+    Key(Press),
+    /// Text an input method committed (winit's `Ime::Commit`). It goes into
+    /// the field that has the keyboard, whole, and is never a key: `q`
+    /// committed by an input method is a `q` in the field, not a quit.
+    Commit(String),
 }
 
 /// A job that has been spawned and whose result the UI still owes somebody a
@@ -1690,7 +1708,16 @@ pub struct App {
     /// Keystrokes that arrived since the last frame. Queued rather than acted
     /// on in `window_event` because a command needs the pane geometry — a page
     /// is however many rows are on screen — and that is only known mid-frame.
-    pending_keys: Vec<Press>,
+    /// An input method's commits queue here too, so they keep their place
+    /// among the keys.
+    pending_keys: Vec<Typed>,
+    /// What an input method is composing, and the field it is composing in
+    /// ([`App::ime`]). Drawn in that field at its caret, and dropped once the
+    /// keyboard is somewhere else.
+    composition: Option<(crate::input::Field, crate::input::Composition)>,
+    /// Where the caret of the field with the keyboard was drawn last frame,
+    /// for [`App::text_field`] to hand the input method.
+    field_caret: Option<(crate::input::Field, egui::Rect)>,
     modifiers: ModifiersState,
     /// Whether this window has the keyboard focus, from
     /// `WindowEvent::Focused`. Starts true: a window that has just been mapped
@@ -2764,6 +2791,8 @@ impl App {
             path_lines: 1,
             dividers: Dividers::new(panes, home_panes, now),
             pending_keys: Vec::new(),
+            composition: None,
+            field_caret: None,
             typeahead: typing::Typeahead::default(),
             style: None,
             modifiers: ModifiersState::empty(),
@@ -7687,11 +7716,11 @@ impl App {
         if chord.is_none() && text.is_none() {
             return false;
         }
-        self.pending_keys.push(Press {
+        self.pending_keys.push(Typed::Key(Press {
             repeat: stroke.repeat,
             chord,
             text,
-        });
+        }));
         true
     }
 
@@ -7716,25 +7745,30 @@ impl App {
         // at thirty call sites is a rule that will be forgotten at one of them.
         let cursor_before = self.cursor_mark();
 
-        for press in std::mem::take(&mut self.pending_keys) {
-            self.key_repeat = press.repeat;
-            // A *commit* is text, not a keystroke. A dead-key sequence, an IME
-            // conversion or a compositor's own paste arrives on winit's text
-            // channel as a whole string with no chord behind it, and the first
-            // character of `私は` is not what was typed. It goes into the open
-            // prompt whole, through the door
-            // [`df_core::input::InputBuffer::insert_text`] exists to be.
-            if press.chord.is_none() && self.prompt.is_some() {
-                if let Some(text) = press.text.as_deref().filter(|t| t.chars().count() > 1) {
-                    self.prompt_text(text);
+        for typed in std::mem::take(&mut self.pending_keys) {
+            // An input method's commit (winit's `Ime::Commit`, queued by
+            // [`App::ime`]) is text, never a key: it goes into the field with
+            // the keyboard whole, one character or ten, and runs nothing.
+            let press = match typed {
+                Typed::Commit(text) => {
+                    self.key_repeat = false;
+                    self.field_text(&text);
                     continue;
                 }
-            }
-            // …and into the bulk rename card's focused field, by the same door
-            // on the editor that holds its rows.
-            if press.chord.is_none() && matches!(self.dialog, Some(Dialog::Bulk(_))) {
+                Typed::Key(press) => press,
+            };
+            self.key_repeat = press.repeat;
+            // A key's own text can be more than one character too: the end of
+            // an xkb compose sequence, or a dead key followed by a letter it
+            // does not combine with, arrives on the key event's text as a
+            // whole string with no chord behind it. An input method's text
+            // never comes this way: it arrives on winit's `Ime` events, above.
+            // The first character of such a string is not what was typed, so
+            // it goes into the field with the keyboard whole, through the
+            // door [`df_core::input::InputBuffer::insert_text`] exists to be.
+            if press.chord.is_none() && self.text_field().is_some() {
                 if let Some(text) = press.text.as_deref().filter(|t| t.chars().count() > 1) {
-                    self.bulk_text(text);
+                    self.field_text(text);
                     continue;
                 }
             }
@@ -8188,6 +8222,22 @@ impl App {
             return;
         };
         if matches!(search.buffer.feed(chord), InputEvent::Consumed) {
+            search.changed(Instant::now());
+        }
+    }
+
+    /// Already-composed text into whichever overlay has a field in it: an
+    /// input method's commit, or a key's own text of more than one character.
+    /// [`App::overlay_text`]'s door takes one key at a time, and `私は` is not
+    /// two keys.
+    fn overlay_composed(&mut self, text: &str) {
+        if let Some(finder) = &mut self.finder {
+            finder.buffer.insert_text(text);
+            self.finder_changed();
+            return;
+        }
+        if let Some(search) = &mut self.search {
+            search.buffer.insert_text(text);
             search.changed(Instant::now());
         }
     }
@@ -13231,7 +13281,10 @@ impl App {
             }
             Some(Dialog::Bulk(bulk)) => {
                 return Some(OverlayGeom::Bulk(Box::new(dialog::bulk_geometry(
-                    painter, area, bulk,
+                    painter,
+                    area,
+                    bulk,
+                    self.composing(crate::input::Field::Bulk(bulk.focus)),
                 ))))
             }
             Some(Dialog::Sync(card)) => {
@@ -13883,6 +13936,7 @@ impl App {
                     prompt,
                     ui::top_row_width(area, band, self.tabs.len() > 1),
                     self.prompt_tail(),
+                    self.composing(Field::Prompt(prompt.kind)),
                 ))
                 .max(1),
             _ => 1,
@@ -15738,6 +15792,10 @@ impl App {
 
     /// A press in the rename card's template field or on one of its rows,
     /// turned from a point into a character by the painter that drew the line.
+    ///
+    /// Measured on the line as drawn, with what an input method is composing
+    /// in it: the template's, or the primary caret's row's, as the painter
+    /// puts it there.
     fn bulk_press(
         &mut self,
         control: Control,
@@ -15747,6 +15805,12 @@ impl App {
         painter: &egui::Painter,
         overlay: &Option<OverlayGeom>,
     ) {
+        let template = self
+            .composing(Field::Bulk(crate::bulk::Focus::Template))
+            .cloned();
+        let rows = self
+            .composing(Field::Bulk(crate::bulk::Focus::Rows))
+            .cloned();
         let (Some(OverlayGeom::Bulk(geometry)), Some(Dialog::Bulk(bulk))) =
             (overlay, &mut self.dialog)
         else {
@@ -15754,10 +15818,11 @@ impl App {
         };
         match control {
             Control::BulkTemplate => {
-                let text = bulk.template.text();
+                let caret = bulk.template.cursor();
+                let (shown, splice) = Splice::of(bulk.template.text(), caret, template.as_ref());
                 let origin = geometry.template_origin;
-                let col = dialog::bulk_col_at(painter, text, origin, at.x);
-                let under = dialog::bulk_char_at(painter, text, origin, at.x);
+                let col = dialog::bulk_col_at(painter, &shown, splice, origin, at.x);
+                let under = dialog::bulk_char_at(painter, &shown, splice, origin, at.x);
                 bulk.click_template(col, under, clicks, pointer.shift);
             }
             Control::BulkRow(slot) => {
@@ -15765,8 +15830,11 @@ impl App {
                     return;
                 };
                 let line = bulk.editor.line(row.index).unwrap_or("");
-                let col = dialog::bulk_col_at(painter, line, row.origin, at.x);
-                let under = dialog::bulk_char_at(painter, line, row.origin, at.x);
+                let primary = bulk.editor.primary().head;
+                let composition = rows.as_ref().filter(|_| primary.row == row.index);
+                let (shown, splice) = Splice::of(line, primary.col, composition);
+                let col = dialog::bulk_col_at(painter, &shown, splice, row.origin, at.x);
+                let under = dialog::bulk_char_at(painter, &shown, splice, row.origin, at.x);
                 let pos = df_core::rename::editor::Pos {
                     row: row.index,
                     col,
@@ -15779,7 +15847,8 @@ impl App {
 
     /// One frame of a selection dragged from a single press in the rename
     /// card: along the template, or along the row the press was on, whatever
-    /// row the pointer has wandered over since.
+    /// row the pointer has wandered over since. Measured on the line as
+    /// drawn, as [`App::bulk_press`] measures.
     fn drag_bulk(
         &mut self,
         painter: &egui::Painter,
@@ -15789,6 +15858,12 @@ impl App {
         let (Some(at), Some(1)) = (at, self.press.and_then(|press| press.in_bulk)) else {
             return;
         };
+        let template = self
+            .composing(Field::Bulk(crate::bulk::Focus::Template))
+            .cloned();
+        let rows = self
+            .composing(Field::Bulk(crate::bulk::Focus::Rows))
+            .cloned();
         let (Some(OverlayGeom::Bulk(geometry)), Some(Dialog::Bulk(bulk))) =
             (overlay, &mut self.dialog)
         else {
@@ -15796,8 +15871,10 @@ impl App {
         };
         match bulk.focus {
             crate::bulk::Focus::Template => {
+                let caret = bulk.template.cursor();
+                let (shown, splice) = Splice::of(bulk.template.text(), caret, template.as_ref());
                 let origin = geometry.template_origin;
-                let col = dialog::bulk_col_at(painter, bulk.template.text(), origin, at.x);
+                let col = dialog::bulk_col_at(painter, &shown, splice, origin, at.x);
                 bulk.drag_template(col);
             }
             crate::bulk::Focus::Rows => {
@@ -15806,7 +15883,10 @@ impl App {
                     return;
                 };
                 let line = bulk.editor.line(index).unwrap_or("");
-                let col = dialog::bulk_col_at(painter, line, row.origin, at.x);
+                let primary = bulk.editor.primary().head;
+                let composition = rows.as_ref().filter(|_| primary.row == index);
+                let (shown, splice) = Splice::of(line, primary.col, composition);
+                let col = dialog::bulk_col_at(painter, &shown, splice, row.origin, at.x);
                 bulk.drag_row(col);
             }
         }
@@ -18598,7 +18678,13 @@ impl App {
             .as_ref()
             .filter(|prompt| !prompt.kind.anchored() && !prompt.kind.is_help())
             .map(|prompt| {
-                chrome::prompt_field_geometry(&painter, layout.path, prompt, self.prompt_tail())
+                chrome::prompt_field_geometry(
+                    &painter,
+                    layout.path,
+                    prompt,
+                    self.prompt_tail(),
+                    self.composing(crate::input::Field::Prompt(prompt.kind)),
+                )
             });
         // The scroll that measure settled on is the prompt's from here: the
         // text holds still until the caret next needs it to move, and a drag
@@ -20243,6 +20329,22 @@ impl App {
                     && !list_bar.is_some_and(|bar| bar.contains(*at))
             })
             .map(ui::RowTips::new);
+        // The text field with the keyboard, for its painter to draw an input
+        // method's composition in and to say where its caret went. The
+        // composition is borrowed from its own field rather than through
+        // `App::composing`, which would hold the whole of `self` through the
+        // paint.
+        let text_field = self.text_field().map(|field| field.field);
+        let composition = self
+            .composition
+            .as_ref()
+            .filter(|(owner, _)| Some(*owner) == text_field)
+            .map(|(_, composition)| composition);
+        let focus = crate::input::FieldFocus {
+            field: text_field,
+            composition,
+            drawn: std::cell::Cell::new(None),
+        };
         let paint = ui::Painting {
             painter: &painter,
             palette: &self.palette,
@@ -20253,6 +20355,7 @@ impl App {
             now,
             tips: row_tips.as_ref(),
             held: self.held_bar(),
+            focus: Some(&focus),
         };
 
         // The three panes, all painted alike. There used to be a 2 pt accent
@@ -21112,6 +21215,15 @@ impl App {
                 gfx.window.is_maximized(),
             );
         }
+
+        // The input method, told where the caret of the field with the
+        // keyboard is, or that there is none (`App::ime_request`). After the
+        // paint, which is what knows where it is, and after a composition
+        // whose field lost the keyboard this frame has gone.
+        self.field_caret = text_field.zip(focus.drawn.get());
+        let interrupt = self.settle_composition();
+        let ime = self.ime_request(interrupt);
+        ui.ctx().output_mut(|output| output.ime = ime);
 
         // A menu whose fade is over is gone: see the `menu` row below.
         if self.menu.as_ref().is_some_and(|menu| menu.spent(now)) {
@@ -22514,13 +22626,29 @@ impl ApplicationHandler<crate::Wake> for App {
                 wants_frame = true;
             }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
+            // A key the input method has already used is not also a key here
+            // (`keys::used_by_input_method`): a letter that went into a
+            // composition must not run the command it is bound to as well.
+            // Windows is the one platform where winit delivers such keys at
+            // all, as `NamedKey::Process`; Wayland's compositor, X11's
+            // `XFilterEvent` and macOS's `interpretKeyEvents` keep them from
+            // the window.
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
                 if log::log_enabled!(log::Level::Trace) {
                     log::trace!("key down: {event:?} with {:?}", self.modifiers);
                 }
-                if self.key_down(&crate::keys::Stroke::of(&event)) {
+                let stroke = crate::keys::Stroke::of(&event);
+                if !crate::keys::used_by_input_method(&stroke) && self.key_down(&stroke) {
                     wants_frame = true;
                 }
+            }
+            // The input method's side of the keyboard: what it is composing,
+            // and what it commits. Taken from winit rather than from egui's
+            // copy of it, which keeps the cursor in chars and drops `Enabled`
+            // and `Disabled`.
+            WindowEvent::Ime(ime) => {
+                self.ime(&ime);
+                wants_frame = true;
             }
             // Our drag leaving the window, where the platform begins a drag
             // only inside the mouse event that is dragging (macOS): this is
@@ -22800,6 +22928,10 @@ mod tests {
     /// places, the toolbar, and the keys every other program has.
     mod mouse;
 
+    /// Input methods: commits, compositions and where they are drawn, in
+    /// every text field.
+    mod ime;
+
     /// Offscreen screenshots of the real frame: a dev tool, `--ignored`.
     mod snapshot;
 
@@ -22995,11 +23127,11 @@ mod tests {
         run_frame(&mut app, &ctx, Vec::new());
         let here = app.cwd();
         let press = |app: &mut App, mods: Mods, key: Key| {
-            app.pending_keys.push(Press {
+            app.pending_keys.push(Typed::Key(Press {
                 repeat: false,
                 chord: Some(Chord::new(mods, key)),
                 text: None,
-            });
+            }));
             run_frame(app, &ctx, Vec::new());
         };
 
@@ -24889,11 +25021,11 @@ mod tests {
     /// A key, the way the window reports one: queued, and routed by the next
     /// frame.
     fn press_key(app: &mut App, ctx: &egui::Context, key: Key) {
-        app.pending_keys.push(Press {
+        app.pending_keys.push(Typed::Key(Press {
             repeat: false,
             chord: Some(Chord::plain(key)),
             text: None,
-        });
+        }));
         run_frame(app, ctx, Vec::new());
     }
 
@@ -25397,11 +25529,11 @@ mod tests {
             let _ = ctx.run_ui(input, |ui| app.frame(ui));
         };
         let key = |app: &mut App, key: Key| {
-            app.pending_keys.push(Press {
+            app.pending_keys.push(Typed::Key(Press {
                 repeat: false,
                 chord: Some(Chord::plain(key)),
                 text: None,
-            });
+            }));
             frame(app, Vec::new());
         };
         let click_on = |app: &mut App, at: egui::Pos2| {
@@ -28557,11 +28689,11 @@ mod tests {
     /// then a frame to put it up.
     fn hesitate_on(app: &mut App, ctx: &egui::Context, keys: &str) {
         for key in keys.chars() {
-            app.pending_keys.push(Press {
+            app.pending_keys.push(Typed::Key(Press {
                 repeat: false,
                 chord: Chord::from_char(key),
                 text: None,
-            });
+            }));
         }
         let past = Instant::now() - df_core::keymap::WHICH_KEY_DELAY * 2;
         app.route_keys(10, past);
