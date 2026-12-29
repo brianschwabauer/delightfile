@@ -2503,6 +2503,19 @@ impl App {
             app.gio_monitor =
                 crate::platform::mounts::Monitor::start(Arc::new(move || waker.wake()));
         }
+        // A panic since the last start left a report (`crate::crash`). Read
+        // here, not in `assemble`, so the tests never touch the state folder;
+        // and last, so it waits for the next start rather than push aside
+        // anything the start itself had to say.
+        if app.toasts.current().is_none() {
+            if let Some(log) = crate::crash::take_unseen() {
+                let shown = finder::shorten_home(&log, home().as_deref());
+                app.toasts.notice(
+                    format!("Something went wrong last time. The report is in {shown}"),
+                    Instant::now(),
+                );
+            }
+        }
         app
     }
 

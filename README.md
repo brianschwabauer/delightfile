@@ -46,6 +46,7 @@ Where things live, per platform
 |---|---|---|---|
 | `delightfile.toml`, `keymap.toml`, `theme.toml`, `vfs.toml` | `$XDG_CONFIG_HOME/delightfile`, else `~/.config/delightfile` | the same | `%APPDATA%\delightfile` |
 | The state file (tabs, panes, pins) | `$XDG_STATE_HOME/delightfile/state`, else `~/.local/state/delightfile/state` | the same | `%LOCALAPPDATA%\delightfile\state` |
+| The crash report | `$XDG_STATE_HOME/delightfile/crash.log`, else `~/.local/state/delightfile/crash.log` | the same | `%LOCALAPPDATA%\delightfile\crash.log` |
 | Thumbnails (shared with yazi) | `$TMPDIR/yazi-<uid>`, else `/tmp/yazi-<uid>`, readable by you alone | `$TMPDIR/yazi-<uid>` | `%TEMP%\yazi-0` |
 | Thumbnails of videos and PDFs in the grid | the desktop's own, `$XDG_CACHE_HOME/thumbnails`, else `~/.cache/thumbnails` | `~/.cache/thumbnails` | `%LOCALAPPDATA%\thumbnails` |
 | yazi's `vfs.toml`, read before ours | `~/.config/yazi/vfs.toml` | the same | `%APPDATA%\yazi\config\vfs.toml` |

@@ -24,6 +24,8 @@ mod bulk;
 mod chrome;
 mod cli;
 mod clipboard;
+/// What a panic leaves behind: a report beside the journal, said at the next start.
+mod crash;
 /// CUPS's printers and the `lp` call (`crate::printcard`, `crate::print`).
 mod cups;
 mod dialog;
@@ -116,6 +118,9 @@ fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .format_timestamp_millis()
         .init();
+    // Before the `op` and `--portal` branches, so a panic in any mode leaves
+    // a report (`crash`).
+    crash::install();
 
     // `delightfile op …`: the file operations without a window, before
     // anything that would open a display connection (see `op`).
