@@ -1003,6 +1003,8 @@ struct Floating<'a> {
     /// The one-file rename's card, hung from the cursor's row.
     rename: Option<egui::Rect>,
     tray: &'a crate::tray::Geometry,
+    /// The folders listed under `Go to:`.
+    paths: Option<egui::Rect>,
 }
 
 /// Who this frame's wheel belongs to, decided once, from what the pointer is
@@ -1014,7 +1016,8 @@ struct Floating<'a> {
 /// what is behind the scrim is scenery and a list sliding by there would be
 /// the wheel going through the card. **A card that floats without one** — the
 /// menu, the which-key card, the toast, the task panel, the opener picker, the
-/// file-info card, the search panel, the one-file rename's card, the tray —
+/// file-info card, the search panel, the one-file rename's card, the tray, the
+/// folders under `Go to:` —
 /// owns it only while the pointer is on it, and past its edge the pane under
 /// the pointer scrolls as it always has. A card whose list fits spends the
 /// roll on nothing rather than letting it through.
@@ -1057,6 +1060,9 @@ fn wheel_owner(pointer: &Pointer, floating: &Floating<'_>) -> WheelOwner {
         } else {
             WheelOwner::Spent
         };
+    }
+    if floating.paths.is_some_and(|card| card.contains(at)) {
+        return WheelOwner::Card(crate::scrollbar::Surface::Paths);
     }
     if floating.rename.is_some_and(|card| card.contains(at)) {
         return WheelOwner::Spent;
@@ -1967,6 +1973,9 @@ pub struct App {
     /// When the tray's rows last scrolled, for its bar. Forgotten while the
     /// tray is shut, so opening it is never a scroll.
     tray_bar: crate::scrollbar::Linger,
+    /// The folders listed under `Go to:` as a path is typed, empty while that
+    /// prompt is not open ([`App::sync_path_menu`]).
+    path_menu: crate::pathmenu::PathMenu,
     /// The touchpad travel `Ctrl`+wheel has gathered over the list and not yet
     /// spent on a rung of the view-scale ladder, in points, DOM-signed
     /// ([`App::wheel_scale`]). Let go of `Ctrl` and it is dropped.
@@ -2803,6 +2812,7 @@ impl App {
             tray_first: 0,
             tray_carry: 0.0,
             tray_bar: crate::scrollbar::Linger::default(),
+            path_menu: crate::pathmenu::PathMenu::default(),
             scale_wheel: 0.0,
             cursor_rect: egui::Rect::ZERO,
             path_bar: (PathBuf::new(), Vec::new(), None),
@@ -3114,6 +3124,7 @@ impl App {
         if landed_here {
             self.visual = None;
         }
+        changed |= self.path_menu.poll();
         while let Ok(message) = self.launch_failures.1.try_recv() {
             self.toasts.error(message, now);
             changed = true;
@@ -8142,6 +8153,7 @@ impl App {
                 | Control::Toast
                 | Control::ToastAction
                 | Control::PromptField
+                | Control::PathRow(_)
                 | Control::BulkTemplate
                 | Control::BulkRow(_)
                 | Control::BulkCandidate(_)
@@ -8263,6 +8275,7 @@ impl App {
             | Control::Toast
             | Control::ToastAction
             | Control::PromptField
+            | Control::PathRow(_)
             | Control::BulkTemplate
             | Control::BulkRow(_)
             | Control::BulkCandidate(_)
@@ -8755,7 +8768,7 @@ impl App {
                     } else if last && self.tab().virtual_kind().is_none() {
                         // The segment you are already in has nowhere to go, so
                         // it is where you *type* somewhere: the whole path,
-                        // caret at the end, ready to be edited or pasted over.
+                        // selected, ready to be typed over or added to.
                         // Not inside an archive, a server or the trash — their
                         // paths are not ones `Enter` could resolve on this disk.
                         self.open_path_prompt();
@@ -8999,6 +9012,19 @@ impl App {
                     .unwrap_or(egui::Rect::ZERO);
                 if let Some(path) = self.clipboard.paths.get(self.tray_first + index).cloned() {
                     self.reveal(&path, now);
+                }
+                rect
+            }
+            // A folder in the list under `Go to:`: `Enter` on that row.
+            Control::PathRow(index) => {
+                let rect = self
+                    .path_menu
+                    .geometry()
+                    .and_then(|list| list.rows.get(index).copied())
+                    .unwrap_or(egui::Rect::ZERO);
+                self.path_menu.light(index);
+                if let Some(text) = self.prompt.as_ref().map(|p| p.query().to_string()) {
+                    self.submit_prompt(text, now);
                 }
                 rect
             }
@@ -9332,9 +9358,9 @@ impl App {
                 }
                 false
             }
-            // Spent where the frame measures them: the menu, the tray and
-            // the which-key card.
-            WheelOwner::Card(Surface::Tray | Surface::WhichKey)
+            // Spent where the frame measures them: the menu, the tray, the
+            // which-key card and the folders under `Go to:`.
+            WheelOwner::Card(Surface::Tray | Surface::WhichKey | Surface::Paths)
             | WheelOwner::Menu
             | WheelOwner::Submenu
             | WheelOwner::Pane
@@ -10101,6 +10127,7 @@ impl App {
         // Before the row is measured: a hint too long to sit beside the query
         // is what asks the row for a second line.
         self.sync_prompt_hint();
+        self.sync_path_menu();
         self.sync_path_lines(&painter, area, band);
 
         // ── A divider in the hand ([`crate::divider`]) ──────────────────────
@@ -10374,6 +10401,15 @@ impl App {
         if let (Some(field), Some(prompt)) = (&prompt_field, self.prompt.as_mut()) {
             prompt.scroll = field.scroll;
         }
+        // …and the folders listed under it, hung from the part of the path
+        // they would finish, which a path too long for the field may have
+        // scrolled off its left edge.
+        let path_part = prompt_field
+            .as_ref()
+            .zip(self.path_menu.anchor())
+            .map(|(field, at)| field.x_of(at).max(field.rect.left()));
+        self.path_menu.measure(area, layout.path, path_part);
+        let path_card = self.path_menu.geometry().map(|list| list.card);
         // The chrome's controls in the title band, for the platform's hit
         // test: the rest of the band is the title bar (W4.39).
         if let (Some(gfx), Some(band)) = (&self.gfx, layout.band) {
@@ -10498,6 +10534,7 @@ impl App {
                 help: help_card,
                 rename: rename_card,
                 tray: &tray_geometry,
+                paths: path_card,
             },
         );
         if pointer.wheel != 0.0 {
@@ -10519,6 +10556,10 @@ impl App {
                         pointer.wheel,
                     );
                     tray_geometry = tray_at(self.tray_first);
+                }
+                // Its rows stay where they are: only the names in them move.
+                WheelOwner::Card(crate::scrollbar::Surface::Paths) => {
+                    self.path_menu.wheel(pointer.wheel);
                 }
                 WheelOwner::Card(crate::scrollbar::Surface::WhichKey) => {
                     if let Some(which) = &which_geometry {
@@ -10549,6 +10590,7 @@ impl App {
             help: help_card,
             rename: rename_card,
             tray: &tray_geometry,
+            paths: path_card,
         };
         let held = self.hold_bar(&pointer, &floating, now);
         if let Some(bar) = held {
@@ -10580,7 +10622,8 @@ impl App {
                 }
                 // The sheet is laid out from its own state further down the
                 // frame, and is not measured for the hit test by its lines.
-                Bar::Card(crate::scrollbar::Surface::Help) => {}
+                // …and the list under `Go to:` draws its rows in fixed places.
+                Bar::Card(crate::scrollbar::Surface::Help | crate::scrollbar::Surface::Paths) => {}
                 _ => {
                     overlay =
                         self.overlay_geometry(&painter, area, &layout, area.bottom() - ui::GAP);
@@ -10652,6 +10695,12 @@ impl App {
                 }
                 let bar = Control::Bar(Bar::Card(crate::scrollbar::Surface::Help));
                 return help_band.filter(|band| band.contains(p)).map(|_| (bar, p));
+            }
+            // The folders under `Go to:`, over the panes and over the tray.
+            if let Some(list) = self.path_menu.geometry() {
+                if list.card.contains(p) {
+                    return list.hit(p).map(|control| (control, p));
+                }
             }
             // The rename card floats over the row it renames and over part of
             // its neighbours, and what it covers is not clickable through it.
@@ -10858,10 +10907,15 @@ impl App {
         // prompt as it always has. And not while the menu is up: every press
         // is the menu's then, and one outside it is spent closing it.
         let any_press = pointer.pressed || pointer.secondary || pointer.middle;
-        let on_prompt = pointer
+        let on_paths = pointer
             .at
-            .zip(prompt_area)
-            .is_some_and(|(at, area)| area.contains(at));
+            .zip(path_card)
+            .is_some_and(|(at, card)| card.contains(at));
+        let on_prompt = on_paths
+            || pointer
+                .at
+                .zip(prompt_area)
+                .is_some_and(|(at, area)| area.contains(at));
         if any_press && pointer.at.is_some() && !on_prompt && !menu_live {
             self.resolve_prompt_for_click(now);
         }
@@ -10941,8 +10995,10 @@ impl App {
         // keeps the pointer until the release, wherever the drag wanders. Not
         // while a modal or a menu owns the window: chrome that is *over* the
         // strip owns what lands on it. Nor for a press on the which-key card,
-        // which is drawn over the strip where the two meet.
-        let scrubbing = if overlay.is_none() && !menu_live && !(pointer.pressed && on_which) {
+        // which is drawn over the strip where the two meet, or on the folders
+        // under `Go to:`, which reach it in a short window.
+        let covered = on_which || on_paths;
+        let scrubbing = if overlay.is_none() && !menu_live && !(pointer.pressed && covered) {
             self.media_pointer(layout.preview, &pointer, now)
         } else {
             // **Chrome over the strip ends the drag it is covering.** A card or
@@ -11491,7 +11547,7 @@ impl App {
         // cursor's keys have it, the menu's while the menu's have it — two
         // rows lit at once being what parking is for.
         let parked = |control: &Control| match control {
-            Control::Row(..) => self.row_hover.parked(),
+            Control::Row(..) | Control::PathRow(_) => self.row_hover.parked(),
             Control::MenuItem(_) | Control::SubmenuItem(_) => self.menu_hover.parked(),
             _ => false,
         };
@@ -11618,6 +11674,7 @@ impl App {
                 | Control::YankRow(_)
                 | Control::YankRemove(_)
                 | Control::YankClear
+                | Control::PathRow(_)
                 | Control::BulkCandidate(_) => egui::CursorIcon::PointingHand,
             });
         }
@@ -12578,6 +12635,13 @@ impl App {
             }
         }
 
+        // The folders under `Go to:`, hung from it. Asked of the prompt again,
+        // which a press this frame may have closed.
+        if self.path_prompt_open() {
+            self.path_menu.saw(now);
+            crate::pathmenu::paint(&paint, &self.path_menu, &self.hovers, &self.ripples);
+        }
+
         // The help sheet, over the panes and the top row: its scrim dims the
         // whole window, and its filter is typed in the card's own heading.
         if let Some((rect, lines, total, help)) = &help_view {
@@ -13238,6 +13302,8 @@ impl App {
                 .and_then(HistoryCard::scrolled_at),
             // The tray forgets its linger while it is shut.
             (Surface::Tray, _) => self.tray_bar.scrolled_at(),
+            // …and so does the list under `Go to:`.
+            (Surface::Paths, _) => self.path_menu.scrolled_at(),
             // Only while the card is up: one on its way out fades its bar
             // with it, on the card's own frames.
             (Surface::WhichKey, _) => self

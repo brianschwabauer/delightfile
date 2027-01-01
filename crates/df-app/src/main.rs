@@ -59,6 +59,7 @@ mod op;
 mod open;
 mod overlay;
 mod panel;
+mod pathmenu;
 mod permissions;
 /// Photo edits over a selection, done by delightviewer's headless modes.
 mod photoedit;

@@ -404,7 +404,7 @@ it without leaving the list.
 | `Home` `End`, `g g` `G` | top, bottom |
 | `PgUp` `PgDn`, `Ctrl+u` `Ctrl+d` | page, half page |
 | `Alt+←` `Alt+→` | history back, forward |
-| `Ctrl+l` | type a path to go to |
+| `Ctrl+l` | type a path to go to. `↑` `↓` pick a folder from the list under it, `Tab` completes one |
 | `Enter` `o` | open. `O` picks the opener |
 | `Alt+Enter` | go to a search hit's folder, the cursor on it |
 | `Ctrl+t` | open a terminal here (the `terminal-here` opener) |

@@ -18,6 +18,7 @@ use super::{
 };
 use crate::dialog::Step;
 use crate::input::{click_outside_action, ClickOutside, Prompt, PromptKind};
+use crate::pathmenu::PathMenu;
 use crate::search;
 
 impl App {
@@ -44,14 +45,71 @@ impl App {
         self.prompt_changed();
     }
 
-    /// `Go to:`, seeded with where you are. The whole absolute path rather
-    /// than an empty field: the next directory is usually a few characters
-    /// away from this one, and with the caret at the end a path copied from
-    /// somewhere else replaces it in two keys — `Ctrl+u`, `Ctrl+v`.
+    /// `Go to:`, seeded with where you are, all of it selected, as a browser's
+    /// address bar opens: a path typed or pasted takes its place at once. The
+    /// whole path rather than an empty field because the next folder is often
+    /// a few characters away from this one, and `→` or `End` puts the caret
+    /// after it to go on from.
     pub(super) fn open_path_prompt(&mut self) {
         let here = self.cwd().to_string_lossy().into_owned();
-        let caret = here.chars().count();
-        self.open_prompt_with(PromptKind::Path, InputBuffer::new(here, caret));
+        let end = here.chars().count();
+        let mut buffer = InputBuffer::new(here, end);
+        buffer.set_selection(0, end);
+        // Read afresh: a folder may have been made since the last time.
+        self.path_menu = PathMenu::default();
+        self.open_prompt_with(PromptKind::Path, buffer);
+    }
+
+    pub(super) fn path_prompt_open(&self) -> bool {
+        self.prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.kind == PromptKind::Path)
+    }
+
+    /// Keep the folders under `Go to:` in step with what is typed, and put
+    /// them away with the prompt ([`crate::pathmenu`]). Once a frame, for
+    /// every way the text can change, and before each key, which may be about
+    /// a row the key before it in the same frame brought.
+    pub(super) fn sync_path_menu(&mut self) {
+        if !self.path_prompt_open() {
+            self.path_menu = PathMenu::default();
+            return;
+        }
+        let cwd = self.cwd();
+        let hidden = self.tab().cwd.dir.show_hidden();
+        let waker = self.waker.named("pathmenu");
+        let Some(prompt) = &self.prompt else { return };
+        let remote = crate::remote::is_remote(Path::new(prompt.query().trim()));
+        self.path_menu.sync(
+            &prompt.buffer,
+            hidden,
+            |base| (!remote).then(|| typed_path(base, &cwd, home().as_deref())),
+            move || waker.wake(),
+        );
+    }
+
+    /// The keys that are the list's while `Go to:` is open: `↑` and `↓` walk
+    /// it and `Tab` writes a row into the field. `Enter` is the prompt's, and
+    /// asks the list what is lit ([`App::submit_prompt`]). Returns whether the
+    /// key was one of them.
+    fn path_menu_key(&mut self, chord: Chord) -> bool {
+        self.sync_path_menu();
+        // A row under a resting pointer stays unlit until the hand moves: the
+        // keyboard has a lit row of its own here.
+        self.row_hover.park();
+        if chord == Chord::plain(Key::ArrowDown) {
+            self.path_menu.step(false);
+        } else if chord == Chord::plain(Key::ArrowUp) {
+            self.path_menu.step(true);
+        } else if chord == Chord::plain(Key::Tab) {
+            if let Some(prompt) = &mut self.prompt {
+                self.path_menu.complete(&mut prompt.buffer);
+                prompt.error = None;
+            }
+        } else {
+            return false;
+        }
+        true
     }
 
     /// `r` and `R`: the two rename presets, both anchored to the cursor's row.
@@ -356,6 +414,9 @@ impl App {
             self.complete_tag();
             return;
         }
+        if self.path_prompt_open() && self.path_menu_key(chord) {
+            return;
+        }
         let action = self.prompt_action(chord);
         let Some(prompt) = &mut self.prompt else {
             return;
@@ -545,7 +606,11 @@ impl App {
                 // its own message on the prompt it re-opened.
                 return;
             }
-            PromptKind::Path => self.go_to_path(&text, now).err(),
+            // The lit folder, when one is, else what the text says.
+            PromptKind::Path => match self.path_menu.chosen().map(Path::to_path_buf) {
+                Some(path) => self.go_to(path, now).err(),
+                None => self.go_to_path(&text, now).err(),
+            },
             // An address that is not one stays in the field with the reason
             // beside it; one that is goes to the pool, and the prompt closes.
             PromptKind::Connect => match crate::mounts::connect_url(&text) {
@@ -756,7 +821,10 @@ impl App {
             self.navigate(typed.to_path_buf(), now);
             return Ok(());
         }
-        let path = typed_path(text, &self.cwd(), home().as_deref());
+        self.go_to(typed_path(text, &self.cwd(), home().as_deref()), now)
+    }
+
+    fn go_to(&mut self, path: PathBuf, now: Instant) -> Result<(), String> {
         if path.is_dir() {
             self.jump_to(path, now);
             return Ok(());

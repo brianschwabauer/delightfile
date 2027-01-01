@@ -294,6 +294,7 @@ impl App {
                 history::bar(geometry, self.undo_history.as_ref()?)
             }
             (Surface::Tray, _, _) => crate::tray::bar(tray, self.tray_first, self.clipboard.len()),
+            (Surface::Paths, _, _) => self.path_menu.bar(),
             (Surface::WhichKey, _, _) => crate::whichkey::bar(which?),
             (Surface::Help, _, _) => {
                 chrome::help_bar(help?, self.help.as_ref()?, self.help_line_count)
@@ -377,6 +378,7 @@ impl App {
                 self.tray_first = row;
                 moved
             }
+            Bar::Card(Surface::Paths) => self.path_menu.scroll_to(row),
             Bar::Card(Surface::WhichKey) => {
                 let Some(which) = which else { return false };
                 let before = self.which.first();
@@ -498,6 +500,7 @@ impl App {
                 }
             }
             Bar::Card(Surface::Tray) => self.tray_bar.let_go(now),
+            Bar::Card(Surface::Paths) => self.path_menu.let_go(now),
             Bar::Card(Surface::WhichKey) => self.which.let_go(now),
             Bar::Card(Surface::Search) => {
                 if let Some(search) = &mut self.search {

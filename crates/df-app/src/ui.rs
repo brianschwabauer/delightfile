@@ -587,6 +587,9 @@ pub enum Control {
     /// press of its own to draw, and no ripple — but it is under the pointer
     /// like one, and the click counter keys on it.
     PromptField,
+    /// A folder in the list under `Go to:` ([`crate::pathmenu`]), by its
+    /// place among the rows drawn: a click goes there.
+    PathRow(usize),
     /// The bulk rename card's template field: text like
     /// [`Control::PromptField`], taking its press at the press site with a
     /// click count, and no hover, press or ripple of its own.

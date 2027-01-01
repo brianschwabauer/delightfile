@@ -62,6 +62,9 @@ mod mouse;
 /// every text field.
 mod ime;
 
+/// `Go to:`, and the folders listed under it.
+mod paths;
+
 /// Offscreen screenshots of the real frame: a dev tool, `--ignored`.
 mod snapshot;
 
@@ -1797,8 +1800,8 @@ fn a_click_on_a_row_closes_the_path_prompt_and_moves_the_cursor_there() {
     let here = app.files.to_string_lossy().into_owned();
     assert_eq!(opened, Some((PromptKind::Path, here)), "seeded with here");
     assert!(app.context.contains(Context::Input));
-    // Somewhere `Enter` would go: the parent.
-    app.prompt_text("/..");
+    // Somewhere `Enter` would go: the root, typed over the whole path.
+    app.prompt_text("/");
     run_frame(&mut app, &ctx, Vec::new());
     assert_eq!(app.tab().cwd.dir.cursor(), 0);
 
