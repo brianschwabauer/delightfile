@@ -346,10 +346,12 @@ fn the_arrows_walk_the_places() {
     let (files, row) = (app.cwd(), app.tab().cwd.dir.cursor());
     let press = |app: &mut Fixture, name| press_chord(app, &ctx, key(name));
 
-    // Not a place, this folder: the top, and the ends hold.
+    // Not a place, this folder: the top. The column is a ring, as the list is.
     press(&mut app, "f6");
     assert_eq!(walked(&app).as_deref(), Some("Home"));
     press(&mut app, "up");
+    assert_eq!(walked(&app).as_deref(), Some("Trash"));
+    press(&mut app, "down");
     assert_eq!(walked(&app).as_deref(), Some("Home"));
     press(&mut app, "down");
     assert_eq!(walked(&app).as_deref(), Some("Pictures"));
@@ -497,6 +499,64 @@ fn the_sidebar_is_reached_while_typing_is_names() {
     press_chord(&mut app, &ctx, key("down"));
     press_chord(&mut app, &ctx, key("enter"));
     assert_eq!(app.cwd(), app.files.join("shots"));
+}
+
+/// The list's other keys work on the places: a page is what the column shows
+/// and stops at the ends, `Home` and `End` go to them, and the row they land
+/// on is scrolled to.
+#[test]
+fn the_walk_pages_and_goes_to_either_end() {
+    let (mut app, ctx) = shipped("walk-page", &["a.txt"], &["shots"]);
+    // More places than the window has room for.
+    let folder = |i| (UserFolder::Pictures, app.files.join(format!("p{i}")));
+    let folders = (0..60).map(folder).collect();
+    app.sidebar.set_folders(folders);
+    let last = app.sidebar_items().len() - 1;
+    let pane = layout_of(&app).parent;
+    let at = |app: &mut Fixture, name| {
+        press_chord(app, &ctx, key(name));
+        // The row is brought into view by the frame that moved to it.
+        let items = app.sidebar_items();
+        let row = app.walk_row(&items).expect("walking");
+        let geometry = crate::sidebar::geometry(pane, &items, app.sidebar.scroll);
+        let rect = geometry.rows[row].rect.shrink(0.1);
+        assert!(
+            geometry.content.contains_rect(rect),
+            "{name}: {row} is out of sight"
+        );
+        row
+    };
+    assert_eq!(at(&mut app, "f6"), 0);
+    let page = app.sidebar.page;
+    assert!(page > 2 && page < last, "{page} of {last}");
+    assert_eq!(at(&mut app, "pagedown"), page);
+    assert_eq!(at(&mut app, "pageup"), 0);
+    assert_eq!(at(&mut app, "pageup"), 0, "a page does not wrap");
+    assert_eq!(at(&mut app, "ctrl+d"), page / 2);
+    assert_eq!(at(&mut app, "ctrl+u"), 0);
+    assert_eq!(at(&mut app, "end"), last);
+    assert_eq!(at(&mut app, "pagedown"), last, "a page does not wrap");
+    assert_eq!(at(&mut app, "down"), 0);
+    assert_eq!(at(&mut app, "up"), last);
+    assert_eq!(at(&mut app, "home"), 0);
+}
+
+/// `g ↓` from the last place is the first, as `↓` is from there.
+#[test]
+fn the_way_into_the_sidebar_wraps_too() {
+    let (mut app, ctx) = shipped("walk-wrap", &["a.txt"], &["shots"]);
+    let share = crate::mounts::Share {
+        label: "files".into(),
+        path: app.cwd(),
+        url: "smb://nas/files".into(),
+        scheme: "smb".into(),
+    };
+    app.sidebar.listed(&[], &[], &[share]);
+    let items = app.sidebar_items();
+    assert_eq!(app.sidebar_here(&items), Some(items.len() - 1));
+    press_chord(&mut app, &ctx, key("g"));
+    press_chord(&mut app, &ctx, key("down"));
+    assert_eq!(walked(&app).as_deref(), Some("Home"));
 }
 
 /// A window too short for the column scrolls it along with the arrows.

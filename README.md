@@ -428,7 +428,7 @@ it without leaving the list.
 | `Ctrl+h` `.` `F5` | show hidden files, read the folder again |
 | `j` `k` `l` | video shuttle, anywhere |
 | `Ctrl+←` `Ctrl+→` | frame step or page turn in the preview |
-| `F6` `g ↑` `g ↓` | walk the places in the sidebar: arrows, `Enter` to open, `Esc` or `→` back to the files |
+| `F6` `g ↑` `g ↓` | walk the places in the sidebar: arrows, `PgUp` `PgDn`, `Home` `End`, `Enter` to open, `Esc` or `→` back to the files |
 | `M` `w` `g t` | places (drives, phones, network, pins), tasks, trash |
 | `Ctrl+p` | command palette |
 | `F10` | app menu, also the `≡` button at the left of the path |

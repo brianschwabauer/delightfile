@@ -473,6 +473,14 @@ pub(super) fn build() -> Registry {
         (Sidebar, "down",  C::OverlayNext,   "Next place",         Always),
         (Sidebar, "home",  C::OverlayTop,    "First place",        Always),
         (Sidebar, "end",   C::OverlayBottom, "Last place",         Always),
+        // The listing's paging keys, every one of them.
+        (Sidebar, "pageup",         C::OverlayPageUp,       "Page up",        Always),
+        (Sidebar, "ctrl+b",         C::OverlayPageUp,       "Page up",        Always),
+        (Sidebar, "pagedown",       C::OverlayPageDown,     "Page down",      Always),
+        (Sidebar, "ctrl+u",         C::OverlayHalfPageUp,   "Half page up",   Always),
+        (Sidebar, "shift+pageup",   C::OverlayHalfPageUp,   "Half page up",   Always),
+        (Sidebar, "ctrl+d",         C::OverlayHalfPageDown, "Half page down", Always),
+        (Sidebar, "shift+pagedown", C::OverlayHalfPageDown, "Half page down", Always),
 
         // ── Tasks (`w`) ─────────────────────────────────────────────────────
         (Tasks, "esc",    C::OverlayClose, "Close the task manager", Always),

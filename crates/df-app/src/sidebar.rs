@@ -123,6 +123,17 @@ impl Geometry {
         }
     }
 
+    /// How many rows are whole on screen: what a page of the column is.
+    pub fn page(&self) -> usize {
+        // Half a point of slack for a row that ends on the edge, whose sums
+        // need not come out even.
+        let shown = self.content.y_range().expand(0.5);
+        self.rows
+            .iter()
+            .filter(|row| shown.contains(row.rect.top()) && shown.contains(row.rect.bottom()))
+            .count()
+    }
+
     /// The row under a point, and whether it is on the row's eject button.
     pub fn at(&self, at: egui::Pos2) -> Option<(usize, bool)> {
         if !self.content.contains(at) {

@@ -11,6 +11,7 @@ use df_core::path::UserFolder;
 use super::{home, App, Side};
 use crate::mounts::{Device, Phone, Protocol, Request, Share};
 use crate::sidebar::{Item, Kind, Section};
+use crate::viewport::Jump;
 
 /// What the column knows that is not asked for every frame.
 #[derive(Default)]
@@ -33,6 +34,8 @@ pub(super) struct Places {
     going: Option<String>,
     /// How far down the column is scrolled, in points.
     pub scroll: f32,
+    /// How many rows the column showed when it was last laid out: a page.
+    pub page: usize,
     /// The keyboard in the column, while it is ([`App::walk_sidebar`]).
     walk: Option<Walk>,
 }
@@ -53,6 +56,13 @@ fn identity(item: &Item) -> PathBuf {
         (Some(device), _) => PathBuf::from(device),
         (None, target) => target.clone().unwrap_or_default(),
     }
+}
+
+/// The row `step` from `at`, out of `rows`. A ring, as the list is
+/// ([`df_core::fs::DirState::wrap_cursor`]); the page keys stop at the ends.
+fn stepped(at: usize, step: isize, rows: usize) -> usize {
+    let rows = rows.max(1) as isize;
+    (at as isize + step).rem_euclid(rows) as usize
 }
 
 impl Places {
@@ -136,10 +146,9 @@ impl App {
             self.toggle_pane(Side::Parent, now);
         }
         let items = self.sidebar_items();
-        let last = items.len().saturating_sub(1);
         let at = match self.sidebar_here(&items) {
-            Some(here) => here.saturating_add_signed(step).min(last),
-            None if step < 0 => last,
+            Some(here) => stepped(here, step, items.len()),
+            None if step < 0 => items.len().saturating_sub(1),
             None => 0,
         };
         self.walk_to(&items, at);
@@ -180,13 +189,19 @@ impl App {
             }
             Dispatch::NoMatch => return,
         };
-        let last = items.len().saturating_sub(1);
+        let rows = items.len();
         let at = self.walk_row(&items).unwrap_or(0);
+        let places_page = self.sidebar.page;
+        let mut jump = |to: Jump| self.walk_to(&items, to.target(at, rows, places_page));
         match command {
-            C::OverlayPrev => self.walk_to(&items, at.saturating_sub(1)),
-            C::OverlayNext => self.walk_to(&items, (at + 1).min(last)),
-            C::OverlayTop => self.walk_to(&items, 0),
-            C::OverlayBottom => self.walk_to(&items, last),
+            C::OverlayPrev => self.walk_to(&items, stepped(at, -1, rows)),
+            C::OverlayNext => self.walk_to(&items, stepped(at, 1, rows)),
+            C::OverlayPageUp => jump(Jump::Page(-1)),
+            C::OverlayPageDown => jump(Jump::Page(1)),
+            C::OverlayHalfPageUp => jump(Jump::HalfPage(-1)),
+            C::OverlayHalfPageDown => jump(Jump::HalfPage(1)),
+            C::OverlayTop => jump(Jump::Top),
+            C::OverlayBottom => jump(Jump::Bottom),
             C::OverlaySubmit => {
                 self.sidebar.walk = None;
                 self.open_sidebar_row(at, now);

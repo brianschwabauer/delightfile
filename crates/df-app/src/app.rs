@@ -10299,6 +10299,7 @@ impl App {
         if self.reveal_walk(&place_items, &places) {
             places = lay_places(self.sidebar.scroll);
         }
+        self.sidebar.page = places.page();
         // The two scrollbars, measured once for the hit test, the press and
         // the paint, in rows of each pane — a row of tiles in the grid, as the
         // wheel counts them.
